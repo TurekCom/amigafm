@@ -1,6 +1,6 @@
 #define MyAppName "Amiga FM"
 #ifndef MyAppVersion
-#define MyAppVersion "0.1.2"
+#define MyAppVersion "0.1.3"
 #endif
 #define MyAppPublisher "TurekCom"
 #define MyAppExeName "amiga_fm.exe"
@@ -9,8 +9,9 @@
 AppId={{2B841B92-8F79-4D12-93FA-9D08F334D4D6}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+VersionInfoVersion={#MyAppVersion}.0
 AppPublisher={#MyAppPublisher}
-DefaultDirName={autopf}\Amiga FM
+DefaultDirName={commonpf64}\Amiga FM
 DefaultGroupName=Amiga FM
 DisableProgramGroupPage=yes
 OutputDir=output

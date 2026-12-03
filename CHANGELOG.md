@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.1.3 - 2026-12-03
+
+- Menu Widok pozwala sortować według nazwy, daty utworzenia lub modyfikacji, typu i rozmiaru. Dla każdego kryterium można wybrać kierunek oraz niezależnie włączyć katalogi na początku. Ustawienia są zapamiętywane.
+- Przy zmianie sortowania program korzysta z wczytanej listy. Wyszukiwanie rekurencyjne można przerwać, a nazwy są filtrowane przed pobraniem szczegółów plików.
+- Lewy `Alt` i `F10` otwierają menu główne, a `Shift+F10` i `Ctrl+M` tylko menu kontekstowe. Polecenie „Otwórz w terminalu” działa dla katalogów lokalnych, udziałów Windows i zasobów SFTP z powłoką SSH.
+- Podgląd `F3` zatrzymuje poprzednie nagranie przy zmianie fokusu, również gdy zewnętrzny odtwarzacz został uruchomiony przez proces pośredniczący.
+- Okno transferu aktualizuje liczbę bajtów w trakcie przesyłania. Przy kopiowaniu między serwerami oddzielnie uwzględnia pobieranie i wysyłanie, nie licząc pliku podwójnie. Wysyłanie przez WebDAV nie wymaga już wczytania całego pliku do pamięci.
+- NVDA ogłasza kolejne pełne procenty operacji. Po zakończeniu komunikat o wyniku lub błędzie ma pierwszeństwo przed zaległymi procentami.
+
 ## 0.1.2 - 2026-04-30
 
 ### Dodano

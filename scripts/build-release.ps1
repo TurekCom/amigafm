@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.1.0",
+    [string]$Version,
     [string]$Configuration = "release"
 )
 
@@ -23,8 +23,16 @@ if (-not $iscc) {
 
 Push-Location $repoRoot
 try {
-    cargo build --release
+    $metadata = cargo metadata --format-version 1 --no-deps --locked
+    if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed ($LASTEXITCODE)" }
+    $package = ($metadata | ConvertFrom-Json).packages | Where-Object name -eq 'amiga_fm'
+    if (-not $package.version) { throw "Missing amiga_fm package version" }
+    if ($Version -and $Version -ne $package.version) { throw "Expected package version $($package.version), got $Version" }
+    $Version = $package.version
+    cargo build --release --locked --target-dir target
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
     & $iscc "/DMyAppVersion=$Version" "installer\amigafm.iss"
+    if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
     $installer = Join-Path $repoRoot "installer\output\AmigaFM-Setup-$Version.exe"
     if (-not (Test-Path $installer)) {
         throw "Nie utworzono instalatora: $installer"

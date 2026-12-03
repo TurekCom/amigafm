@@ -2,6 +2,12 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 mod nvda;
+#[cfg(test)]
+mod operation_tests;
+mod panel_sort;
+mod preview_player;
+mod progress_io;
+use panel_sort::{EntryDate, PanelSort, SortBy};
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, c_void};
@@ -13,7 +19,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -157,6 +163,10 @@ const IDM_JOIN_SPLIT_ARCHIVE: u16 = 2032;
 const IDM_CHECKSUM_CREATE: u16 = 2033;
 const IDM_CHECKSUM_VERIFY: u16 = 2034;
 const IDM_MEDIA_PREVIEW: u16 = 2035;
+const IDM_TERMINAL: u16 = 2036;
+const IDM_FOLDERS_FIRST: u16 = 2037;
+const IDM_SORT_FIRST: u16 = 2040;
+const IDM_SORT_LAST: u16 = IDM_SORT_FIRST + 9;
 
 const ID_DIALOG_EDIT: i32 = 3001;
 const ID_DIALOG_OK: i32 = 3002;
@@ -205,7 +215,6 @@ const WM_PANEL_LOAD_EVENT: u32 = WM_APP + 3;
 const WM_PROGRESS_EVENT: u32 = WM_APP + 4;
 const WM_PROGRESS_NAVIGATE: u32 = WM_APP + 5;
 const WM_DIALOG_NAVIGATE: u32 = WM_APP + 6;
-const WM_SEARCH_EVENT: u32 = WM_APP + 7;
 const WM_MEDIA_PREVIEW_EVENT: u32 = WM_APP + 8;
 const WM_CUT_MSG: u32 = 0x0300;
 const WM_COPY_MSG: u32 = 0x0301;
@@ -254,12 +263,7 @@ struct ViewOptions {
     show_type: bool,
     show_created: bool,
     show_modified: bool,
-}
-
-impl ViewOptions {
-    const fn requires_metadata(self) -> bool {
-        self.show_size || self.show_created || self.show_modified
-    }
+    sort: PanelSort,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -315,8 +319,8 @@ struct PanelEntry {
     kind: EntryKind,
     size_bytes: Option<u64>,
     type_label: Option<String>,
-    created_label: Option<String>,
-    modified_label: Option<String>,
+    created_label: Option<EntryDate>,
+    modified_label: Option<EntryDate>,
 }
 
 #[derive(Clone)]
@@ -505,7 +509,7 @@ impl SshKeyStorage for FixedSshKeyStorage {
 enum RemoteClient {
     Ftp(FtpFs),
     Sftp(SftpFs<RusshSession<NoCheckServerKey>>),
-    WebDav(WebDAVFs),
+    WebDav(WebDAVFs, HttpSession),
     Http(HttpSession),
     Nfs(NfsSession),
 }
@@ -708,7 +712,7 @@ impl HttpSession {
 
     fn disconnect(&mut self) {}
 
-    fn request(&self, method: Method, url: Url) -> io::Result<HttpResponse> {
+    fn request_builder(&self, method: Method, url: Url) -> reqwest::blocking::RequestBuilder {
         let mut request = self
             .client
             .request(method, url)
@@ -721,8 +725,26 @@ impl HttpSession {
                 Some(self.resource.password.clone()),
             );
         }
-        let response = request.send().map_err(reqwest_error_to_io)?;
+        request
+    }
+
+    fn request(&self, method: Method, url: Url) -> io::Result<HttpResponse> {
+        let response = self
+            .request_builder(method, url)
+            .send()
+            .map_err(reqwest_error_to_io)?;
         ensure_http_success(response)
+    }
+
+    fn put(&self, path: &Path, size: u64, reader: Box<dyn Read + Send>) -> io::Result<u64> {
+        let url = self.url_for_path(path, false)?;
+        let response = self
+            .request_builder(Method::PUT, url)
+            .body(reqwest::blocking::Body::sized(reader, size))
+            .send()
+            .map_err(reqwest_error_to_io)?;
+        ensure_http_success(response)?;
+        Ok(size)
     }
 
     fn url_for_path(&self, path: &Path, directory: bool) -> io::Result<Url> {
@@ -1096,7 +1118,7 @@ impl RemoteClient {
         match self {
             Self::Ftp(client) => client.connect().map(|_| ()).map_err(remote_error_to_io),
             Self::Sftp(client) => client.connect().map(|_| ()).map_err(remote_error_to_io),
-            Self::WebDav(client) => client.connect().map(|_| ()).map_err(remote_error_to_io),
+            Self::WebDav(client, _) => client.connect().map(|_| ()).map_err(remote_error_to_io),
             Self::Http(client) => client.connect(),
             Self::Nfs(client) => client.connect(),
         }
@@ -1106,7 +1128,7 @@ impl RemoteClient {
         let _ = match self {
             Self::Ftp(client) => client.disconnect(),
             Self::Sftp(client) => client.disconnect(),
-            Self::WebDav(client) => client.disconnect(),
+            Self::WebDav(client, _) => client.disconnect(),
             Self::Http(client) => {
                 client.disconnect();
                 Ok(())
@@ -1122,7 +1144,7 @@ impl RemoteClient {
         match self {
             Self::Ftp(client) => client.list_dir(path).map_err(remote_error_to_io),
             Self::Sftp(client) => client.list_dir(path).map_err(remote_error_to_io),
-            Self::WebDav(client) => client.list_dir(path).map_err(remote_error_to_io),
+            Self::WebDav(client, _) => client.list_dir(path).map_err(remote_error_to_io),
             Self::Http(client) => client.list_dir(path),
             Self::Nfs(client) => client.list_dir(path),
         }
@@ -1132,7 +1154,7 @@ impl RemoteClient {
         match self {
             Self::Ftp(client) => client.stat(path).map_err(remote_error_to_io),
             Self::Sftp(client) => client.stat(path).map_err(remote_error_to_io),
-            Self::WebDav(client) => client.stat(path).map_err(remote_error_to_io),
+            Self::WebDav(client, _) => client.stat(path).map_err(remote_error_to_io),
             Self::Http(client) => client.stat(path),
             Self::Nfs(client) => client.stat(path),
         }
@@ -1142,7 +1164,7 @@ impl RemoteClient {
         match self {
             Self::Ftp(client) => client.exists(path).map_err(remote_error_to_io),
             Self::Sftp(client) => client.exists(path).map_err(remote_error_to_io),
-            Self::WebDav(client) => client.exists(path).map_err(remote_error_to_io),
+            Self::WebDav(client, _) => client.exists(path).map_err(remote_error_to_io),
             Self::Http(client) => client.exists(path),
             Self::Nfs(client) => client.exists(path),
         }
@@ -1156,7 +1178,7 @@ impl RemoteClient {
             Self::Sftp(client) => client
                 .create_dir(path, UnixPex::from(0o755))
                 .map_err(remote_error_to_io),
-            Self::WebDav(client) => client
+            Self::WebDav(client, _) => client
                 .create_dir(path, UnixPex::from(0o755))
                 .map_err(remote_error_to_io),
             Self::Http(client) => client.create_dir(path),
@@ -1168,7 +1190,7 @@ impl RemoteClient {
         match self {
             Self::Ftp(client) => client.mov(src, dest).map_err(remote_error_to_io),
             Self::Sftp(client) => client.mov(src, dest).map_err(remote_error_to_io),
-            Self::WebDav(client) => client.mov(src, dest).map_err(remote_error_to_io),
+            Self::WebDav(client, _) => client.mov(src, dest).map_err(remote_error_to_io),
             Self::Http(client) => client.rename(src, dest),
             Self::Nfs(client) => client.rename(src, dest),
         }
@@ -1178,7 +1200,7 @@ impl RemoteClient {
         match self {
             Self::Ftp(client) => client.remove_file(path).map_err(remote_error_to_io),
             Self::Sftp(client) => client.remove_file(path).map_err(remote_error_to_io),
-            Self::WebDav(client) => client.remove_file(path).map_err(remote_error_to_io),
+            Self::WebDav(client, _) => client.remove_file(path).map_err(remote_error_to_io),
             Self::Http(client) => client.remove_file(path),
             Self::Nfs(client) => client.remove_file(path),
         }
@@ -1188,7 +1210,7 @@ impl RemoteClient {
         match self {
             Self::Ftp(client) => client.remove_dir(path).map_err(remote_error_to_io),
             Self::Sftp(client) => client.remove_dir(path).map_err(remote_error_to_io),
-            Self::WebDav(client) => client.remove_dir(path).map_err(remote_error_to_io),
+            Self::WebDav(client, _) => client.remove_dir(path).map_err(remote_error_to_io),
             Self::Http(client) => client.remove_dir(path),
             Self::Nfs(client) => client.remove_dir(path),
         }
@@ -1197,8 +1219,18 @@ impl RemoteClient {
     fn download_to(&mut self, src: &Path, dest: Box<dyn Write + Send>) -> io::Result<u64> {
         match self {
             Self::Ftp(client) => client.open_file(src, dest).map_err(remote_error_to_io),
-            Self::Sftp(client) => client.open_file(src, dest).map_err(remote_error_to_io),
-            Self::WebDav(client) => client.open_file(src, dest).map_err(remote_error_to_io),
+            Self::Sftp(client) => {
+                let expected = client
+                    .stat(src)
+                    .map_err(remote_error_to_io)?
+                    .metadata()
+                    .size;
+                let mut stream = client.open(src).map_err(remote_error_to_io)?;
+                let result = progress_io::copy_sized(&mut stream, dest, expected);
+                let closed = client.on_read(stream).map_err(remote_error_to_io);
+                result.and_then(|bytes| closed.map(|_| bytes))
+            }
+            Self::WebDav(_, transfer) => transfer.download_to(src, dest),
             Self::Http(client) => client.download_to(src, dest),
             Self::Nfs(client) => client.download_to(src, dest),
         }
@@ -1214,12 +1246,13 @@ impl RemoteClient {
             Self::Ftp(client) => client
                 .create_file(path, metadata, reader)
                 .map_err(remote_error_to_io),
-            Self::Sftp(client) => client
-                .create_file(path, metadata, reader)
-                .map_err(remote_error_to_io),
-            Self::WebDav(client) => client
-                .create_file(path, metadata, reader)
-                .map_err(remote_error_to_io),
+            Self::Sftp(client) => {
+                let mut stream = client.create(path, metadata).map_err(remote_error_to_io)?;
+                let result = progress_io::copy_sized(reader, &mut stream, metadata.size);
+                let closed = client.on_written(stream).map_err(remote_error_to_io);
+                result.and_then(|bytes| closed.map(|_| bytes))
+            }
+            Self::WebDav(_, transfer) => transfer.put(path, metadata.size, reader),
             Self::Http(client) => client.create_file(path, metadata, reader),
             Self::Nfs(client) => client.create_file(path, metadata, reader),
         }
@@ -1515,7 +1548,7 @@ impl PanelEntry {
         }
     }
 
-    fn from_remote_file(file: RemoteFile, view_options: ViewOptions) -> Self {
+    fn from_remote_file(file: RemoteFile) -> Self {
         let metadata = file.metadata().clone();
         let link_target = metadata
             .symlink
@@ -1534,11 +1567,7 @@ impl PanelEntry {
             link_target,
             network_resource: None,
             kind,
-            size_bytes: if view_options.show_size && matches!(kind, EntryKind::File) {
-                Some(metadata.size)
-            } else {
-                None
-            },
+            size_bytes: (kind == EntryKind::File).then_some(metadata.size),
             type_label: if metadata.is_symlink() {
                 Some("link symboliczny".to_string())
             } else {
@@ -1548,25 +1577,21 @@ impl PanelEntry {
                     _ => None,
                 }
             },
-            created_label: if view_options.show_created {
-                metadata.created.and_then(format_system_time_label)
-            } else {
-                None
-            },
-            modified_label: if view_options.show_modified {
-                metadata.modified.and_then(format_system_time_label)
-            } else {
-                None
-            },
+            created_label: metadata.created.map(EntryDate::Timestamp),
+            modified_label: metadata.modified.map(EntryDate::Timestamp),
         }
     }
 
-    fn from_dir_entry(entry: fs::DirEntry, view_options: ViewOptions) -> io::Result<Self> {
-        Self::from_path(entry.path(), view_options)
+    fn from_dir_entry(entry: fs::DirEntry) -> io::Result<Self> {
+        Ok(Self::with_metadata(entry.path(), entry.metadata()?))
     }
 
-    fn from_path(path: PathBuf, view_options: ViewOptions) -> io::Result<Self> {
+    fn from_path(path: PathBuf) -> io::Result<Self> {
         let metadata = fs::symlink_metadata(&path)?;
+        Ok(Self::with_metadata(path, metadata))
+    }
+
+    fn with_metadata(path: PathBuf, metadata: fs::Metadata) -> Self {
         let file_type = metadata.file_type();
         let link_target = if file_type.is_symlink() {
             fs::read_link(&path)
@@ -1595,23 +1620,13 @@ impl PanelEntry {
             .file_name()
             .map(|item| item.to_string_lossy().to_string())
             .unwrap_or_else(|| path.display().to_string());
-        let metadata = if view_options.requires_metadata() {
-            Some(metadata)
-        } else {
-            None
-        };
-
-        Ok(Self {
+        Self {
             name: name.clone(),
             path: Some(path),
             link_target,
             network_resource: None,
             kind,
-            size_bytes: if view_options.show_size && matches!(kind, EntryKind::File) {
-                metadata.as_ref().map(|item| item.file_size())
-            } else {
-                None
-            },
+            size_bytes: (kind == EntryKind::File).then_some(metadata.len()),
             type_label: if shortcut {
                 Some("skrót".to_string())
             } else if file_type.is_symlink() {
@@ -1629,21 +1644,9 @@ impl PanelEntry {
                     _ => None,
                 }
             },
-            created_label: if view_options.show_created {
-                metadata
-                    .as_ref()
-                    .and_then(|item| format_filetime_label(item.creation_time()))
-            } else {
-                None
-            },
-            modified_label: if view_options.show_modified {
-                metadata
-                    .as_ref()
-                    .and_then(|item| format_filetime_label(item.last_write_time()))
-            } else {
-                None
-            },
-        })
+            created_label: metadata.created().ok().map(EntryDate::Timestamp),
+            modified_label: metadata.modified().ok().map(EntryDate::Timestamp),
+        }
     }
 
     fn network_resource(resource: NetworkResource) -> Self {
@@ -1658,13 +1661,6 @@ impl PanelEntry {
             type_label: Some(resource.protocol.inferred_type_label().to_string()),
             created_label: None,
             modified_label: None,
-        }
-    }
-
-    fn stable_key(&self) -> String {
-        match &self.path {
-            Some(path) => format!("{:?}:{}", self.kind, path.display()),
-            None => format!("{:?}:{}", self.kind, self.name),
         }
     }
 
@@ -1810,9 +1806,9 @@ struct PanelModel {
     list_hwnd: HWND,
     loading: bool,
     load_generation: u64,
-    search_generation: u64,
+    load_cancel: Arc<AtomicBool>,
     pending_select: Option<PathBuf>,
-    pending_key: Option<String>,
+    pending_key: Option<(EntryKind, String)>,
     search_state: Option<SearchState>,
     search_in_progress: bool,
     fallback_to_drives_on_load_error: bool,
@@ -1836,7 +1832,7 @@ impl PanelModel {
             list_hwnd: null_mut(),
             loading: false,
             load_generation: 0,
-            search_generation: 0,
+            load_cancel: Arc::new(AtomicBool::new(false)),
             pending_select: None,
             pending_key: None,
             search_state: None,
@@ -2393,6 +2389,7 @@ struct OperationPromptState {
 }
 
 struct ProgressDialogState {
+    spoken_percent: u8,
     owner: HWND,
     lines: Vec<String>,
     done: bool,
@@ -2421,42 +2418,12 @@ struct ProgressDialogOptions {
     auto_close_on_retryable_error: bool,
 }
 
-#[derive(Clone)]
-struct EntryBatch {
-    directories: Vec<PanelEntry>,
-    files: Vec<PanelEntry>,
-}
-
-impl EntryBatch {
-    fn new() -> Self {
-        Self {
-            directories: Vec::new(),
-            files: Vec::new(),
-        }
-    }
-
-    fn into_entries(self) -> Vec<PanelEntry> {
-        let mut entries = self.directories;
-        entries.extend(self.files);
-        entries
-    }
-}
-
 struct PanelLoadMessage {
     panel_index: usize,
     generation: u64,
     entries: Vec<PanelEntry>,
     first_chunk: bool,
     last_chunk: bool,
-    error: Option<String>,
-}
-
-struct SearchMessage {
-    panel_index: usize,
-    generation: u64,
-    entries: Vec<PanelEntry>,
-    preferred_path: Option<PathBuf>,
-    match_count: usize,
     error: Option<String>,
 }
 
@@ -2520,8 +2487,6 @@ struct AppState {
     background_brush: HBRUSH,
     panel_load_sender: Sender<PanelLoadMessage>,
     panel_load_receiver: Receiver<PanelLoadMessage>,
-    search_sender: Sender<SearchMessage>,
-    search_receiver: Receiver<SearchMessage>,
     settings: AppSettings,
     view_options: ViewOptions,
     discovery_cache: DiscoveryCache,
@@ -2539,6 +2504,8 @@ struct DropFilesHeader {
 }
 
 struct ProgressReporter {
+    phase: progress_io::Phase,
+    last_percent: Option<u8>,
     sender: Sender<ProgressEvent>,
     notify_hwnd: HWND,
     cancel_flag: Arc<AtomicBool>,
@@ -2556,6 +2523,7 @@ struct ProgressReporter {
 
 #[derive(Clone)]
 enum ProgressEvent {
+    Measured(Vec<String>, Option<u8>),
     Update(Vec<String>),
     Conflict {
         destination: PathBuf,
@@ -2830,7 +2798,7 @@ impl BassRuntime {
         }
     }
 
-    unsafe fn play_file(&self, path: &Path) -> io::Result<BassHandle> {
+    unsafe fn play_file(&self, path: &Path, cancel: &AtomicBool) -> io::Result<BassHandle> {
         let wide_path = path_wide(path);
         let stream =
             (self.stream_create_file)(0, wide_path.as_ptr() as *const c_void, 0, 0, BASS_UNICODE);
@@ -2840,6 +2808,10 @@ impl BassRuntime {
                 "BASS nie otworzył pliku: {}",
                 bass_error_message(code)
             )));
+        }
+        if cancel.load(Ordering::Acquire) {
+            (self.stream_free)(stream);
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "anulowano"));
         }
         if (self.channel_play)(stream, 1) == 0 {
             let code = (self.error_get_code)();
@@ -2852,7 +2824,7 @@ impl BassRuntime {
         Ok(stream)
     }
 
-    unsafe fn play_url(&self, url: &str) -> io::Result<BassHandle> {
+    unsafe fn play_url(&self, url: &str, cancel: &AtomicBool) -> io::Result<BassHandle> {
         let wide_url = wide(url);
         let stream = (self.stream_create_url)(
             wide_url.as_ptr() as *const c_void,
@@ -2867,6 +2839,10 @@ impl BassRuntime {
                 "BASS nie otworzył strumienia: {}",
                 bass_error_message(code)
             )));
+        }
+        if cancel.load(Ordering::Acquire) {
+            (self.stream_free)(stream);
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "anulowano"));
         }
         if (self.channel_play)(stream, 1) == 0 {
             let code = (self.error_get_code)();
@@ -2978,7 +2954,8 @@ impl CancelableFileWriter {
 impl Write for CancelableFileWriter {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         if self.cancel_flag.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "anulowano"));
+            // io::copy retries Interrupted; a canceled preview must actually stop.
+            return Err(io::Error::other("anulowano podgląd"));
         }
         self.file.write(buffer)
     }
@@ -2995,7 +2972,7 @@ fn media_preview_worker(
 ) {
     let mut bass = None::<BassRuntime>;
     let mut current_stream = None::<BassHandle>;
-    let mut current_process = None::<Child>;
+    let mut current_process = None::<preview_player::Player>;
     let mut current_temp = None::<PathBuf>;
     let mut current_id = None::<u64>;
 
@@ -3008,17 +2985,14 @@ fn media_preview_worker(
 
     let stop_current = |bass: &Option<BassRuntime>,
                         stream: &mut Option<BassHandle>,
-                        process: &mut Option<Child>,
+                        process: &mut Option<preview_player::Player>,
                         temp: &mut Option<PathBuf>| {
         if let (Some(runtime), Some(handle)) = (bass.as_ref(), stream.take()) {
             unsafe {
                 runtime.stop_stream(handle);
             }
         }
-        if let Some(mut child) = process.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        drop(process.take());
         if let Some(path) = temp.take() {
             let _ = fs::remove_file(path);
         }
@@ -3038,6 +3012,10 @@ fn media_preview_worker(
                     &mut current_temp,
                 );
                 current_id = Some(id);
+                if cancel_flag.load(Ordering::Acquire) {
+                    current_id = None;
+                    continue;
+                }
                 match prepare_media_preview_source(&source, cancel_flag.clone()) {
                     Ok(prepared) => {
                         if cancel_flag.load(Ordering::Relaxed) {
@@ -3063,9 +3041,11 @@ fn media_preview_worker(
                         if let Some(runtime) = bass.as_ref() {
                             let play_result = match &prepared {
                                 PreparedMediaPreview::File { path, .. } => unsafe {
-                                    runtime.play_file(path)
+                                    runtime.play_file(path, &cancel_flag)
                                 },
-                                PreparedMediaPreview::Url(url) => unsafe { runtime.play_url(url) },
+                                PreparedMediaPreview::Url(url) => unsafe {
+                                    runtime.play_url(url, &cancel_flag)
+                                },
                             };
                             match play_result {
                                 Ok(stream) => {
@@ -3086,6 +3066,17 @@ fn media_preview_worker(
                             }
                         }
                         if !started {
+                            if cancel_flag.load(Ordering::Acquire) {
+                                if let PreparedMediaPreview::File {
+                                    temp_path: Some(path),
+                                    ..
+                                } = prepared
+                                {
+                                    let _ = fs::remove_file(path);
+                                }
+                                current_id = None;
+                                continue;
+                            }
                             let target = match &prepared {
                                 PreparedMediaPreview::File { path, .. } => {
                                     path.display().to_string()
@@ -3176,7 +3167,7 @@ fn media_preview_worker(
                     }
                 }
                 if let (Some(child), Some(id)) = (current_process.as_mut(), current_id) {
-                    if child.try_wait().ok().flatten().is_some() {
+                    if child.finished() {
                         stop_current(
                             &bass,
                             &mut current_stream,
@@ -3192,38 +3183,28 @@ fn media_preview_worker(
     }
 }
 
-fn start_hidden_media_process_target(target: &str) -> io::Result<Child> {
-    let ffplay_result = Command::new("ffplay.exe")
-        .arg("-nodisp")
-        .arg("-autoexit")
-        .arg("-loglevel")
-        .arg("quiet")
-        .arg(target)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW_FLAG)
-        .spawn();
-    match ffplay_result {
-        Ok(child) => return Ok(child),
-        Err(ffplay_error) => {
-            let mpv_result = Command::new("mpv.exe")
-                .arg("--no-video")
-                .arg("--really-quiet")
-                .arg("--force-window=no")
-                .arg(target)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW_FLAG)
-                .spawn();
-            mpv_result.map_err(|mpv_error| {
-                io::Error::other(format!(
-                    "nie udało się uruchomić ffplay ({ffplay_error}) ani mpv ({mpv_error})"
-                ))
-            })
-        }
-    }
+fn start_hidden_media_process_target(target: &str) -> io::Result<preview_player::Player> {
+    preview_player::Player::spawn(
+        "ffplay.exe",
+        &["-nodisp", "-autoexit", "-loglevel", "quiet", "-i", target],
+    )
+    .or_else(|first| {
+        preview_player::Player::spawn(
+            "mpv.exe",
+            &[
+                "--no-video",
+                "--really-quiet",
+                "--force-window=no",
+                "--",
+                target,
+            ],
+        )
+        .map_err(|second| {
+            io::Error::other(format!(
+                "nie udało się uruchomić ffplay ({first}) ani mpv ({second})"
+            ))
+        })
+    })
 }
 
 fn prepare_media_preview_source(
@@ -3274,7 +3255,6 @@ impl AppState {
         )?;
         let nvda = NvdaController::new();
         let (panel_load_sender, panel_load_receiver) = mpsc::channel();
-        let (search_sender, search_receiver) = mpsc::channel();
         let status_line = if nvda.is_available() {
             "NVDA podłączone".to_string()
         } else {
@@ -3313,8 +3293,6 @@ impl AppState {
             background_brush,
             panel_load_sender,
             panel_load_receiver,
-            search_sender,
-            search_receiver,
             settings: settings.clone(),
             view_options: settings.view_options,
             discovery_cache: settings.discovery_cache.clone(),
@@ -3575,6 +3553,32 @@ impl AppState {
             IDM_VIEW_MODIFIED as usize,
             wide("Pokaż datę modyfikacji").as_ptr(),
         );
+        AppendMenuW(view_menu, MF_SEPARATOR, 0, null());
+        let sort = self.view_options.sort;
+        for (index, (by, label)) in SortBy::MENU.iter().enumerate() {
+            let submenu = CreatePopupMenu();
+            for (direction, name) in ["Rosnąco", "Malejąco"].iter().enumerate() {
+                let checked = *by == sort.by && sort.descending == (direction == 1);
+                AppendMenuW(
+                    submenu,
+                    MF_STRING | if checked { MF_CHECKED } else { 0 },
+                    usize::from(IDM_SORT_FIRST) + index * 2 + direction,
+                    wide(name).as_ptr(),
+                );
+            }
+            AppendMenuW(
+                view_menu,
+                MF_POPUP | if *by == sort.by { MF_CHECKED } else { 0 },
+                submenu as usize,
+                wide(label).as_ptr(),
+            );
+        }
+        AppendMenuW(
+            view_menu,
+            MF_STRING | if sort.folders_first { MF_CHECKED } else { 0 },
+            IDM_FOLDERS_FIRST as usize,
+            wide("Wyświetlaj katalogi na początku listy plików").as_ptr(),
+        );
         AppendMenuW(
             options_menu,
             MF_STRING,
@@ -3612,7 +3616,7 @@ impl AppState {
 
     unsafe fn show_context_menu(&mut self, panel_index: usize) {
         self.activate_panel(panel_index, false);
-        let menu = create_context_popup_menu();
+        let menu = create_context_popup_menu(self.terminal_command(panel_index).is_some());
         let mut rect: RECT = std::mem::zeroed();
         GetWindowRect(self.panels[panel_index].list_hwnd, &mut rect);
         let x = rect.left + 24;
@@ -3776,252 +3780,120 @@ impl AppState {
     }
 
     unsafe fn start_panel_load(&mut self, panel_index: usize, preferred_path: Option<PathBuf>) {
-        let (location, generation) = {
-            let panel = &mut self.panels[panel_index];
-            panel.load_generation = panel.load_generation.wrapping_add(1);
-            panel.search_generation = panel.search_generation.wrapping_add(1);
-            panel.search_in_progress = false;
-            panel.loading = true;
-            panel.pending_select = preferred_path;
-            panel.pending_key = panel.selected_entry().map(PanelEntry::stable_key);
-            panel.entries = PanelModel::loading_entries(&panel.location);
-            panel.selected = 0;
-            (panel.location.clone(), panel.load_generation)
+        self.request_panel_entries(panel_index, preferred_path, false);
+    }
+
+    unsafe fn request_panel_entries(
+        &mut self,
+        panel_index: usize,
+        preferred_path: Option<PathBuf>,
+        reuse_entries: bool,
+    ) {
+        let panel = &mut self.panels[panel_index];
+        panel.load_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        panel.load_cancel = cancel.clone();
+        panel.load_generation = panel.load_generation.wrapping_add(1);
+        let generation = panel.load_generation;
+        let location = panel.location.clone();
+        let search = panel.search_state.clone();
+        panel.pending_select =
+            preferred_path.or_else(|| panel.selected_entry().and_then(|e| e.path.clone()));
+        panel.pending_key = panel
+            .selected_entry()
+            .filter(|e| e.path.is_none())
+            .map(|e| (e.kind, e.name.clone()));
+        let cached = (reuse_entries && !panel.loading).then(|| std::mem::take(&mut panel.entries));
+        panel.loading = true;
+        panel.search_in_progress = search.is_some();
+        panel.entries = if search.is_some() {
+            vec![PanelEntry::search_loading()]
+        } else {
+            PanelModel::loading_entries(&location)
         };
+        panel.selected = 0;
         self.rebuild_panel(panel_index);
         self.update_media_preview_for_focus();
 
+        let favorites = match &location {
+            PanelLocation::FavoriteDirectories => self.settings.favorite_directories.clone(),
+            PanelLocation::FavoriteFiles => self.settings.favorite_files.clone(),
+            _ => Vec::new(),
+        };
+        let resources = matches!(location, PanelLocation::NetworkResources)
+            .then(|| self.settings.network_resources.clone());
+        let sort = self.view_options.sort;
         let sender = self.panel_load_sender.clone();
-        let view_options = self.view_options;
         let hwnd = self.hwnd as usize;
-        let favorite_directories = self.settings.favorite_directories.clone();
-        let favorite_files = self.settings.favorite_files.clone();
-        let network_resources = self.settings.network_resources.clone();
-
-        thread::spawn(move || match location {
-            PanelLocation::Drives => {
-                let entries = read_drive_entries();
-                let _ = sender.send(PanelLoadMessage {
-                    panel_index,
-                    generation,
-                    entries,
-                    first_chunk: true,
-                    last_chunk: true,
-                    error: None,
-                });
-                unsafe {
-                    SendMessageW(hwnd as HWND, WM_PANEL_LOAD_EVENT, 0, 0);
+        thread::spawn(move || {
+            let sortable = !matches!(
+                location,
+                PanelLocation::Drives | PanelLocation::NetworkResources
+            );
+            let result = if let Some(mut rows) = cached {
+                rows.retain(PanelEntry::is_operable);
+                Ok(rows)
+            } else {
+                match &location {
+                    PanelLocation::Drives => Ok(read_drive_entries()),
+                    PanelLocation::NetworkResources => Ok(read_network_resource_entries(
+                        resources.as_deref().unwrap_or_default(),
+                    )),
+                    PanelLocation::FavoriteDirectories | PanelLocation::FavoriteFiles => {
+                        Ok(read_favorite_entries(
+                            &favorites,
+                            matches!(location, PanelLocation::FavoriteDirectories),
+                        ))
+                    }
+                    PanelLocation::Archive(archive) => read_archive_entries(archive),
+                    PanelLocation::Remote(remote) => read_remote_entries(remote),
+                    PanelLocation::Filesystem(path) => {
+                        read_filesystem_entries(path, search.as_ref(), &cancel)
+                    }
                 }
-            }
-            PanelLocation::NetworkResources => {
-                let entries = read_network_resource_entries(&network_resources);
-                let _ = sender.send(PanelLoadMessage {
-                    panel_index,
-                    generation,
-                    entries,
-                    first_chunk: true,
-                    last_chunk: true,
-                    error: None,
-                });
-                unsafe {
-                    SendMessageW(hwnd as HWND, WM_PANEL_LOAD_EVENT, 0, 0);
-                }
-            }
-            PanelLocation::FavoriteDirectories => {
-                let entries = read_favorite_entries(&favorite_directories, true, view_options);
-                let _ = sender.send(PanelLoadMessage {
-                    panel_index,
-                    generation,
-                    entries,
-                    first_chunk: true,
-                    last_chunk: true,
-                    error: None,
-                });
-                unsafe {
-                    SendMessageW(hwnd as HWND, WM_PANEL_LOAD_EVENT, 0, 0);
-                }
-            }
-            PanelLocation::FavoriteFiles => {
-                let entries = read_favorite_entries(&favorite_files, false, view_options);
-                let _ = sender.send(PanelLoadMessage {
-                    panel_index,
-                    generation,
-                    entries,
-                    first_chunk: true,
-                    last_chunk: true,
-                    error: None,
-                });
-                unsafe {
-                    SendMessageW(hwnd as HWND, WM_PANEL_LOAD_EVENT, 0, 0);
-                }
-            }
-            PanelLocation::Archive(archive) => {
-                match read_archive_entries(&archive, view_options) {
-                    Ok(entries) => {
-                        let _ = sender.send(PanelLoadMessage {
+            };
+            let send = |entries, first_chunk, last_chunk, error| {
+                !cancel.load(Ordering::Relaxed)
+                    && sender
+                        .send(PanelLoadMessage {
                             panel_index,
                             generation,
                             entries,
-                            first_chunk: true,
-                            last_chunk: true,
-                            error: None,
-                        });
+                            first_chunk,
+                            last_chunk,
+                            error,
+                        })
+                        .is_ok()
+                    && unsafe { PostMessageW(hwnd as HWND, WM_PANEL_LOAD_EVENT, 0, 0) != 0 }
+            };
+            match result {
+                Ok(mut entries) if !cancel.load(Ordering::Relaxed) => {
+                    if sortable {
+                        sort.apply(&mut entries);
                     }
-                    Err(error) => {
-                        let _ = sender.send(PanelLoadMessage {
-                            panel_index,
-                            generation,
-                            entries: Vec::new(),
-                            first_chunk: true,
-                            last_chunk: true,
-                            error: Some(error.to_string()),
-                        });
-                    }
-                }
-                unsafe {
-                    SendMessageW(hwnd as HWND, WM_PANEL_LOAD_EVENT, 0, 0);
-                }
-            }
-            PanelLocation::Filesystem(path) => {
-                let read_dir = match fs::read_dir(&path) {
-                    Ok(read_dir) => read_dir,
-                    Err(error) => {
-                        let _ = sender.send(PanelLoadMessage {
-                            panel_index,
-                            generation,
-                            entries: Vec::new(),
-                            first_chunk: true,
-                            last_chunk: true,
-                            error: Some(error.to_string()),
-                        });
-                        unsafe {
-                            SendMessageW(hwnd as HWND, WM_PANEL_LOAD_EVENT, 0, 0);
+                    let mut iter = entries.into_iter();
+                    let mut first = true;
+                    loop {
+                        let chunk = iter.by_ref().take(PANEL_LOAD_CHUNK_SIZE).collect();
+                        let last = iter.len() == 0;
+                        if !send(chunk, first, last, None) || last {
+                            break;
                         }
-                        return;
-                    }
-                };
-
-                let mut batch = EntryBatch::new();
-                let mut file_entries = Vec::new();
-                let mut first_chunk = true;
-
-                let send_batch = |batch: EntryBatch, first_chunk: bool, last_chunk: bool| -> bool {
-                    let entries = batch.into_entries();
-                    if entries.is_empty() && !last_chunk {
-                        return first_chunk;
-                    }
-                    let _ = sender.send(PanelLoadMessage {
-                        panel_index,
-                        generation,
-                        entries,
-                        first_chunk,
-                        last_chunk,
-                        error: None,
-                    });
-                    unsafe {
-                        SendMessageW(hwnd as HWND, WM_PANEL_LOAD_EVENT, 0, 0);
-                    }
-                    false
-                };
-                let mut already_completed = false;
-
-                for entry in read_dir {
-                    let Ok(entry) = entry else {
-                        continue;
-                    };
-                    let Ok(panel_entry) = PanelEntry::from_dir_entry(entry, view_options) else {
-                        continue;
-                    };
-                    match panel_entry.kind {
-                        EntryKind::Directory => {
-                            batch.directories.push(panel_entry);
-                            if batch.directories.len() >= PANEL_LOAD_CHUNK_SIZE {
-                                first_chunk = send_batch(
-                                    std::mem::replace(&mut batch, EntryBatch::new()),
-                                    first_chunk,
-                                    false,
-                                );
-                            }
-                        }
-                        EntryKind::File => {
-                            file_entries.push(panel_entry);
-                        }
-                        _ => {}
+                        first = false;
                     }
                 }
-
-                if !batch.directories.is_empty() {
-                    first_chunk = send_batch(
-                        std::mem::replace(&mut batch, EntryBatch::new()),
-                        first_chunk,
-                        file_entries.is_empty(),
-                    );
-                    already_completed = file_entries.is_empty();
+                Err(error) => {
+                    send(Vec::new(), true, true, Some(error.to_string()));
                 }
-
-                for file_chunk in file_entries.chunks(PANEL_LOAD_CHUNK_SIZE) {
-                    let _ = sender.send(PanelLoadMessage {
-                        panel_index,
-                        generation,
-                        entries: file_chunk.to_vec(),
-                        first_chunk,
-                        last_chunk: false,
-                        error: None,
-                    });
-                    first_chunk = false;
-                    unsafe {
-                        SendMessageW(hwnd as HWND, WM_PANEL_LOAD_EVENT, 0, 0);
-                    }
-                }
-
-                if !already_completed {
-                    let _ = sender.send(PanelLoadMessage {
-                        panel_index,
-                        generation,
-                        entries: Vec::new(),
-                        first_chunk,
-                        last_chunk: true,
-                        error: None,
-                    });
-                    unsafe {
-                        SendMessageW(hwnd as HWND, WM_PANEL_LOAD_EVENT, 0, 0);
-                    }
-                }
-            }
-            PanelLocation::Remote(remote) => {
-                match read_remote_entries(&remote, view_options) {
-                    Ok(entries) => {
-                        let _ = sender.send(PanelLoadMessage {
-                            panel_index,
-                            generation,
-                            entries,
-                            first_chunk: true,
-                            last_chunk: true,
-                            error: None,
-                        });
-                    }
-                    Err(error) => {
-                        let _ = sender.send(PanelLoadMessage {
-                            panel_index,
-                            generation,
-                            entries: Vec::new(),
-                            first_chunk: true,
-                            last_chunk: true,
-                            error: Some(error.to_string()),
-                        });
-                    }
-                }
-                unsafe {
-                    SendMessageW(hwnd as HWND, WM_PANEL_LOAD_EVENT, 0, 0);
-                }
+                _ => {}
             }
         });
     }
 
     unsafe fn process_panel_load_messages(&mut self) {
-        while let Ok(message) = self.panel_load_receiver.try_recv() {
+        if let Ok(message) = self.panel_load_receiver.try_recv() {
             if self.panels[message.panel_index].load_generation != message.generation {
-                continue;
+                return;
             }
 
             if let Some(error) = message.error {
@@ -4035,7 +3907,7 @@ impl AppState {
                     self.panels[message.panel_index].loading = false;
                     self.panels[message.panel_index].location = PanelLocation::Remote(remote);
                     let _ = self.refresh_and_keep(message.panel_index, None);
-                    continue;
+                    return;
                 }
                 if self.panels[message.panel_index].fallback_to_drives_on_load_error
                     && !matches!(
@@ -4058,131 +3930,85 @@ impl AppState {
                             "poprzednia lokalizacja panelu jest niedostępna, pokazuję dyski",
                         );
                     }
-                    continue;
+                    return;
                 }
                 let panel = &mut self.panels[message.panel_index];
                 panel.fallback_to_drives_on_load_error = false;
                 panel.loading = false;
-                panel.entries = PanelModel::base_entries(&panel.location);
+                panel.search_in_progress = false;
+                panel.entries = if panel.is_search_active() {
+                    vec![PanelEntry::search_empty()]
+                } else {
+                    PanelModel::base_entries(&panel.location)
+                };
                 self.rebuild_panel(message.panel_index);
                 self.report_error(error);
-                continue;
+                return;
             }
 
             let panel = &mut self.panels[message.panel_index];
-            let appended = message.entries;
-            let mut requires_full_rebuild = false;
-            let mut should_append = Vec::new();
+            let search = panel.is_search_active();
             if message.first_chunk {
-                panel.entries = PanelModel::base_entries(&panel.location);
-                if !appended.is_empty() {
-                    panel.entries.extend(appended.iter().cloned());
-                }
-                requires_full_rebuild = true;
-            } else if !appended.is_empty() {
-                panel.entries.extend(appended.iter().cloned());
-                should_append = appended;
+                panel.entries = if search {
+                    Vec::new()
+                } else {
+                    PanelModel::base_entries(&panel.location)
+                };
             }
-
+            let start = panel.entries.len();
+            panel.entries.extend(message.entries);
+            let matches = panel.entries.len();
             if message.last_chunk {
+                panel.search_in_progress = false;
                 panel.loading = false;
                 panel.fallback_to_drives_on_load_error = false;
-                panel.marked.retain(|path| {
-                    panel
+                if search && matches == 0 {
+                    panel.entries.push(PanelEntry::search_empty());
+                }
+                if !panel.marked.is_empty() {
+                    let paths: HashSet<_> = panel
                         .entries
                         .iter()
-                        .any(|entry| entry.path.as_deref() == Some(path.as_path()))
-                });
-
+                        .filter_map(|entry| entry.path.as_deref())
+                        .collect();
+                    panel.marked.retain(|path| paths.contains(path.as_path()));
+                }
                 if let Some(path) = panel.pending_select.take() {
                     panel.select_path(&path);
-                } else if let Some(key) = panel.pending_key.take() {
-                    if let Some(index) = panel
+                } else if let Some((kind, name)) = panel.pending_key.take() {
+                    if let Some(i) = panel
                         .entries
                         .iter()
-                        .position(|entry| entry.stable_key() == key)
+                        .position(|entry| entry.kind == kind && entry.name == name)
                     {
-                        panel.selected = index;
-                    } else {
-                        panel.selected = panel.selected.min(panel.entries.len().saturating_sub(1));
+                        panel.selected = i;
                     }
-                } else {
-                    panel.selected = panel.selected.min(panel.entries.len().saturating_sub(1));
                 }
-
-                if panel.entries.is_empty() {
-                    panel.selected = 0;
-                }
-                requires_full_rebuild = requires_full_rebuild || message.first_chunk;
-                let selected = panel.selected;
-                let label = panel.location_label();
-                let list_hwnd = panel.list_hwnd;
-                let label_hwnd = panel.label_hwnd;
-                if requires_full_rebuild {
-                    self.rebuild_panel(message.panel_index);
-                } else if !should_append.is_empty() {
-                    self.append_entries_to_panel(message.panel_index, &should_append);
-                    self.update_listbox_view(list_hwnd, selected);
-                    SetWindowTextW(label_hwnd, wide(&label).as_ptr());
-                } else {
-                    self.update_listbox_view(list_hwnd, selected);
-                    SetWindowTextW(label_hwnd, wide(&label).as_ptr());
-                }
-                if self.active_panel == message.panel_index {
-                    self.focus_panel(message.panel_index, false);
-                    self.announce_selection();
-                }
-            } else {
-                if requires_full_rebuild {
-                    self.rebuild_panel(message.panel_index);
-                } else if !should_append.is_empty() {
-                    self.append_entries_to_panel(message.panel_index, &should_append);
-                }
+                panel.selected = panel.selected.min(panel.entries.len().saturating_sub(1));
             }
-        }
-    }
-
-    unsafe fn process_search_messages(&mut self) {
-        while let Ok(message) = self.search_receiver.try_recv() {
-            let panel = &mut self.panels[message.panel_index];
-            if panel.search_generation != message.generation {
-                continue;
-            }
-
-            panel.search_in_progress = false;
-
-            if let Some(error) = message.error {
-                panel.entries = vec![PanelEntry::search_empty()];
-                panel.selected = 0;
+            let (list, label, selected) = (panel.list_hwnd, panel.label_hwnd, panel.selected);
+            if message.first_chunk {
                 self.rebuild_panel(message.panel_index);
-                self.report_error(error);
-                continue;
+            } else {
+                self.append_entries_to_panel(
+                    message.panel_index,
+                    &self.panels[message.panel_index].entries[start..],
+                );
             }
-
-            let mut entries = message.entries;
-            if entries.is_empty() {
-                entries.push(PanelEntry::search_empty());
-            }
-
-            panel.entries = entries;
-            panel.marked.retain(|path| {
-                panel
-                    .entries
-                    .iter()
-                    .any(|entry| entry.path.as_deref() == Some(path.as_path()))
-            });
-            panel.selected = 0;
-            if let Some(path) = message.preferred_path.as_deref() {
-                panel.select_path(path);
-            }
-
-            self.rebuild_panel(message.panel_index);
-            if self.active_panel == message.panel_index {
-                self.focus_panel(message.panel_index, false);
-                self.notify(format!(
-                    "znaleziono {}",
-                    pluralized_elements(message.match_count)
-                ));
+            if message.last_chunk {
+                self.update_listbox_view(list, selected);
+                SetWindowTextW(
+                    label,
+                    wide(&self.panels[message.panel_index].location_label()).as_ptr(),
+                );
+                if self.active_panel == message.panel_index && GetFocus() == list {
+                    if search {
+                        self.notify(format!("znaleziono {}", pluralized_elements(matches)));
+                    } else {
+                        self.announce_selection();
+                    }
+                    self.update_media_preview_for_focus();
+                }
             }
         }
     }
@@ -4197,21 +4023,24 @@ impl AppState {
         let panel = &self.panels[panel_index];
         SetWindowTextW(panel.label_hwnd, wide(&panel.location_label()).as_ptr());
         SendMessageW(panel.list_hwnd, LB_RESETCONTENT, 0, 0);
-        for entry in &panel.entries {
-            let marked = entry
-                .path
-                .as_ref()
-                .map(|path| panel.marked.contains(path))
-                .unwrap_or(false);
-            let text = wide(&entry.visual_label(marked, self.view_options));
-            SendMessageW(panel.list_hwnd, LB_ADDSTRING, 0, text.as_ptr() as LPARAM);
-        }
+        self.append_entries_to_panel(panel_index, &panel.entries);
         self.update_listbox_view(panel.list_hwnd, panel.selected);
         InvalidateRect(panel.list_hwnd, null(), 1);
     }
 
     unsafe fn append_entries_to_panel(&self, panel_index: usize, entries: &[PanelEntry]) {
         let panel = &self.panels[panel_index];
+        use windows_sys::Win32::UI::WindowsAndMessaging::{LB_INITSTORAGE, WM_SETREDRAW};
+        if entries.is_empty() {
+            return;
+        }
+        SendMessageW(panel.list_hwnd, WM_SETREDRAW, 0, 0);
+        SendMessageW(
+            panel.list_hwnd,
+            LB_INITSTORAGE,
+            entries.len(),
+            (entries.len() * 96) as LPARAM,
+        );
         for entry in entries {
             let marked = entry
                 .path
@@ -4221,6 +4050,7 @@ impl AppState {
             let text = wide(&entry.visual_label(marked, self.view_options));
             SendMessageW(panel.list_hwnd, LB_ADDSTRING, 0, text.as_ptr() as LPARAM);
         }
+        SendMessageW(panel.list_hwnd, WM_SETREDRAW, 1, 0);
         InvalidateRect(panel.list_hwnd, null(), 1);
     }
 
@@ -4905,8 +4735,22 @@ impl AppState {
         if !panel.marked.insert(path.clone()) {
             panel.marked.remove(&path);
         }
-        self.rebuild_panel(panel_index);
-        self.update_listbox_view(self.panels[panel_index].list_hwnd, selected);
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            LB_DELETESTRING, LB_GETTOPINDEX, LB_INSERTSTRING,
+        };
+        let label = wide(
+            &panel.entries[selected].visual_label(panel.marked.contains(&path), self.view_options),
+        );
+        let top = SendMessageW(panel.list_hwnd, LB_GETTOPINDEX, 0, 0);
+        SendMessageW(panel.list_hwnd, LB_DELETESTRING, selected, 0);
+        SendMessageW(
+            panel.list_hwnd,
+            LB_INSERTSTRING,
+            selected,
+            label.as_ptr() as LPARAM,
+        );
+        SendMessageW(panel.list_hwnd, LB_SETCURSEL, selected, 0);
+        SendMessageW(panel.list_hwnd, LB_SETTOPINDEX, top as usize, 0);
         self.focus_panel(panel_index, false);
         self.notify(
             self.panels[panel_index]
@@ -4976,7 +4820,12 @@ impl AppState {
             let preferred_path = self.panels[panel_index]
                 .selected_entry()
                 .and_then(|entry| entry.path.clone());
-            self.refresh_panel_after_mutation(panel_index, preferred_path)?;
+            if !matches!(
+                self.panels[panel_index].location,
+                PanelLocation::Drives | PanelLocation::NetworkResources
+            ) {
+                self.request_panel_entries(panel_index, preferred_path, true);
+            }
         }
         self.focus_panel(self.active_panel, false);
         self.notify("odświeżono widok");
@@ -5026,7 +4875,7 @@ impl AppState {
         recursive: bool,
         preferred_path: Option<PathBuf>,
     ) -> io::Result<()> {
-        let Some(base_dir) = self.panels[panel_index].current_dir_owned() else {
+        if self.panels[panel_index].current_dir().is_none() {
             return Err(io::Error::other("wyszukiwanie działa tylko w katalogu"));
         };
         let pattern = pattern.trim();
@@ -5035,55 +4884,14 @@ impl AppState {
                 "wyrażenie do wyszukania nie może być puste",
             ));
         }
-        let generation = {
-            let panel = &mut self.panels[panel_index];
-            panel.search_generation = panel.search_generation.wrapping_add(1);
-            panel.search_state = Some(SearchState {
-                pattern: pattern.to_string(),
-                recursive,
-            });
-            panel.search_in_progress = true;
-            panel.loading = false;
-            panel.pending_select = None;
-            panel.pending_key = None;
-            panel.entries = vec![PanelEntry::search_loading()];
-            panel.selected = 0;
-            panel.search_generation
-        };
-        self.rebuild_panel(panel_index);
-        self.focus_panel(panel_index, false);
-        self.notify("trwa wyszukiwanie");
-        UpdateWindow(self.hwnd);
-        let sender = self.search_sender.clone();
-        let hwnd = self.hwnd as usize;
-        let view_options = self.view_options;
-        let pattern = pattern.to_string();
-        thread::spawn(move || {
-            let result = compile_search_regex(&pattern)
-                .and_then(|regex| search_entries(&base_dir, recursive, &regex, view_options));
-            let message = match result {
-                Ok(entries) => SearchMessage {
-                    panel_index,
-                    generation,
-                    match_count: entries.len(),
-                    entries,
-                    preferred_path,
-                    error: None,
-                },
-                Err(error) => SearchMessage {
-                    panel_index,
-                    generation,
-                    match_count: 0,
-                    entries: Vec::new(),
-                    preferred_path,
-                    error: Some(error.to_string()),
-                },
-            };
-            let _ = sender.send(message);
-            unsafe {
-                SendMessageW(hwnd as HWND, WM_SEARCH_EVENT, 0, 0);
-            }
+        self.panels[panel_index].search_state = Some(SearchState {
+            pattern: pattern.to_owned(),
+            recursive,
         });
+        self.start_panel_load(panel_index, preferred_path);
+        if self.active_panel == panel_index {
+            self.notify("trwa wyszukiwanie");
+        }
         Ok(())
     }
 
@@ -5091,8 +4899,6 @@ impl AppState {
         if !self.panels[panel_index].is_search_active() {
             return;
         }
-        self.panels[panel_index].search_generation =
-            self.panels[panel_index].search_generation.wrapping_add(1);
         self.panels[panel_index].search_in_progress = false;
         let preferred = self.panels[panel_index]
             .selected_entry()
@@ -8401,6 +8207,46 @@ impl AppState {
         }
     }
 
+    fn terminal_command(&self, panel_index: usize) -> Option<Command> {
+        let panel = &self.panels[panel_index];
+        let entry = panel.selected_entry()?;
+        if !matches!(entry.kind, EntryKind::Directory | EntryKind::Drive) {
+            return None;
+        }
+        let path = entry.link_target.as_deref().or(entry.path.as_deref())?;
+        let system = PathBuf::from(std::env::var_os("SystemRoot")?).join("System32");
+        let mut command = match &panel.location {
+            PanelLocation::Filesystem(_)
+            | PanelLocation::FavoriteDirectories
+            | PanelLocation::Drives => {
+                let mut cmd = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"));
+                cmd.args(["-NoLogo", "-NoProfile", "-NoExit"])
+                    .current_dir(path);
+                cmd
+            }
+            PanelLocation::Remote(remote) if remote.resource.protocol == NetworkProtocol::Sftp => {
+                let resource = &remote.resource;
+                let (host, port) = parse_host_and_port(&resource.host, 22);
+                let mut cmd = Command::new(system.join(r"OpenSSH\ssh.exe"));
+                cmd.args(["-t", "-p", &port.to_string()]);
+                if !resource.username.is_empty() {
+                    cmd.arg("-l").arg(&resource.username);
+                }
+                if !resource.ssh_key.is_empty() {
+                    cmd.arg("-i").arg(&resource.ssh_key);
+                }
+                cmd.arg("--").arg(host).arg(format!(
+                    "cd {} && exec \"${{SHELL:-/bin/sh}}\" -i",
+                    shell_quote_posix(&remote_shell_path(path))
+                ));
+                cmd
+            }
+            _ => return None,
+        };
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE);
+        Some(command)
+    }
+
     unsafe fn handle_command(&mut self, wparam: WPARAM, lparam: LPARAM) {
         let code = hiword(wparam as u32);
         let id = loword(wparam as u32) as i32;
@@ -8429,6 +8275,13 @@ impl AppState {
         }
 
         match id as u16 {
+            IDM_TERMINAL => {
+                if let Some(mut cmd) = self.terminal_command(self.active_panel) {
+                    if let Err(error) = cmd.spawn() {
+                        self.report_error(format!("Nie udało się otworzyć terminala: {error}"));
+                    }
+                }
+            }
             IDM_RENAME => self.handle_panel_action(self.active_panel, PanelAction::Rename),
             IDM_COPY => self.handle_panel_action(self.active_panel, PanelAction::Copy),
             IDM_MOVE => self.handle_panel_action(self.active_panel, PanelAction::Move),
@@ -8471,6 +8324,19 @@ impl AppState {
             IDM_CHECKSUM_VERIFY => self.verify_checksum_for_selection(self.active_panel),
             IDM_SEARCH => self.handle_panel_action(self.active_panel, PanelAction::Search),
             IDM_REFRESH => self.handle_panel_action(self.active_panel, PanelAction::Refresh),
+            IDM_SORT_FIRST..=IDM_SORT_LAST | IDM_FOLDERS_FIRST => {
+                if id as u16 == IDM_FOLDERS_FIRST {
+                    self.view_options.sort.folders_first = !self.view_options.sort.folders_first;
+                } else {
+                    let index = usize::from(id as u16 - IDM_SORT_FIRST);
+                    self.view_options.sort.by = SortBy::MENU[index / 2].0;
+                    self.view_options.sort.descending = index % 2 == 1;
+                }
+                self.save_settings_or_report();
+                if let Err(error) = self.refresh_view_options() {
+                    self.report_error(error);
+                }
+            }
             IDM_VIEW_SIZE => {
                 self.view_options.show_size = !self.view_options.show_size;
                 self.save_settings_or_report();
@@ -8531,6 +8397,9 @@ impl AppState {
     }
 
     unsafe fn cleanup(&mut self) {
+        for panel in &self.panels {
+            panel.load_cancel.store(true, Ordering::Relaxed);
+        }
         if let Some(preview) = &mut self.media_preview {
             preview.shutdown();
         }
@@ -8627,7 +8496,31 @@ fn run() -> Result<(), String> {
         UpdateWindow(hwnd);
 
         let mut message: MSG = std::mem::zeroed();
+        let mut context_f10 = false;
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+            };
+            if message.wParam == 0x79 {
+                if matches!(message.message, WM_SYSKEYDOWN | WM_KEYDOWN)
+                    && (shift_pressed() || context_f10)
+                {
+                    context_f10 = true;
+                    continue;
+                }
+                if matches!(message.message, WM_SYSKEYUP | WM_KEYUP)
+                    && std::mem::take(&mut context_f10)
+                {
+                    if let Some(app) = app_state_mut(hwnd) {
+                        if let Some(panel) =
+                            app.panels.iter().position(|p| p.list_hwnd == GetFocus())
+                        {
+                            app.handle_panel_action(panel, PanelAction::ContextMenu);
+                        }
+                    }
+                    continue;
+                }
+            }
             if handle_main_clipboard_shortcut(hwnd, &message) {
                 continue;
             }
@@ -8645,6 +8538,7 @@ unsafe fn handle_main_clipboard_shortcut(main_hwnd: HWND, message: &MSG) -> bool
             0x43 => Some(PanelAction::ClipboardCopy),
             0x58 => Some(PanelAction::ClipboardCut),
             0x56 => Some(PanelAction::ClipboardPaste),
+            0x4D if message.lParam & (1 << 30) == 0 => Some(PanelAction::ContextMenu),
             _ => None,
         },
         WM_COPY_MSG => Some(PanelAction::ClipboardCopy),
@@ -8734,12 +8628,6 @@ unsafe extern "system" fn main_window_proc(
             }
             0
         }
-        WM_SEARCH_EVENT => {
-            if let Some(app) = app_state_mut(hwnd) {
-                app.process_search_messages();
-            }
-            0
-        }
         WM_MEDIA_PREVIEW_EVENT => {
             if let Some(app) = app_state_mut(hwnd) {
                 app.process_media_preview_messages();
@@ -8823,8 +8711,6 @@ unsafe extern "system" fn listbox_subclass_proc(
                 0x43 if ctrl_pressed() => Some(PanelAction::ClipboardCopy),
                 0x58 if ctrl_pressed() => Some(PanelAction::ClipboardCut),
                 0x56 if ctrl_pressed() => Some(PanelAction::ClipboardPaste),
-                0x4D if ctrl_pressed() => Some(PanelAction::ContextMenu),
-                0x79 if shift_pressed() => Some(PanelAction::ContextMenu),
                 0x72 => Some(PanelAction::MediaPreview),
                 0x71 => Some(PanelAction::Rename),
                 0x74 => Some(PanelAction::Copy),
@@ -11303,7 +11189,25 @@ unsafe extern "system" fn progress_dialog_proc(
             };
             while let Ok(event) = state.receiver.try_recv() {
                 match event {
-                    ProgressEvent::Update(lines) => {
+                    ProgressEvent::Measured(_, _) | ProgressEvent::Update(_) => {
+                        let (lines, value) = match event {
+                            ProgressEvent::Measured(lines, value) => (lines, value),
+                            ProgressEvent::Update(lines) => (lines, None),
+                            _ => unreachable!(),
+                        };
+                        if let Some(value) = value {
+                            let next = value.min(99);
+                            if next > state.spoken_percent {
+                                let message = (state.spoken_percent + 1..=next)
+                                    .map(|p| format!("{p} procent"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                state.spoken_percent = next;
+                                if let Some(app) = app_state_mut(state.owner) {
+                                    app.nvda.speak_non_interrupting(&message);
+                                }
+                            }
+                        }
                         state.lines = lines;
                         state.current_line =
                             state.current_line.min(state.lines.len().saturating_sub(1));
@@ -11367,20 +11271,23 @@ unsafe extern "system" fn progress_dialog_proc(
                         if !state.info_hwnd.is_null() {
                             set_progress_text(state.info_hwnd, &state.lines, state.current_line);
                         }
-                        if !speech.is_empty() && !should_auto_close_retryable {
-                            if let Some(app) = app_state_mut(state.owner) {
-                                app.nvda.speak_non_interrupting(&speech);
-                            }
-                        }
                         if should_auto_close || should_auto_close_retryable {
+                            let owner = state.owner;
                             state.done = true;
                             DestroyWindow(hwnd);
+                            if !should_auto_close_retryable && !speech.is_empty() {
+                                if let Some(app) = app_state_mut(owner) {
+                                    app.nvda.speak(&speech);
+                                }
+                            }
                             return 0;
                         }
                         SetWindowTextW(state.action_hwnd, wide("Zamknij").as_ptr());
                         EnableWindow(state.action_hwnd, 1);
                         SetFocus(state.action_hwnd);
-                        speak_control_text(state.owner, state.action_hwnd);
+                        if let Some(app) = app_state_mut(state.owner) {
+                            app.nvda.speak(&format!("{speech}. Zamknij, przycisk"));
+                        }
                     }
                 }
             }
@@ -12364,6 +12271,22 @@ unsafe fn show_choice_prompt(
 }
 
 impl ProgressReporter {
+    fn meter<T>(&self, inner: T) -> progress_io::Meter<T> {
+        progress_io::Meter::new(inner, self)
+    }
+
+    fn staged<T>(&mut self, upload: bool, action: impl FnOnce(&mut Self) -> T) -> T {
+        self.phase = if upload {
+            progress_io::Phase::Upload(self.processed)
+        } else {
+            progress_io::Phase::Download(self.processed)
+        };
+        let result = action(self);
+        self.processed = self.phase.visible(self.processed);
+        self.phase = progress_io::Phase::Direct;
+        result
+    }
+
     fn new(
         sender: Sender<ProgressEvent>,
         notify_hwnd: HWND,
@@ -12379,6 +12302,8 @@ impl ProgressReporter {
             action,
             total,
             processed: ItemCounts::default(),
+            phase: progress_io::Phase::Direct,
+            last_percent: None,
             started_at: Instant::now(),
             last_sent: Instant::now() - Duration::from_secs(1),
             last_lines: Vec::new(),
@@ -12390,9 +12315,16 @@ impl ProgressReporter {
     }
 
     fn update(&mut self, status: &str, current: Option<&Path>, destination: Option<&Path>) {
-        self.status = status.to_string();
-        self.current = current.map(Path::to_path_buf);
-        self.destination = destination.map(Path::to_path_buf);
+        if self.status != status {
+            self.status.clear();
+            self.status.push_str(status);
+        }
+        if self.current.as_deref() != current {
+            self.current = current.map(Path::to_path_buf);
+        }
+        if self.destination.as_deref() != destination {
+            self.destination = destination.map(Path::to_path_buf);
+        }
         self.send_update_if_due(false);
     }
 
@@ -12449,6 +12381,13 @@ impl ProgressReporter {
     }
 
     fn finish(&mut self, status: &str, speech: String, outcome: WorkerOutcome) {
+        let speech = if outcome == WorkerOutcome::Success
+            && progress_io::percent(self.phase.visible(self.processed), self.total) == Some(100)
+        {
+            format!("100 procent. {speech}")
+        } else {
+            speech
+        };
         self.status = status.to_string();
         self.current = None;
         self.destination = None;
@@ -12464,12 +12403,22 @@ impl ProgressReporter {
     }
 
     fn send_update_if_due(&mut self, force: bool) {
+        let value = progress_io::percent(self.phase.visible(self.processed), self.total);
+        if !force
+            && value == self.last_percent
+            && self.last_sent.elapsed() < Duration::from_millis(250)
+        {
+            return;
+        }
         let lines = self.current_lines();
         if !force && lines == self.last_lines {
             return;
         }
-        if force || self.last_sent.elapsed() >= Duration::from_millis(250) {
-            let _ = self.sender.send(ProgressEvent::Update(lines.clone()));
+        self.last_percent = value;
+        {
+            let _ = self
+                .sender
+                .send(ProgressEvent::Measured(lines.clone(), value));
             unsafe {
                 PostMessageW(self.notify_hwnd, WM_PROGRESS_EVENT, 0, 0);
             }
@@ -12484,7 +12433,7 @@ impl ProgressReporter {
             &self.status,
             self.current.as_deref(),
             self.destination.as_deref(),
-            self.processed,
+            self.phase.visible(self.processed),
             self.total,
             self.started_at.elapsed(),
         )
@@ -12509,6 +12458,7 @@ where
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let shared_outcome = Arc::new(Mutex::new(WorkerOutcome::Canceled));
     let state = Box::new(ProgressDialogState {
+        spoken_percent: 0,
         owner,
         lines: initial_lines,
         done: false,
@@ -12713,8 +12663,16 @@ unsafe fn create_listbox(parent: HWND, id: i32) -> Result<HWND, String> {
     }
 }
 
-unsafe fn create_context_popup_menu() -> HMENU {
+unsafe fn create_context_popup_menu(terminal: bool) -> HMENU {
     let menu = CreatePopupMenu();
+    if terminal {
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            IDM_TERMINAL as usize,
+            wide("Otwórz w terminalu").as_ptr(),
+        );
+    }
     AppendMenuW(
         menu,
         MF_STRING,
@@ -13614,20 +13572,6 @@ unsafe fn set_progress_text(hwnd: HWND, lines: &[String], current_line: usize) {
     SetWindowTextW(hwnd, wide(&text).as_ptr());
 }
 
-fn progress_ratio(processed: ItemCounts, total: ItemCounts) -> f64 {
-    if total.bytes > 0 {
-        (processed.bytes as f64 / total.bytes as f64).clamp(0.0, 1.0)
-    } else {
-        let processed_items = processed.files + processed.directories;
-        let total_items = total.files + total.directories;
-        if total_items == 0 {
-            1.0
-        } else {
-            (processed_items as f64 / total_items as f64).clamp(0.0, 1.0)
-        }
-    }
-}
-
 fn format_duration(duration: Duration) -> String {
     let total_seconds = duration.as_secs();
     let hours = total_seconds / 3600;
@@ -13657,7 +13601,9 @@ fn build_progress_lines(
     total: ItemCounts,
     elapsed: Duration,
 ) -> Vec<String> {
-    let percent = progress_ratio(processed, total) * 100.0;
+    let percent = progress_io::percent(processed, total)
+        .map(|v| format!("{v}%"))
+        .unwrap_or_else(|| "nieznany".to_string());
     let elapsed_seconds = elapsed.as_secs_f64();
     let speed = if elapsed_seconds > 0.0 {
         processed.bytes as f64 / elapsed_seconds
@@ -13673,7 +13619,7 @@ fn build_progress_lines(
     let mut lines = vec![
         format!("Operacja: {action}"),
         status.to_string(),
-        format!("Procent: {percent:.0}%"),
+        format!("Procent: {percent}"),
         format!(
             "Dane: {} z {}",
             format_bytes(processed.bytes),
@@ -14451,23 +14397,17 @@ fn read_network_resource_entries(resources: &[NetworkResource]) -> Vec<PanelEntr
     entries
 }
 
-fn read_favorite_entries(
-    favorites: &[PathBuf],
-    directories_only: bool,
-    view_options: ViewOptions,
-) -> Vec<PanelEntry> {
-    let mut entries = favorites
+fn read_favorite_entries(favorites: &[PathBuf], directories_only: bool) -> Vec<PanelEntry> {
+    favorites
         .iter()
         .filter_map(|path| {
-            let entry = PanelEntry::from_path(path.clone(), view_options).ok()?;
+            let entry = PanelEntry::from_path(path.clone()).ok()?;
             match (directories_only, entry.kind) {
                 (true, EntryKind::Directory) | (false, EntryKind::File) => Some(entry),
                 _ => None,
             }
         })
-        .collect::<Vec<_>>();
-    entries.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
-    entries
+        .collect()
 }
 
 fn open_network_resource(resource: &NetworkResource) -> io::Result<()> {
@@ -14856,11 +14796,8 @@ fn list_sftp_children_via_sudo(
     Ok(entries)
 }
 
-fn read_sftp_entries_via_sudo(
-    remote: &RemoteLocation,
-    view_options: ViewOptions,
-) -> io::Result<Vec<PanelEntry>> {
-    let mut entries = list_sftp_children_via_sudo(remote, &remote.path)?
+fn read_sftp_entries_via_sudo(remote: &RemoteLocation) -> io::Result<Vec<PanelEntry>> {
+    let entries = list_sftp_children_via_sudo(remote, &remote.path)?
         .into_iter()
         .map(|(name, path, is_dir, size)| PanelEntry {
             name: name.clone(),
@@ -14872,11 +14809,7 @@ fn read_sftp_entries_via_sudo(
             } else {
                 EntryKind::File
             },
-            size_bytes: if view_options.show_size && !is_dir {
-                Some(size)
-            } else {
-                None
-            },
+            size_bytes: (!is_dir).then_some(size),
             type_label: if is_dir {
                 Some("katalog".to_string())
             } else {
@@ -14886,11 +14819,6 @@ fn read_sftp_entries_via_sudo(
             modified_label: None,
         })
         .collect::<Vec<_>>();
-    entries.sort_by(|left, right| match (left.kind, right.kind) {
-        (EntryKind::Directory, EntryKind::File) => std::cmp::Ordering::Less,
-        (EntryKind::File, EntryKind::Directory) => std::cmp::Ordering::Greater,
-        _ => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
-    });
     Ok(entries)
 }
 
@@ -14906,11 +14834,13 @@ fn download_sftp_file_via_sudo_to_temp(
     .ok()
     .and_then(|output| output.trim().parse::<u64>().ok())
     .unwrap_or(0);
-    progress.total = ItemCounts {
-        files: 1,
-        directories: 0,
-        bytes: size,
-    };
+    if progress.total.files == 0 && progress.total.directories == 0 {
+        progress.total = ItemCounts {
+            files: 1,
+            directories: 0,
+            bytes: size,
+        };
+    }
 
     let file_name = path
         .file_name()
@@ -14947,16 +14877,19 @@ fn download_sftp_file_via_sudo_to_temp(
     )?;
 
     let mut client = connect_remote_client(&remote.resource)?;
-    let result = client.download_to(&remote_temp, Box::new(fs::File::create(&local_path)?));
+    let result = client.download_to(
+        &remote_temp,
+        Box::new(progress.meter(fs::File::create(&local_path)?)),
+    );
     let _ = client.remove_file(&remote_temp);
     client.disconnect();
     match result {
-        Ok(_) => {
+        Ok(bytes) => {
             progress.add_counts(
                 ItemCounts {
                     files: 1,
                     directories: 0,
-                    bytes: size,
+                    bytes,
                 },
                 "Plik pobrany.",
                 Some(path),
@@ -15569,7 +15502,18 @@ fn connect_remote_client(resource: &NetworkResource) -> io::Result<RemoteClient>
             } else {
                 resource.password.as_str()
             };
-            let mut client = RemoteClient::WebDav(WebDAVFs::new(username, password, &base_url));
+            let transfer = HttpSession {
+                resource: resource.clone(),
+                client: HttpClient::builder()
+                    .connect_timeout(Duration::from_secs(15))
+                    .timeout(None)
+                    .build()
+                    .map_err(reqwest_error_to_io)?,
+                base_url: Url::parse(&format!("{}/", base_url.trim_end_matches('/')))
+                    .map_err(io::Error::other)?,
+            };
+            let mut client =
+                RemoteClient::WebDav(WebDAVFs::new(username, password, &base_url), transfer);
             client.connect()?;
             Ok(client)
         }
@@ -15585,29 +15529,21 @@ fn connect_remote_client(resource: &NetworkResource) -> io::Result<RemoteClient>
     }
 }
 
-fn read_remote_entries(
-    remote: &RemoteLocation,
-    view_options: ViewOptions,
-) -> io::Result<Vec<PanelEntry>> {
+fn read_remote_entries(remote: &RemoteLocation) -> io::Result<Vec<PanelEntry>> {
     if is_sftp_sudo_location(remote) {
-        return read_sftp_entries_via_sudo(remote, view_options);
+        return read_sftp_entries_via_sudo(remote);
     }
     let mut client = connect_remote_client(&remote.resource)?;
-    let mut entries = client
+    let entries = client
         .list_dir(&remote.path)?
         .into_iter()
         .filter(|file| {
             let name = file.name();
             name != "." && name != ".."
         })
-        .map(|file| PanelEntry::from_remote_file(file, view_options))
+        .map(PanelEntry::from_remote_file)
         .collect::<Vec<_>>();
     client.disconnect();
-    entries.sort_by(|left, right| match (left.kind, right.kind) {
-        (EntryKind::Directory, EntryKind::File) => std::cmp::Ordering::Less,
-        (EntryKind::File, EntryKind::Directory) => std::cmp::Ordering::Greater,
-        _ => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
-    });
     Ok(entries)
 }
 
@@ -15616,6 +15552,7 @@ struct ArchiveListItem {
     path: PathBuf,
     is_dir: bool,
     size: Option<u64>,
+    created_label: Option<String>,
     modified_label: Option<String>,
 }
 
@@ -16635,6 +16572,10 @@ fn parse_archive_list(archive: &Path) -> io::Result<Vec<ArchiveListItem>> {
             path,
             is_dir,
             size,
+            created_label: record
+                .get("Created")
+                .filter(|s| !s.trim().is_empty())
+                .cloned(),
             modified_label,
         });
         record.clear();
@@ -16654,10 +16595,7 @@ fn parse_archive_list(archive: &Path) -> io::Result<Vec<ArchiveListItem>> {
     Ok(items)
 }
 
-fn read_archive_entries(
-    archive: &ArchiveLocation,
-    view_options: ViewOptions,
-) -> io::Result<Vec<PanelEntry>> {
+fn read_archive_entries(archive: &ArchiveLocation) -> io::Result<Vec<PanelEntry>> {
     let inside = normalize_archive_inner_path(&archive.inside_path);
     let prefix = archive_inner_to_7z_arg(&inside);
     let prefix = prefix.trim_matches('/').to_string();
@@ -16695,6 +16633,7 @@ fn read_archive_entries(
                     path: child_path,
                     is_dir: true,
                     size: None,
+                    created_label: None,
                     modified_label: None,
                 });
         } else {
@@ -16708,8 +16647,7 @@ fn read_archive_entries(
         }
     }
 
-    let mut directories = Vec::new();
-    let mut files = Vec::new();
+    let mut entries = Vec::with_capacity(direct.len());
     for item in direct.into_values() {
         let name = archive_entry_name(&item.path);
         let entry = PanelEntry {
@@ -16722,33 +16660,18 @@ fn read_archive_entries(
             } else {
                 EntryKind::File
             },
-            size_bytes: if view_options.show_size && !item.is_dir {
-                item.size
-            } else {
-                None
-            },
+            size_bytes: if !item.is_dir { item.size } else { None },
             type_label: if item.is_dir {
                 Some("katalog".to_string())
             } else {
                 Some(infer_file_type(&name))
             },
-            created_label: None,
-            modified_label: if view_options.show_modified {
-                item.modified_label
-            } else {
-                None
-            },
+            created_label: item.created_label.map(EntryDate::Archive),
+            modified_label: item.modified_label.map(EntryDate::Archive),
         };
-        if item.is_dir {
-            directories.push(entry);
-        } else {
-            files.push(entry);
-        }
+        entries.push(entry);
     }
-    directories.sort_by_key(|entry| entry.name.to_lowercase());
-    files.sort_by_key(|entry| entry.name.to_lowercase());
-    directories.extend(files);
-    Ok(directories)
+    Ok(entries)
 }
 
 fn archive_item_matches_selection(item_path: &Path, selected_items: &[PathBuf]) -> bool {
@@ -16798,11 +16721,13 @@ fn download_remote_file_to_temp_with_progress(
     }
     let mut client = connect_remote_client(&remote.resource)?;
     let entry = client.stat(path)?;
-    progress.total = ItemCounts {
-        files: 1,
-        directories: 0,
-        bytes: entry.metadata().size,
-    };
+    if progress.total.files == 0 && progress.total.directories == 0 {
+        progress.total = ItemCounts {
+            files: 1,
+            directories: 0,
+            bytes: entry.metadata().size,
+        };
+    }
     let file_name = path
         .file_name()
         .map(|item| item.to_string_lossy().to_string())
@@ -16813,15 +16738,18 @@ fn download_remote_file_to_temp_with_progress(
         &format!("{}_{}", remote.resource.effective_display_name(), file_name),
     )?;
     progress.update("Pobieranie pliku z zasobu.", Some(path), Some(&local_path));
-    let result = client.download_to(path, Box::new(fs::File::create(&local_path)?));
+    let result = client.download_to(
+        path,
+        Box::new(progress.meter(fs::File::create(&local_path)?)),
+    );
     client.disconnect();
     match result {
-        Ok(_) => {
+        Ok(bytes) => {
             progress.add_counts(
                 ItemCounts {
                     files: 1,
                     directories: 0,
-                    bytes: entry.metadata().size,
+                    bytes,
                 },
                 "Plik pobrany.",
                 Some(path),
@@ -16865,7 +16793,7 @@ fn download_remote_file_to_temp_for_preview(
     let result = client.download_to(path, Box::new(writer));
     client.disconnect();
     match result {
-        Ok(_) if cancel_flag.load(Ordering::Relaxed) => {
+        _ if cancel_flag.load(Ordering::Relaxed) => {
             let _ = fs::remove_file(&local_path);
             Err(io::Error::new(io::ErrorKind::Interrupted, "anulowano"))
         }
@@ -16931,7 +16859,7 @@ fn download_sftp_file_via_sudo_to_temp_for_preview(
     let _ = client.remove_file(&remote_temp);
     client.disconnect();
     match result {
-        Ok(_) if cancel_flag.load(Ordering::Relaxed) => {
+        _ if cancel_flag.load(Ordering::Relaxed) => {
             let _ = fs::remove_file(&local_path);
             Err(io::Error::new(io::ErrorKind::Interrupted, "anulowano"))
         }
@@ -18111,55 +18039,51 @@ fn probe_banner(host: &str, port: u16, request: Option<String>) -> Option<String
     Some(String::from_utf8_lossy(&buffer[..read]).to_string())
 }
 
-fn search_entries(
+fn read_filesystem_entries(
     root: &Path,
-    recursive: bool,
-    regex: &Regex,
-    view_options: ViewOptions,
+    search: Option<&SearchState>,
+    cancel: &AtomicBool,
 ) -> io::Result<Vec<PanelEntry>> {
-    let mut directories = Vec::new();
-    let mut files = Vec::new();
-    collect_search_entries(
-        root,
-        recursive,
-        regex,
-        view_options,
-        &mut directories,
-        &mut files,
-    )?;
-    directories.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
-    files.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
-    directories.extend(files);
-    Ok(directories)
-}
-
-fn collect_search_entries(
-    root: &Path,
-    recursive: bool,
-    regex: &Regex,
-    view_options: ViewOptions,
-    directories: &mut Vec<PanelEntry>,
-    files: &mut Vec<PanelEntry>,
-) -> io::Result<()> {
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        let path = entry.path();
-        let panel_entry = match PanelEntry::from_path(path.clone(), view_options) {
-            Ok(panel_entry) => panel_entry,
+    let regex = search
+        .map(|s| compile_search_regex(&s.pattern))
+        .transpose()?;
+    let recursive = search.is_some_and(|s| s.recursive);
+    let mut entries = Vec::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let listing = match fs::read_dir(&dir) {
+            Ok(listing) => listing,
+            Err(error) if dir == root => return Err(error),
             Err(_) => continue,
         };
-        if regex.is_match(&panel_entry.name) {
-            if panel_entry.kind == EntryKind::Directory {
-                directories.push(panel_entry.clone());
-            } else if panel_entry.kind == EntryKind::File {
-                files.push(panel_entry.clone());
+        for item in listing.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(Vec::new());
+            }
+            if recursive
+                && item.file_type().is_ok_and(|t| t.is_dir())
+                && item.metadata().is_ok_and(|m| {
+                    m.file_attributes()
+                        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                        == 0
+                })
+            {
+                pending.push(item.path());
+            }
+            if regex
+                .as_ref()
+                .is_none_or(|r| r.is_match(&item.file_name().to_string_lossy()))
+            {
+                if let Ok(entry) = PanelEntry::from_dir_entry(item) {
+                    entries.push(entry);
+                }
             }
         }
-        if recursive && panel_entry.kind == EntryKind::Directory {
-            let _ = collect_search_entries(&path, true, regex, view_options, directories, files);
+        if cancel.load(Ordering::Relaxed) {
+            break;
         }
     }
-    Ok(())
+    Ok(entries)
 }
 
 fn summarize_path(path: &Path) -> io::Result<ItemCounts> {
@@ -18805,7 +18729,7 @@ unsafe fn copy_local_to_remote_via_sudo(
         let result = client.create_file(
             &temp_remote,
             &remote_metadata_from_local(&metadata),
-            Box::new(fs::File::open(source)?),
+            Box::new(progress.meter(fs::File::open(source)?)),
         );
         client.disconnect();
         match result {
@@ -19184,14 +19108,16 @@ unsafe fn copy_remote_to_remote_via_temp_with_fallbacks(
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| "remote-item".to_string());
     let temp_path = unique_temp_file_path("AmigaFmNativeRemoteBridge", &file_name)?;
-    let download_result = copy_remote_to_local_with_sftp_fallback(
-        source_remote,
-        source_fallback,
-        source,
-        &temp_path,
-        summary,
-        progress,
-    );
+    let download_result = progress.staged(false, |progress| {
+        copy_remote_to_local_with_sftp_fallback(
+            source_remote,
+            source_fallback,
+            source,
+            &temp_path,
+            summary,
+            progress,
+        )
+    });
     match download_result {
         Ok(OperationResult::Done) | Ok(OperationResult::Skipped) => {}
         Ok(OperationResult::Canceled) => {
@@ -19208,14 +19134,16 @@ unsafe fn copy_remote_to_remote_via_temp_with_fallbacks(
     }
 
     let upload_summary = summarize_path(&temp_path).unwrap_or(summary);
-    let upload_result = copy_local_to_remote_with_sftp_fallback(
-        destination_remote,
-        destination_fallback,
-        &temp_path,
-        destination,
-        upload_summary,
-        progress,
-    );
+    let upload_result = progress.staged(true, |progress| {
+        copy_local_to_remote_with_sftp_fallback(
+            destination_remote,
+            destination_fallback,
+            &temp_path,
+            destination,
+            upload_summary,
+            progress,
+        )
+    });
     let _ = remove_existing(&temp_path);
     upload_result.map_err(|error| io::Error::new(error.kind(), format!("cel SFTP: {error}")))
 }
@@ -19273,7 +19201,7 @@ unsafe fn copy_local_to_remote_with_client(
         let result = client.create_file(
             destination,
             &remote_metadata_from_local(&metadata),
-            Box::new(fs::File::open(source)?),
+            Box::new(progress.meter(fs::File::open(source)?)),
         );
         match result {
             Ok(bytes) => {
@@ -19397,7 +19325,10 @@ unsafe fn copy_remote_to_local_with_client(
     }
 
     progress.update("Kopiowanie pliku.", Some(source), Some(destination));
-    let result = client.download_to(source, Box::new(fs::File::create(destination)?));
+    let result = client.download_to(
+        source,
+        Box::new(progress.meter(fs::File::create(destination)?)),
+    );
     match result {
         Ok(bytes) => {
             progress.add_counts(
@@ -19487,7 +19418,20 @@ unsafe fn copy_remote_to_remote_with_clients(
     );
     let temp_path = unique_temp_file_path("AmigaFmNativeTransfers", &entry.name())?;
     {
-        let result = source_client.download_to(source, Box::new(fs::File::create(&temp_path)?));
+        let result = progress.staged(false, |p| -> io::Result<()> {
+            let bytes = source_client
+                .download_to(source, Box::new(p.meter(fs::File::create(&temp_path)?)))?;
+            p.add_counts(
+                ItemCounts {
+                    bytes,
+                    ..Default::default()
+                },
+                "Plik pobrany z zasobu źródłowego.",
+                Some(source),
+                Some(destination),
+            );
+            Ok(())
+        });
         if let Err(error) = result {
             let _ = fs::remove_file(&temp_path);
             if is_canceled_io_error(&error) || progress.is_canceled() {
@@ -19502,31 +19446,31 @@ unsafe fn copy_remote_to_remote_with_clients(
         Some(source),
         Some(destination),
     );
-    let upload_result = {
+    let upload_result = progress.staged(true, |progress| -> io::Result<()> {
+        let staged = fs::File::open(&temp_path)?;
         let metadata = RemoteMetadata::default()
             .file_type(RemoteFileType::File)
-            .size(entry.metadata().size);
-        destination_client.create_file(
+            .size(staged.metadata()?.len());
+        let bytes = destination_client.create_file(
             destination,
             &metadata,
-            Box::new(fs::File::open(&temp_path)?),
-        )
-    };
+            Box::new(progress.meter(staged)),
+        )?;
+        progress.add_counts(
+            ItemCounts {
+                files: 1,
+                directories: 0,
+                bytes,
+            },
+            "Plik skopiowany.",
+            Some(source),
+            Some(destination),
+        );
+        Ok(())
+    });
     let _ = fs::remove_file(&temp_path);
     match upload_result {
-        Ok(bytes) => {
-            progress.add_counts(
-                ItemCounts {
-                    files: 1,
-                    directories: 0,
-                    bytes,
-                },
-                "Plik skopiowany.",
-                Some(source),
-                Some(destination),
-            );
-            Ok(OperationResult::Done)
-        }
+        Ok(()) => Ok(OperationResult::Done),
         Err(error) if is_canceled_io_error(&error) || progress.is_canceled() => {
             let _ = destination_client.remove_file(destination);
             Ok(OperationResult::Canceled)

@@ -5,6 +5,9 @@ Amiga FM to lekki, natywny menedżer plików dla Windows napisany w Rust. Interf
 ## Najważniejsze funkcje
 
 - Dwa panele plików z obsługą klawiatury.
+- W menu Widok można sortować rosnąco lub malejąco według nazwy, daty utworzenia, daty modyfikacji, typu albo rozmiaru. Opcja „Wyświetlaj katalogi na początku listy plików” działa niezależnie od kierunku. Program zapamiętuje te ustawienia. Brakujące daty i rozmiary trafiają na koniec swojej grupy.
+- NVDA podaje postęp operacji co pełny procent. Zakończenie, anulowanie lub błąd mają pierwszeństwo przed zaległymi procentami. Przy kopiowaniu pomiędzy serwerami pobranie i wysłanie liczą się jako dwie połowy tej samej operacji.
+- „Otwórz w terminalu” w menu kontekstowym katalogu uruchamia PowerShell dla lokalnych dysków i udziałów Windows lub interaktywną sesję SSH dla SFTP. SSH może poprosić o zalogowanie i wymaga obsługi powłoki po stronie serwera.
 - Dostępność przez natywne kontrolki Win32 i komunikaty NVDA Controller Client.
 - Operacje na plikach: kopiowanie, przenoszenie, usuwanie, zmiana nazwy, tworzenie katalogów.
 - Schowek Windows: `Ctrl+C`, `Ctrl+X`, `Ctrl+V` między Amiga FM i innymi aplikacjami.
@@ -52,7 +55,7 @@ Pobierz najnowszy plik `AmigaFM-Setup-*.exe` z sekcji Releases i uruchom instala
 - `Delete`: usuwanie.
 - `Ctrl+F`: wyszukiwanie.
 - `Shift+F10` albo `Ctrl+M`: menu kontekstowe.
-- `Alt`: menu główne.
+- Lewy `Alt` albo `F10`: menu główne.
 - `Page Up` i `Page Down`: pierwszy i ostatni element listy.
 - `Escape`: wyjście z wyników wyszukiwania albo zamknięcie dialogu.
 - `Alt+F4`: zamknięcie programu z potwierdzeniem.
