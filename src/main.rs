@@ -2586,6 +2586,7 @@ enum PanelAction {
     UndoFileOperation,
     SelectFirst,
     SelectLast,
+    SelectPage(bool),
     PreviousSameExtension,
     NextSameExtension,
     BackgroundAudio(u8),
@@ -2741,6 +2742,7 @@ impl PanelAction {
             142 => Some(Self::RevealInExplorer),
             143 => Some(Self::CloudLinks),
             144..=145 => Some(Self::ExtendSelection(value == 145)),
+            146..=147 => Some(Self::SelectPage(value == 147)),
             _ => None,
         }
     }
@@ -2833,6 +2835,7 @@ impl PanelAction {
             Self::RevealInExplorer => 142,
             Self::CloudLinks => 143,
             Self::ExtendSelection(forward) => 144 + forward as WPARAM,
+            Self::SelectPage(forward) => 146 + forward as WPARAM,
         }
     }
 }
@@ -5266,6 +5269,7 @@ impl AppState {
                 let panel = &self.panels[panel_index];
                 self.select_visible_row(panel_index, panel.filter.len(panel.entries.len()).saturating_sub(1));
             }
+            PanelAction::SelectPage(forward) => self.select_visible_page(panel_index, forward),
             PanelAction::PreviousSameExtension | PanelAction::NextSameExtension => {
                 let forward = action == PanelAction::NextSameExtension;
                 if let Some(index) = self.panels[panel_index].file_with_same_extension(forward) {
@@ -5393,6 +5397,28 @@ impl AppState {
         let panel = &self.panels[panel_index];
         if let Some(index) = panel.filter.entry_index(row, panel.entries.len()) {
             self.select_index(panel_index, index, true);
+        }
+    }
+
+    unsafe fn select_visible_page(&mut self, panel_index: usize, forward: bool) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::LB_GETITEMHEIGHT;
+
+        let panel = &self.panels[panel_index];
+        let mut viewport: RECT = std::mem::zeroed();
+        let item_height = SendMessageW(panel.list_hwnd, LB_GETITEMHEIGHT, 0, 0);
+        if item_height <= 0 || GetClientRect(panel.list_hwnd, &mut viewport) == 0 {
+            return;
+        }
+        let count = panel.filter.len(panel.entries.len());
+        let page_size = ((viewport.bottom - viewport.top) as usize / item_height as usize).max(1);
+        let row = panel.filter.row_index(panel.selected, panel.entries.len());
+        let next = match row {
+            Some(row) if forward => row.saturating_add(page_size).min(count.saturating_sub(1)),
+            Some(row) => row.saturating_sub(page_size),
+            None => 0,
+        };
+        if row != Some(next) {
+            self.select_visible_row(panel_index, next);
         }
     }
 
@@ -10527,7 +10553,7 @@ unsafe fn handle_main_panel_shortcut(
         }
         return true;
     }
-    let repeatable = matches!(action, PanelAction::SelectFirst | PanelAction::SelectLast
+    let repeatable = matches!(action, PanelAction::SelectFirst | PanelAction::SelectLast | PanelAction::SelectPage(_)
         | PanelAction::ExtendSelection(_)
         | PanelAction::PreviousSameExtension | PanelAction::NextSameExtension | PanelAction::SwitchPanel);
     if repeatable || message.lParam & (1 << 30) == 0 {

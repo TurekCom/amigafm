@@ -159,7 +159,8 @@
 - Zaznaczony wiersz ma etykietę „zaznaczone”. Na karcie Dostępność można osobno ustawić krótkie komunikaty o zmianach zaznaczenia w mowie i brajlu.
 - F3 otwiera tekst bezpośrednio z archiwum. Podgląd dużego pliku pokazuje pierwsze 256 KiB. Escape anuluje oczekiwanie albo zamyka podgląd i wraca do pliku.
 - W ulubionych F2 zmienia nazwę wpisu, Delete od razu usuwa wpis i zwalnia jego cyfrę, zachowując filtr, a Alt+Shift+C kopiuje ścieżkę pozycji dostępnej dla Windows. F1 pokazuje bieżące przypisania.
-- Przy przechodzeniu strzałkami, klawiszami Home i End lub przez wpisanie nazwy w aktywnym oknie NVDA otrzymuje wskazanie wiersza z samej listy, bez powtórnego odczytu nazwy przez Amiga FM.
+- Przy przechodzeniu strzałkami, klawiszami Home, End, Page Up i Page Down lub przez wpisanie nazwy w aktywnym oknie NVDA otrzymuje wskazanie wiersza z samej listy, bez powtórnego odczytu nazwy przez Amiga FM.
+- Page Up i Page Down w panelach plików przechodzą o jedną stronę. Home i End przechodzą do pierwszego lub ostatniego wiersza.
 - Wspólny wybór celu dla kopiowania, przenoszenia i wklejania pokazuje najczęściej używane foldery po zakończonych transferach. Wyczyść historię, aby usunąć ostatnie cele i liczniki. W obu widokach można szukać folderów bez wpisywania polskich znaków.
 - Klawisz Menu kontekstowe otwiera menu Amiga FM. Klasyczne menu Windows jest dostępne na końcu listy i bezpośrednio pod Ctrl+Shift+F10.
 - Potwierdzenie F5 i F6 od razu podaje nazwę lub liczbę pozycji oraz cel. Enter zatwierdza operację, a Escape ją anuluje.

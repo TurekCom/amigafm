@@ -757,14 +757,14 @@ const PANEL_KEYS: &[(u16, Modifiers, PanelAction, &str)] = &[
     (
         VK_PRIOR,
         Modifiers::NONE,
-        PanelAction::SelectFirst,
+        PanelAction::SelectPage(false),
         "Page Up",
     ),
     (VK_END, Modifiers::NONE, PanelAction::SelectLast, "End"),
     (
         VK_NEXT,
         Modifiers::NONE,
-        PanelAction::SelectLast,
+        PanelAction::SelectPage(true),
         "Page Down",
     ),
     (

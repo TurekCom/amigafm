@@ -210,6 +210,8 @@ impl AppState {
             PanelAction::UndoFileOperation => "Cofnij operację plikową z tej sesji, w tym przeniesienie do Kosza, utworzenie pliku lub folderu, przeniesienie z archiwum oraz kopiowanie lub przeniesienie do archiwum. Zastąpione pozycje można przywrócić, gdy Amiga zachowała ich kopię. Na WebDAV można cofnąć zmianę nazwy lub przeniesienie pliku na wolną ścieżkę na tym samym serwerze, jeśli serwer potwierdzi jego wersję",
             PanelAction::SelectFirst => "Przejdź do pierwszej pozycji na liście",
             PanelAction::SelectLast => "Przejdź do ostatniej pozycji na liście",
+            PanelAction::SelectPage(false) => "Przejdź o stronę w górę listy",
+            PanelAction::SelectPage(true) => "Przejdź o stronę w dół listy",
             PanelAction::PreviousSameExtension => "Przejdź do poprzedniego widocznego pliku o tym samym rozszerzeniu",
             PanelAction::NextSameExtension => "Przejdź do następnego widocznego pliku o tym samym rozszerzeniu",
             PanelAction::BackgroundAudio(_) => panel_commands::menu_name_for_action(action).unwrap_or("Steruj odtwarzaniem w tle"),
@@ -514,7 +516,7 @@ impl AppState {
             PanelAction::ShowResultFolder if !panel.is_search_active() || !panel.selected_entry().is_some_and(|entry| {
                 matches!(entry.kind, EntryKind::File | EntryKind::Directory) && entry.path.as_deref().and_then(Path::parent).is_some()
             }) => Some("Najpierw wybierz wynik wyszukiwania"),
-            PanelAction::SelectFirst | PanelAction::SelectLast
+            PanelAction::SelectFirst | PanelAction::SelectLast | PanelAction::SelectPage(_)
                 if panel.filter.len(panel.entries.len()) == 0 => {
                 Some("Lista jest pusta")
             }
@@ -1400,6 +1402,34 @@ mod tests {
             app.collect_menu_commands(menu, 1, &mut HashSet::new(), &mut rows);
             assert!(rows.is_empty());
             DestroyMenu(menu);
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
+    fn panel_page_shortcuts_are_distinct_from_list_boundaries_in_help_and_palette() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_HOME, VK_NEXT, VK_PRIOR};
+
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.panels[0].entries = vec![PanelEntry::loading()];
+        app.panels[1].entries.clear();
+        for (key, action, label) in [
+            (VK_HOME, PanelAction::SelectFirst, "Home – Przejdź do pierwszej pozycji na liście"),
+            (VK_END, PanelAction::SelectLast, "End – Przejdź do ostatniej pozycji na liście"),
+            (VK_PRIOR, PanelAction::SelectPage(false), "Page Up – Przejdź o stronę w górę listy"),
+            (VK_NEXT, PanelAction::SelectPage(true), "Page Down – Przejdź o stronę w dół listy"),
+        ] {
+            let target = Target::Panel(action);
+            assert_eq!(PanelAction::from_wparam(action.as_wparam()), Some(action));
+            assert_eq!(app.shortcut_action(key, Modifiers::NONE), Some(action));
+            assert!(app.action_unavailable(0, action).is_none());
+            assert!(app.shortcut_help_entries(0).any(|entry| entry.target == target && entry.label == label));
+            assert_eq!(app.palette_description(0, target), label.split_once(" – ").map(|(_, description)| description));
+            assert_eq!(app.action_unavailable(1, action), Some("Lista jest pusta"));
+            assert!(!app.shortcut_help_entries(1).any(|entry| entry.target == target));
+        }
+        unsafe {
             DeleteObject(app.font as _);
             DeleteObject(app.background_brush as _);
         }

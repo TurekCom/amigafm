@@ -198,7 +198,8 @@ Po `Ctrl+D` fokus jest na pierwszym wpisie. NVDA czyta „Sideload, 1” dla fol
 - `Ctrl+F`: wyszukiwanie.
 - Klawisz Menu kontekstowe, `Shift+F10` albo `Ctrl+M` – menu kontekstowe Amiga FM.
 - Lewy `Alt` albo `F10`: menu główne.
-- `Page Up` i `Page Down`: pierwszy i ostatni element listy.
+- `Page Up` i `Page Down` – przejdź w górę lub w dół o liczbę wierszy mieszczących się w panelu. W oknach wyboru klawisze przewijają listę stronami.
+- `Home` i `End` – przejdź do pierwszej lub ostatniej pozycji listy.
 - `Escape`: wyjście z wyników wyszukiwania albo zamknięcie dialogu.
 - `Alt+F4`: zamknięcie programu z potwierdzeniem.
 

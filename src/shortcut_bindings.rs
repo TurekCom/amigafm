@@ -107,6 +107,7 @@ pub(super) fn editable(action: PanelAction) -> bool {
             | PanelAction::ExtendSelection(_)
             | PanelAction::SelectFirst
             | PanelAction::SelectLast
+            | PanelAction::SelectPage(_)
             | PanelAction::ExitSearch
     )
 }
