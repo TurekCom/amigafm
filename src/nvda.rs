@@ -1,5 +1,6 @@
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use libloading::Library;
 
@@ -7,75 +8,82 @@ type NvdaTestIfRunning = unsafe extern "system" fn() -> u32;
 type NvdaSpeakText = unsafe extern "system" fn(*const u16) -> u32;
 type NvdaCancelSpeech = unsafe extern "system" fn() -> u32;
 
+#[derive(Clone)]
 pub struct NvdaController {
-    _library: Option<Library>,
-    speak_text: Option<NvdaSpeakText>,
-    cancel_speech: Option<NvdaCancelSpeech>,
-    available: bool,
+    client: Option<Arc<NvdaClient>>,
+}
+
+struct NvdaClient {
+    _library: Library,
+    test_if_running: NvdaTestIfRunning,
+    speak_text: NvdaSpeakText,
+    cancel_speech: NvdaCancelSpeech,
+    braille_message: Option<NvdaSpeakText>,
 }
 
 impl NvdaController {
     pub fn new() -> Self {
-        let mut unique_paths = Vec::new();
-        for path in Self::candidate_paths() {
-            if !unique_paths.contains(&path) {
-                unique_paths.push(path);
-            }
-        }
-
-        for dll_path in unique_paths {
-            if let Some(controller) = Self::load_from_path(&dll_path) {
-                return controller;
-            }
-        }
-
         Self {
-            _library: None,
-            speak_text: None,
-            cancel_speech: None,
-            available: false,
+            client: Self::candidate_paths()
+                .iter()
+                .find_map(|path| NvdaClient::load_from_path(path))
+                .map(Arc::new),
         }
     }
 
     pub fn is_available(&self) -> bool {
-        self.available
+        self.running_client().is_some()
     }
 
     pub fn speak(&self, text: &str) {
-        if !self.available {
-            return;
-        }
-
-        let Some(speak_text) = self.speak_text else {
-            return;
-        };
-
-        let wide_text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-
-        unsafe {
-            if let Some(cancel_speech) = self.cancel_speech {
-                let _ = cancel_speech();
-            }
-            let _ = speak_text(wide_text.as_ptr());
-        }
+        self.speak_with_priority(text, true);
     }
 
     pub fn speak_non_interrupting(&self, text: &str) {
-        if !self.available {
-            return;
-        }
+        self.speak_with_priority(text, false);
+    }
 
-        let Some(speak_text) = self.speak_text else {
+    pub fn braille_message(&self, text: &str) {
+        let Some(send) = self.running_client().and_then(|client| client.braille_message) else {
+            return;
+        };
+        let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe { let _ = send(text.as_ptr()); }
+    }
+
+    fn running_client(&self) -> Option<&NvdaClient> {
+        self.client
+            .as_deref()
+            .filter(|client| unsafe { (client.test_if_running)() == 0 })
+    }
+
+    fn speak_with_priority(&self, text: &str, interrupt: bool) {
+        let Some(client) = self.running_client() else {
             return;
         };
 
         let wide_text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-
         unsafe {
-            let _ = speak_text(wide_text.as_ptr());
+            if interrupt {
+                let _ = (client.cancel_speech)();
+            }
+            let _ = (client.speak_text)(wide_text.as_ptr());
         }
     }
 
+    fn candidate_paths() -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Ok(exe_path) = env::current_exe()
+            && let Some(exe_dir) = exe_path.parent()
+        {
+            paths.push(exe_dir.join("nvdaControllerClient.dll"));
+            paths.push(exe_dir.join("x64").join("nvdaControllerClient.dll"));
+        }
+        paths
+    }
+}
+
+impl NvdaClient {
     fn load_from_path(dll_path: &Path) -> Option<Self> {
         if !dll_path.exists() {
             return None;
@@ -88,37 +96,15 @@ impl NvdaController {
             unsafe { *library.get(b"nvdaController_speakText\0").ok()? };
         let cancel_speech: NvdaCancelSpeech =
             unsafe { *library.get(b"nvdaController_cancelSpeech\0").ok()? };
-
-        let available = unsafe { test_if_running() == 0 };
+        let braille_message = unsafe { library.get::<NvdaSpeakText>(b"nvdaController_brailleMessage\0") }
+            .ok().map(|symbol| *symbol);
 
         Some(Self {
-            _library: Some(library),
-            speak_text: Some(speak_text),
-            cancel_speech: Some(cancel_speech),
-            available,
+            _library: library,
+            test_if_running,
+            speak_text,
+            cancel_speech,
+            braille_message,
         })
-    }
-
-    fn candidate_paths() -> Vec<PathBuf> {
-        let mut paths = Vec::new();
-
-        if let Ok(exe_path) = env::current_exe() {
-            if let Some(exe_dir) = exe_path.parent() {
-                paths.push(exe_dir.join("nvdaControllerClient.dll"));
-                paths.push(exe_dir.join("x64").join("nvdaControllerClient.dll"));
-            }
-        }
-
-        if let Ok(current_dir) = env::current_dir() {
-            paths.push(current_dir.join("nvdaControllerClient.dll"));
-            paths.push(current_dir.join("x64").join("nvdaControllerClient.dll"));
-        }
-
-        paths.push(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("x64")
-                .join("nvdaControllerClient.dll"),
-        );
-        paths
     }
 }

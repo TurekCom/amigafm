@@ -1,37 +1,64 @@
 [package]
 name = "amiga_fm"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
+ammonia = "4.2.6"
+base64 = "0.21.7"
+encoding_rs = "0.8"
+html5ever = "0.40.1"
+htmd = "0.7.0"
+image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
 libloading = "0.8"
 mdns-sd = "0.19"
 nfs3_client = { version = "0.8", features = ["tokio"] }
 netdev = "0.42"
+pdf-extract = "0.12.1"
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 regex = "1.12"
 reqwest = { version = "0.11", default-features = false, features = ["blocking", "rustls-tls"] }
+roxmltree = "0.21.2"
+semver = "1.0"
+sha2 = "0.10"
+suppaftp = { version = "8.0.2", features = ["native-tls"] }
 remotefs = "0.3"
 remotefs-ftp = { version = "0.4", features = ["native-tls"] }
-remotefs-ssh = { version = "0.8", default-features = false, features = ["russh"] }
+remotefs-ssh = { version = "0.8.6", default-features = false, features = ["russh"] }
 remotefs-webdav = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1.48", features = ["rt", "rt-multi-thread"] }
+tokio = { version = "1.48", features = ["rt", "rt-multi-thread", "time"] }
 url = "2.5"
+webview2-com = "0.39.1"
+windows = { version = "0.62", features = ["ApplicationModel_DataTransfer", "Data_Pdf", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_WinRT", "Win32_UI_Accessibility", "Win32_UI_Shell"] }
+windows-collections = "0.3"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 windows-sys = { version = "0.59", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_NetManagement",
+    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_DataExchange",
+    "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",

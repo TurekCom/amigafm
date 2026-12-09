@@ -1,19 +1,76 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod application_update;
+mod audio_clip;
+mod audio_conversion;
+mod archive_edit;
+mod archive_incoming;
+mod archive_move;
+mod cloud_folders;
+mod changed_files;
+mod clipboard_files;
+mod command_context;
+mod command_picker;
+mod document_conversion;
+mod deferred_files;
+mod document_preview;
+mod document_window;
+mod exe_details;
+mod favorites;
+mod file_apps;
+mod file_creation;
+mod file_details;
+mod file_results;
+mod file_undo;
+mod legacy_word_preview;
+mod media_window;
+mod markdown_export;
+mod name_jump;
+mod numbered_choices;
 mod nvda;
 #[cfg(test)]
 mod operation_tests;
+mod panel_commands;
+mod panel_filter;
+mod quick_filters;
+mod panel_navigation;
+mod range_selection;
 mod panel_sort;
+mod pdf_export;
+mod pdf_import;
+mod pdf_links;
+mod pdf_outline;
+mod pdf_structure;
+mod pdf_text_layout;
+mod pdf_ocr;
 mod preview_player;
 mod progress_io;
+mod ntfs_streams;
+mod preferences;
+mod recent_files;
+mod remote_edit;
+mod indexed_recent;
+mod image_conversion;
+mod search_pattern;
+mod recycle_bin;
+mod settings_io;
+mod sftp_sudo_transfer;
+mod shortcut_bindings;
+mod transfer_destinations;
+mod transfer_io;
+mod transfer_preparation;
+mod windows_actions;
+mod worker_process;
+mod wide_search;
+use clipboard_files::{AppClipboardState, ClipboardEntry, ClipboardOperation, RemoteClipboardStaging};
 use panel_sort::{EntryDate, PanelSort, SortBy};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, c_void};
 use std::fs;
 use std::io;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
@@ -29,6 +86,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use libloading::Library;
 use mdns_sd::{ServiceDaemon, ServiceEvent};
+use name_jump::NameJump;
 use netdev::get_interfaces;
 use netdev::interface::state::OperState;
 use nfs3_client::nfs3_types::mount::exports;
@@ -38,14 +96,15 @@ use nfs3_client::nfs3_types::xdr_codec::Opaque;
 use nfs3_client::tokio::{TokioConnector, TokioIo};
 use nfs3_client::{MountClient, Nfs3ConnectionBuilder, PortmapperClient};
 use nvda::NvdaController;
-use regex::{Regex, RegexBuilder};
+use panel_commands::{Modifiers, PanelCommand};
+use regex::Regex;
 use remotefs::fs::{FileType as RemoteFileType, Metadata as RemoteMetadata, UnixPex};
 use remotefs::{File as RemoteFile, RemoteFs};
 use remotefs_ftp::FtpFs;
 use remotefs_ssh::{NoCheckServerKey, RusshSession, SftpFs, SshKeyStorage, SshOpts};
 use remotefs_webdav::WebDAVFs;
 use reqwest::blocking::{Client as HttpClient, Response as HttpResponse};
-use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, USER_AGENT};
+use reqwest::header::{ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, USER_AGENT};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream as TokioTcpStream;
@@ -75,13 +134,10 @@ use windows_sys::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, STGM_READ,
 };
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{
-    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
-};
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows_sys::Win32::System::Time::FileTimeToSystemTime;
 use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -92,32 +148,34 @@ use windows_sys::Win32::UI::Controls::{
     EM_SETSEL, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_SHIFT,
+    EnableWindow, GetFocus, GetKeyState, SetFocus, VK_APPS, VK_CONTROL, VK_F10, VK_LMENU, VK_MENU,
+    VK_RMENU, VK_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
-    CMF_CANRENAME, CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, DefSubclassProc, DragQueryFileW,
-    ILFree, RemoveWindowSubclass, SEE_MASK_NOCLOSEPROCESS, SHBindToParent, SHELLEXECUTEINFOW,
-    SHOP_FILEPATH, SHObjectProperties, SHParseDisplayName, SLGP_UNCPRIORITY,
+    CMF_CANRENAME, CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, DefSubclassProc,
+    RemoveWindowSubclass, SEE_MASK_NOCLOSEPROCESS, SHBindToParent, SHELLEXECUTEINFOW,
+    SHOP_FILEPATH, SHObjectProperties, SLGP_UNCPRIORITY,
     SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass, ShellExecuteExW, ShellExecuteW,
     ShellLink,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
-    CBN_SELCHANGE, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateMenu,
-    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    DrawMenuBar, GWLP_USERDATA, GetClientRect, GetDlgCtrlID, GetMenu, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW,
-    IDI_APPLICATION, IsDialogMessageW, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
-    LB_SETTOPINDEX, LBN_DBLCLK, LBN_SELCHANGE, LBN_SETFOCUS, LBS_NOTIFY, LoadCursorW, LoadIconW,
-    MB_ICONERROR, MB_OK, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_MAXIMIZE,
-    SW_SHOW, SendMessageW, SetMenu, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TPM_LEFTALIGN,
+    AppendMenuW, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_GETDROPPEDSTATE,
+    CB_SETCURSEL, CBN_DROPDOWN, CBN_SELCHANGE, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+    CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, DrawMenuBar, ES_AUTOHSCROLL, GA_ROOTOWNER, GWLP_USERDATA, GetAncestor, GetClassNameW,
+    GetClientRect, GetDlgCtrlID, GetForegroundWindow, GetMenu, GetMessageW, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IDI_APPLICATION, IsDialogMessageW, IsWindowVisible,
+    KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LB_SETTOPINDEX,
+    LBN_DBLCLK, LBN_SELCHANGE, LBN_SETFOCUS, LBS_NOTIFY, LoadCursorW, LoadIconW, MB_ICONERROR,
+    MB_OK, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW,
+    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_MAXIMIZE, SW_SHOW,
+    SendMessageW, SetMenu, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, TrackPopupMenuEx,
-    TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_GETDLGCODE, WM_KEYDOWN, WM_NCCREATE, WM_NCDESTROY,
-    WM_SETFOCUS, WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME,
+    TranslateMessage, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_GETDLGCODE, WM_KEYDOWN, WM_NCCREATE,
+    WM_NCDESTROY, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME,
     WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows_sys::core::GUID;
@@ -127,6 +185,8 @@ const IDC_RIGHT_LABEL: i32 = 1002;
 const IDC_LEFT_LIST: i32 = 1101;
 const IDC_RIGHT_LIST: i32 = 1102;
 const IDC_STATUS: i32 = 1201;
+const IDC_FILTER_LEFT: i32 = 1210;
+const IDC_FILTER_RIGHT: i32 = IDC_FILTER_LEFT + 1;
 
 const IDM_RENAME: u16 = 2001;
 const IDM_COPY: u16 = 2002;
@@ -160,13 +220,80 @@ const IDM_EXTRACT_TO_FOLDER: u16 = 2029;
 const IDM_EXTRACT_TO_OTHER_PANEL: u16 = 2030;
 const IDM_CREATE_ARCHIVE: u16 = 2031;
 const IDM_JOIN_SPLIT_ARCHIVE: u16 = 2032;
+const JOIN_SPLIT_ARCHIVE_LABEL: &str = "Połącz podzielone archiwum";
+const JOIN_SPLIT_ARCHIVE_DESCRIPTION: &str =
+    "Zaznacz części spacją i podaj wolną nazwę. Escape anuluje łączenie.";
 const IDM_CHECKSUM_CREATE: u16 = 2033;
 const IDM_CHECKSUM_VERIFY: u16 = 2034;
+const CHECKSUM_CREATE_LABEL: &str = "Utwórz sumę kontrolną SHA-256";
+const CHECKSUM_VERIFY_LABEL: &str = "Sprawdź sumę kontrolną SHA-256";
 const IDM_MEDIA_PREVIEW: u16 = 2035;
 const IDM_TERMINAL: u16 = 2036;
 const IDM_FOLDERS_FIRST: u16 = 2037;
+const IDM_KEYBOARD_HELP: u16 = 2038;
+const IDM_SHORTCUT_LIST: u16 = 2039;
 const IDM_SORT_FIRST: u16 = 2040;
-const IDM_SORT_LAST: u16 = IDM_SORT_FIRST + 9;
+const IDM_COMMAND_PALETTE: u16 = 2050;
+const IDM_PANEL_FILTER: u16 = 2051;
+const IDM_FAVORITES: u16 = 2052;
+const IDM_TOGGLE_FAVORITE: u16 = 2053;
+const IDM_ADD_CURRENT_FOLDER: u16 = 2054;
+const IDM_FAVORITE_OPEN_DIRECTLY: u16 = 2055;
+const IDM_GO_TO_PATH: u16 = 2056;
+const IDM_LEFT_DRIVES: u16 = 2057;
+const IDM_RIGHT_DRIVES: u16 = 2058;
+const IDM_HISTORY_BACK: u16 = 2059;
+const IDM_HISTORY_FORWARD: u16 = 2060;
+const IDM_FILE_PREVIEW: u16 = 2061;
+const IDM_EDIT_FILE: u16 = 2062;
+const IDM_NEW_TEXT_FILE: u16 = 2063;
+const IDM_FILE_APPS: u16 = 2064;
+const IDM_QUICK_FILE_APP: u16 = 2065;
+const IDM_WINDOWS_OPEN_WITH: u16 = 2066;
+const IDM_CHECK_UPDATE: u16 = 2067;
+const IDM_COPY_PATH: u16 = 2068;
+const IDM_WINDOWS_SHARE: u16 = 2069;
+const IDM_PASTE_TO_FOLDER: u16 = 2070;
+const IDM_COPY_TO_FOLDER: u16 = 2071;
+const IDM_MOVE_TO_FOLDER: u16 = 2072;
+const IDM_DELETE_PERMANENTLY: u16 = 2073;
+const IDM_FILE_DETAILS: u16 = 2074;
+const IDM_RECENT_FILES: u16 = 2075;
+const IDM_CHANGED_FILES: u16 = 2076;
+const IDM_SAVED_SEARCHES: u16 = 2078;
+const IDM_PREVIOUS_SAME_EXTENSION: u16 = 2080;
+const IDM_NEXT_SAME_EXTENSION: u16 = 2081;
+const IDM_BACKGROUND_AUDIO_FIRST: u16 = 2082;
+const IDM_CONVERT_DOCUMENT: u16 = 2089;
+const IDM_QUICK_FILTERS: u16 = 2090;
+const IDM_CLEAR_PANEL_FILTER: u16 = 2091;
+const IDM_READ_CONTAINING_FOLDER: u16 = 2092;
+const IDM_OPEN_SELECTED: u16 = 2094;
+const IDM_WEBDAV_COPIES: u16 = 2095;
+const IDM_GO_TO_DOCUMENTS: u16 = 2096;
+const IDM_GO_TO_DOWNLOADS: u16 = 2097;
+const IDM_FILE_DATES: u16 = 2098;
+const IDM_SORT_EXTENSION: u16 = 2099;
+const IDM_SORT_TOGGLE_FIRST: u16 = 2101;
+const IDM_UNDO_FILE_OPERATION: u16 = 2107;
+const IDM_GO_TO_ONEDRIVE: u16 = 2108;
+const IDM_GO_TO_GOOGLE_DRIVE: u16 = 2109;
+const IDM_GO_TO_ICLOUD_DRIVE: u16 = 2110;
+const IDM_CONFIGURE_CLOUD_FOLDERS: u16 = 2111;
+const IDM_GO_TO_DROPBOX: u16 = 2112;
+const IDM_COPY_TO_ICLOUD: u16 = 2113;
+const IDM_COPY_TO_GOOGLE: u16 = 2114;
+const IDM_COPY_TO_DROPBOX: u16 = 2115;
+const IDM_COPY_TO_ONEDRIVE: u16 = 2116;
+const IDM_MOVE_TO_CLOUD_FIRST: u16 = 2117;
+const IDM_CLOUD_WINDOWS_FIRST: u16 = 2121;
+const IDM_GO_TO_PROFILE: u16 = 2125;
+const IDM_DEFER_FILES: u16 = 2126;
+const IDM_DEFERRED_FILES: u16 = 2127;
+const IDM_REVEAL_IN_EXPLORER: u16 = 2128;
+const IDM_CLOUD_LINKS: u16 = 2129;
+const IDM_EXTEND_SELECTION_UP: u16 = 2130;
+const IDM_EXTEND_SELECTION_DOWN: u16 = 2131;
 
 const ID_DIALOG_EDIT: i32 = 3001;
 const ID_DIALOG_OK: i32 = 3002;
@@ -176,8 +303,12 @@ const ID_DIALOG_YES: i32 = 3005;
 const ID_DIALOG_NO: i32 = 3006;
 const ID_DIALOG_REPLACE: i32 = 3007;
 const ID_DIALOG_SKIP: i32 = 3008;
+const ID_DIALOG_KEEP_BOTH: i32 = 3085;
 const ID_DIALOG_SEARCH_LOCAL: i32 = 3009;
 const ID_DIALOG_SEARCH_RECURSIVE: i32 = 3010;
+const ID_DIALOG_SEARCH_SCOPE: i32 = 3086;
+const ID_DIALOG_SEARCH_HISTORY: i32 = 3087;
+const ID_DIALOG_SAVED_SEARCHES: i32 = 3088;
 const ID_NET_PROTOCOL: i32 = 3011;
 const ID_NET_HOST: i32 = 3017;
 const ID_NET_USERNAME: i32 = 3018;
@@ -210,22 +341,36 @@ const ID_PERM_OTHER_WRITE: i32 = 3050;
 const ID_PERM_OTHER_EXECUTE: i32 = 3051;
 
 const WM_PANEL_ACTION: u32 = WM_APP + 1;
-const WM_PANEL_SEARCH: u32 = WM_APP + 2;
+const WM_PANEL_NAME_JUMP: u32 = WM_APP + 2;
 const WM_PANEL_LOAD_EVENT: u32 = WM_APP + 3;
 const WM_PROGRESS_EVENT: u32 = WM_APP + 4;
 const WM_PROGRESS_NAVIGATE: u32 = WM_APP + 5;
 const WM_DIALOG_NAVIGATE: u32 = WM_APP + 6;
 const WM_MEDIA_PREVIEW_EVENT: u32 = WM_APP + 8;
+const WM_FINISH_PANEL_FILTER: u32 = WM_APP + 9;
+const WM_UPDATE_EVENT: u32 = WM_APP + 10;
+const WM_SHARE_PREPARED: u32 = WM_APP + 11;
+const WM_OPEN_WITH_FINISHED: u32 = WM_APP + 12;
+const WM_UPDATE_PANEL_FILTER: u32 = WM_APP + 13;
+const WM_REMOTE_EDIT_EVENT: u32 = WM_APP + 14;
+const PROGRESS_SHOW_TIMER: usize = 1;
+const PROGRESS_OPEN_DELAY_MS: u32 = 700;
 const WM_CUT_MSG: u32 = 0x0300;
 const WM_COPY_MSG: u32 = 0x0301;
 const WM_PASTE_MSG: u32 = 0x0302;
 
 const MAIN_CLASS: &str = "AmigaFmNativeMain";
+const APP_DISPLAY_NAME: &str = match option_env!("AMIGAFM_BUILD_LABEL") {
+    Some(name) => name,
+    None => "Amiga FM",
+};
 const INPUT_DIALOG_CLASS: &str = "AmigaFmNativeInputDialog";
 const SEARCH_DIALOG_CLASS: &str = "AmigaFmNativeSearchDialog";
 const OPERATION_PROMPT_DIALOG_CLASS: &str = "AmigaFmNativeOperationPrompt";
 const PROGRESS_DIALOG_CLASS: &str = "AmigaFmNativeProgressDialog";
 const NETWORK_DIALOG_CLASS: &str = "AmigaFmNativeNetworkDialog";
+const ADD_NETWORK_CONNECTION_LABEL: &str = "Dodaj połączenie sieciowe";
+const EDIT_NETWORK_CONNECTION_LABEL: &str = "Edytuj połączenie sieciowe";
 const DISCOVERY_DIALOG_CLASS: &str = "AmigaFmNativeDiscoveryDialog";
 const ARCHIVE_CREATE_DIALOG_CLASS: &str = "AmigaFmNativeArchiveCreateDialog";
 const SFTP_PERMISSIONS_DIALOG_CLASS: &str = "AmigaFmNativeSftpPermissionsDialog";
@@ -238,32 +383,80 @@ const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(300);
 const DISCOVERY_MAX_HOSTS_PER_INTERFACE: usize = 254;
 const DISCOVERY_CONNECT_TIMEOUT: Duration = Duration::from_millis(850);
 const DISCOVERY_IO_TIMEOUT: Duration = Duration::from_millis(900);
+const FTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const MDNS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const SMB_SHARE_ENUM_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_MIN_RESULTS_BEFORE_FALLBACK: usize = 2;
 const BS_AUTOCHECKBOX: u32 = 0x00000003;
 const ES_PASSWORD: u32 = 0x00000020;
+const SINGLE_LINE_DIALOG_EDIT_STYLE: u32 =
+    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32;
 const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
 const BST_CHECKED: usize = 1;
 const WS_GROUP_STYLE: u32 = 0x00020000;
-const CF_HDROP_FORMAT: u32 = 15;
-const DROPEFFECT_COPY_VALUE: u32 = 1;
-const DROPEFFECT_MOVE_VALUE: u32 = 2;
 const CREATE_NO_WINDOW_FLAG: u32 = 0x08000000;
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct ViewOptions {
     show_size: bool,
     show_type: bool,
     show_created: bool,
     show_modified: bool,
+    show_hidden: bool,
+    omit_application_folders_from_recent: bool,
+    announce_panel_switches: bool,
+    speak_mark_changes: bool,
+    braille_mark_changes: bool,
+    announce_history_views: bool,
+    announce_extra_actions: bool,
+    announce_collection_folder: bool,
+    announce_collection_details: bool,
+    announce_folder_item_count: bool,
+    confirm_numbered_choice_with_enter: bool,
+    confirm_recycle: bool,
+    confirm_permanent_delete: bool,
+    audio_autoplay: bool,
+    audio_resume: bool,
+    audio_announcements: bool,
+    open_pdf_text_in_preview: bool,
+    open_new_text_file: bool,
     sort: PanelSort,
+}
+
+impl Default for ViewOptions {
+    fn default() -> Self {
+        Self {
+            show_size: false,
+            show_type: false,
+            show_created: false,
+            show_modified: false,
+            show_hidden: false,
+            omit_application_folders_from_recent: true,
+            announce_panel_switches: true,
+            speak_mark_changes: true,
+            braille_mark_changes: false,
+            announce_history_views: true,
+            announce_extra_actions: false,
+            announce_collection_folder: false,
+            announce_collection_details: false,
+            announce_folder_item_count: false,
+            confirm_numbered_choice_with_enter: false,
+            confirm_recycle: true,
+            confirm_permanent_delete: true,
+            audio_autoplay: false,
+            audio_resume: false,
+            audio_announcements: false,
+            open_pdf_text_in_preview: false,
+            open_new_text_file: true,
+            sort: PanelSort::default(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,21 +470,10 @@ enum PanelLocation {
     FavoriteFiles,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ClipboardOperation {
-    Copy,
-    Move,
-}
-
-#[derive(Clone)]
-struct AppClipboardState {
-    operation: ClipboardOperation,
-    source_panel_index: Option<usize>,
-    source_remote: Option<RemoteLocation>,
-    source_entries: Vec<PanelEntry>,
-    items: Vec<PathBuf>,
-    staged_paths: Vec<PathBuf>,
-    clipboard_sequence: u32,
+impl PanelLocation {
+    fn can_sort(&self) -> bool {
+        !matches!(self, Self::Drives | Self::NetworkResources)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -299,10 +481,10 @@ enum EntryKind {
     Loading,
     SearchLoading,
     SearchEmpty,
+    EmptyFolder,
     GoToDrives,
     NetworkResource,
-    FavoriteDirectoriesRoot,
-    FavoriteFilesRoot,
+    FavoritesRoot,
     Parent,
     Directory,
     File,
@@ -384,8 +566,20 @@ impl RemoteLocation {
 #[derive(Clone, Default)]
 struct AppSettings {
     view_options: ViewOptions,
-    favorite_directories: Vec<PathBuf>,
-    favorite_files: Vec<PathBuf>,
+    favorites: favorites::Favorites,
+    file_applications: file_apps::Rules,
+    file_application_groups: file_apps::ExtensionGroups,
+    keyboard_shortcuts: shortcut_bindings::Bindings,
+    check_updates_on_start: bool,
+    progress_speech: progress_io::ProgressSpeech,
+    recent_transfer_destinations: Vec<transfer_destinations::SavedTransferUse>,
+    recent_files: recent_files::RecentFiles,
+    deferred_files: deferred_files::DeferredFiles,
+    excluded_recent_folders: indexed_recent::ExcludedFolders,
+    audio_positions: Vec<media_window::SavedPosition>,
+    quick_filters: quick_filters::Slots,
+    search_library: wide_search::SearchLibrary,
+    assigned_cloud_folders: cloud_folders::AssignedFolders,
     network_resources: Vec<NetworkResource>,
     discovery_cache: DiscoveryCache,
     left_panel_location: Option<PanelLocation>,
@@ -398,7 +592,32 @@ struct PersistedAppSettings {
     view_options: ViewOptions,
     favorite_directories: Vec<PathBuf>,
     favorite_files: Vec<PathBuf>,
+    favorite_options: favorites::FavoriteOptions,
+    file_applications: file_apps::Rules,
+    file_application_groups: file_apps::ExtensionGroups,
+    keyboard_shortcuts: shortcut_bindings::Bindings,
+    keyboard_shortcuts_version: u32,
+    check_updates_on_start: bool,
+    progress_speech: progress_io::ProgressSpeech,
+    recent_transfer_folders: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recent_transfer_destinations: Option<Vec<transfer_destinations::SavedTransferUse>>,
+    #[serde(skip_serializing_if = "recent_files::RecentFiles::is_empty")]
+    recent_files: recent_files::RecentFiles,
+    #[serde(skip_serializing_if = "deferred_files::DeferredFiles::is_empty")]
+    deferred_files: deferred_files::DeferredFiles,
+    #[serde(skip_serializing_if = "indexed_recent::ExcludedFolders::is_empty")]
+    excluded_recent_folders: indexed_recent::ExcludedFolders,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    audio_positions: Vec<media_window::SavedPosition>,
+    quick_filters: quick_filters::Slots,
+    #[serde(skip_serializing_if = "wide_search::SearchLibrary::is_empty")]
+    search_library: wide_search::SearchLibrary,
+    #[serde(skip_serializing_if = "cloud_folders::AssignedFolders::is_empty")]
+    assigned_cloud_folders: cloud_folders::AssignedFolders,
     network_resources: Vec<PersistedNetworkResource>,
+    #[serde(skip_serializing)]
+    webdav_paths_decoded: bool,
     discovery_cache: Vec<PersistedDiscoveryCacheEntry>,
     left_panel_location: Option<PersistedPanelLocation>,
     right_panel_location: Option<PersistedPanelLocation>,
@@ -484,6 +703,7 @@ impl NetworkProtocol {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct NetworkResource {
+    profile_id: String,
     protocol: NetworkProtocol,
     host: String,
     username: String,
@@ -739,23 +959,145 @@ impl HttpSession {
     fn put(&self, path: &Path, size: u64, reader: Box<dyn Read + Send>) -> io::Result<u64> {
         let url = self.url_for_path(path, false)?;
         let response = self
-            .request_builder(Method::PUT, url)
+            .request_builder(Method::PUT, url.clone())
             .body(reqwest::blocking::Body::sized(reader, size))
             .send()
             .map_err(reqwest_error_to_io)?;
-        ensure_http_success(response)?;
-        Ok(size)
+        confirm_webdav_change(
+            response,
+            "Serwer WebDAV nie potwierdził zapisu pliku roboczego",
+        )?;
+        let saved = self.webdav_payload_size(url, size).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("Nie można potwierdzić rozmiaru kopii na serwerze WebDAV: {error}"),
+            )
+        })?;
+        if saved != size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Serwer WebDAV zapisał {saved} z {size} bajtów. Kopia jest niepełna."),
+            ));
+        }
+        Ok(saved)
+    }
+
+    fn webdav_payload_size(&self, url: Url, expected: u64) -> io::Result<u64> {
+        let request = |method| {
+            self.request_builder(method, url.clone())
+                .header(ACCEPT_ENCODING, "identity")
+                .header(CACHE_CONTROL, "no-cache")
+                .timeout(Duration::from_secs(30))
+                .send()
+                .map_err(reqwest_error_to_io)
+        };
+        let head = request(Method::HEAD)?;
+        if !matches!(
+            head.status(),
+            StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+        ) {
+            let head = ensure_http_success(head)?;
+            if head.status() == StatusCode::OK
+                && let Some(size) = content_length_header(&head)
+            {
+                return Ok(size);
+            }
+        }
+
+        let response = ensure_http_success(request(Method::GET)?)?;
+        if response.status() != StatusCode::OK {
+            return Err(io::Error::other(format!(
+                "Odczyt pliku roboczego zwrócił HTTP {}",
+                response.status().as_u16()
+            )));
+        }
+        if let Some(size) = content_length_header(&response) {
+            return Ok(size);
+        }
+        io::copy(&mut response.take(expected.saturating_add(1)), &mut io::sink())
+    }
+
+    fn move_without_overwrite(&self, source: &Path, destination: &Path) -> io::Result<()> {
+        self.move_without_overwrite_if_match(source, destination, None)
+    }
+
+    fn webdav_file_tag(&self, path: &Path) -> io::Result<Option<String>> {
+        let response = self.request_builder(Method::HEAD, self.url_for_path(path, false)?)
+            .header(ACCEPT_ENCODING, "identity")
+            .header(CACHE_CONTROL, "no-cache")
+            .timeout(Duration::from_secs(8))
+            .send()
+            .map_err(reqwest_error_to_io)?;
+        if response.status() == StatusCode::OK {
+            Ok(remote_edit::response_tag(&response))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn move_without_overwrite_if_match(
+        &self,
+        source: &Path,
+        destination: &Path,
+        source_tag: Option<&str>,
+    ) -> io::Result<()> {
+        let source = self.url_for_path(source, false)?;
+        let destination = self.url_for_path(destination, false)?;
+        let method = Method::from_bytes(b"MOVE").expect("valid WebDAV method");
+        let mut request = self.request_builder(method, source)
+            .header("Destination", destination.as_str())
+            .header("Overwrite", "F");
+        if let Some(tag) = source_tag {
+            request = request.header(reqwest::header::IF_MATCH, tag);
+        }
+        let response = request.send().map_err(reqwest_error_to_io)?;
+        match response.status() {
+            StatusCode::PRECONDITION_FAILED if source_tag.is_some() => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Plik na serwerze zmienił się albo nazwa docelowa jest zajęta.",
+            )),
+            StatusCode::PRECONDITION_FAILED => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "W międzyczasie powstała pozycja docelowa. Ponów operację, aby rozstrzygnąć konflikt.",
+            )),
+            StatusCode::MULTI_STATUS => Err(io::Error::other("Serwer WebDAV zgłosił częściowy wynik przenoszenia")),
+            _ => confirm_webdav_change(
+                response,
+                "Serwer WebDAV nie potwierdził przeniesienia pliku roboczego",
+            ),
+        }
+    }
+
+    fn remove_webdav_item(&self, path: &Path, directory: bool) -> io::Result<()> {
+        let url = self.url_for_path(path, directory)?;
+        let response = self.request_builder(Method::DELETE, url)
+            .send()
+            .map_err(reqwest_error_to_io)?;
+        let status = response.status();
+        let reason = match status {
+            StatusCode::OK | StatusCode::NO_CONTENT => return Ok(()),
+            StatusCode::NOT_FOUND => return Err(io::Error::from(io::ErrorKind::NotFound)),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Serwer WebDAV odmówił usunięcia"));
+            }
+            StatusCode::ACCEPTED => "Serwer WebDAV przyjął żądanie i jeszcze nie potwierdził usunięcia",
+            StatusCode::MULTI_STATUS => "Serwer WebDAV zgłosił częściowy wynik usuwania",
+            _ => "Serwer WebDAV nie potwierdził usunięcia",
+        };
+        Err(io::Error::other(format!("{reason}. Kod HTTP {}.", status.as_u16())))
     }
 
     fn url_for_path(&self, path: &Path, directory: bool) -> io::Result<Url> {
-        let relative = remote_shell_path(path)
-            .trim()
-            .trim_start_matches('/')
-            .replace('\\', "/");
+        let path = remote_shell_path(path);
+        let relative = if self.resource.protocol == NetworkProtocol::WebDav {
+            path.trim_start_matches('/')
+        } else {
+            path.trim().trim_start_matches('/')
+        };
         if relative.is_empty() {
             return Ok(self.base_url.clone());
         }
-        let encoded = encode_uri_path(&relative);
+        let encoded = encode_uri_path(relative);
         let relative = if directory {
             format!("{}/", encoded.trim_end_matches('/'))
         } else {
@@ -809,12 +1151,7 @@ impl HttpSession {
             }
             Err(error) => return Err(error),
         };
-        let size = response
-            .headers()
-            .get(CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0);
+        let size = content_length_header(&response).unwrap_or(0);
         Ok(RemoteFile {
             path: path.to_path_buf(),
             metadata: RemoteMetadata::default()
@@ -866,6 +1203,7 @@ impl HttpSession {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct PersistedNetworkResource {
+    profile_id: String,
     protocol: NetworkProtocol,
     host: String,
     username: String,
@@ -883,6 +1221,12 @@ struct PersistedNetworkResource {
 }
 
 impl NetworkResource {
+    fn ensure_profile_id(&mut self) {
+        if self.profile_id.is_empty() && let Ok(id) = windows::core::GUID::new() {
+            self.profile_id = format!("{id:?}");
+        }
+    }
+
     fn normalized_host(&self) -> String {
         self.host.trim().to_string()
     }
@@ -1032,6 +1376,7 @@ impl NetworkResource {
 impl PersistedNetworkResource {
     fn from_runtime(resource: &NetworkResource) -> io::Result<Self> {
         Ok(Self {
+            profile_id: resource.profile_id.clone(),
             protocol: resource.protocol,
             host: resource.host.clone(),
             username: resource.username.clone(),
@@ -1043,7 +1388,11 @@ impl PersistedNetworkResource {
             root_password: String::new(),
             sudo_password: String::new(),
             ssh_key: String::new(),
-            default_directory: resource.default_directory.clone(),
+            default_directory: if resource.protocol == NetworkProtocol::WebDav {
+                encode_uri_path(&resource.default_directory)
+            } else {
+                resource.default_directory.clone()
+            },
             display_name: resource.display_name.clone(),
             anonymous: resource.anonymous,
         })
@@ -1051,6 +1400,7 @@ impl PersistedNetworkResource {
 
     fn into_runtime(self) -> NetworkResource {
         NetworkResource {
+            profile_id: self.profile_id,
             protocol: self.protocol,
             host: self.host,
             username: self.username,
@@ -1081,12 +1431,16 @@ impl PersistedPanelLocation {
             }),
             PanelLocation::Remote(remote) => Ok(Self::Remote {
                 resource: PersistedNetworkResource::from_runtime(&remote.resource)?,
-                path: remote.path.clone(),
+                path: if remote.resource.protocol == NetworkProtocol::WebDav {
+                    encoded_webdav_path(&remote.path)
+                } else {
+                    remote.path.clone()
+                },
             }),
         }
     }
 
-    fn into_runtime(self) -> PanelLocation {
+    fn into_runtime(self, webdav_paths_decoded: bool) -> PanelLocation {
         match self {
             Self::Drives => PanelLocation::Drives,
             Self::NetworkResources => PanelLocation::NetworkResources,
@@ -1100,8 +1454,12 @@ impl PersistedPanelLocation {
                 archive_path,
                 inside_path,
             }),
-            Self::Remote { resource, path } => {
-                let resource = resource.into_runtime();
+            Self::Remote { resource, mut path } => {
+                let mut resource = resource.into_runtime();
+                if resource.protocol == NetworkProtocol::WebDav && !webdav_paths_decoded {
+                    path = legacy_webdav_path(&resource, &path);
+                    decode_webdav_default_directory(&mut resource);
+                }
                 PanelLocation::Remote(RemoteLocation {
                     resource: resource.clone(),
                     original_resource: resource,
@@ -1116,7 +1474,13 @@ impl PersistedPanelLocation {
 impl RemoteClient {
     fn connect(&mut self) -> io::Result<()> {
         match self {
-            Self::Ftp(client) => client.connect().map(|_| ()).map_err(remote_error_to_io),
+            Self::Ftp(client) => {
+                client.connect().map_err(remote_error_to_io)?;
+                let stream = client
+                    .stream()
+                    .ok_or_else(|| io::Error::other("brak połączenia FTP"))?;
+                set_ftp_socket_timeout(stream.get_ref())
+            }
             Self::Sftp(client) => client.connect().map(|_| ()).map_err(remote_error_to_io),
             Self::WebDav(client, _) => client.connect().map(|_| ()).map_err(remote_error_to_io),
             Self::Http(client) => client.connect(),
@@ -1144,7 +1508,13 @@ impl RemoteClient {
         match self {
             Self::Ftp(client) => client.list_dir(path).map_err(remote_error_to_io),
             Self::Sftp(client) => client.list_dir(path).map_err(remote_error_to_io),
-            Self::WebDav(client, _) => client.list_dir(path).map_err(remote_error_to_io),
+            Self::WebDav(client, transfer) => {
+                let entries = client.list_dir(&encoded_webdav_path(path)).map_err(remote_error_to_io)?;
+                entries.into_iter().map(|mut file| {
+                    file.path = webdav_listed_path(&transfer.base_url, &file.path)?;
+                    Ok(file)
+                }).collect()
+            }
             Self::Http(client) => client.list_dir(path),
             Self::Nfs(client) => client.list_dir(path),
         }
@@ -1154,17 +1524,34 @@ impl RemoteClient {
         match self {
             Self::Ftp(client) => client.stat(path).map_err(remote_error_to_io),
             Self::Sftp(client) => client.stat(path).map_err(remote_error_to_io),
-            Self::WebDav(client, _) => client.stat(path).map_err(remote_error_to_io),
+            Self::WebDav(client, _) => {
+                let mut file = client.stat(&encoded_webdav_path(path)).map_err(remote_error_to_io)?;
+                file.path = path.to_path_buf();
+                Ok(file)
+            }
             Self::Http(client) => client.stat(path),
             Self::Nfs(client) => client.stat(path),
         }
+    }
+
+    fn stat_for_tree(&mut self, path: &Path) -> io::Result<RemoteFile> {
+        if matches!(self, Self::Sftp(_))
+            && let (Some(parent), Some(name)) = (remote_parent_path(path), path.file_name())
+        {
+            // SFTP STAT follows links. The parent listing describes the link itself.
+            return self.list_dir(&parent)?
+                .into_iter()
+                .find(|entry| entry.path().file_name() == Some(name))
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound));
+        }
+        self.stat(path)
     }
 
     fn exists(&mut self, path: &Path) -> io::Result<bool> {
         match self {
             Self::Ftp(client) => client.exists(path).map_err(remote_error_to_io),
             Self::Sftp(client) => client.exists(path).map_err(remote_error_to_io),
-            Self::WebDav(client, _) => client.exists(path).map_err(remote_error_to_io),
+            Self::WebDav(client, _) => client.exists(&encoded_webdav_path(path)).map_err(remote_error_to_io),
             Self::Http(client) => client.exists(path),
             Self::Nfs(client) => client.exists(path),
         }
@@ -1179,7 +1566,7 @@ impl RemoteClient {
                 .create_dir(path, UnixPex::from(0o755))
                 .map_err(remote_error_to_io),
             Self::WebDav(client, _) => client
-                .create_dir(path, UnixPex::from(0o755))
+                .create_dir(&encoded_webdav_path(path), UnixPex::from(0o755))
                 .map_err(remote_error_to_io),
             Self::Http(client) => client.create_dir(path),
             Self::Nfs(client) => client.create_dir(path),
@@ -1190,7 +1577,7 @@ impl RemoteClient {
         match self {
             Self::Ftp(client) => client.mov(src, dest).map_err(remote_error_to_io),
             Self::Sftp(client) => client.mov(src, dest).map_err(remote_error_to_io),
-            Self::WebDav(client, _) => client.mov(src, dest).map_err(remote_error_to_io),
+            Self::WebDav(_, transfer) => transfer.move_without_overwrite(src, dest),
             Self::Http(client) => client.rename(src, dest),
             Self::Nfs(client) => client.rename(src, dest),
         }
@@ -1200,7 +1587,7 @@ impl RemoteClient {
         match self {
             Self::Ftp(client) => client.remove_file(path).map_err(remote_error_to_io),
             Self::Sftp(client) => client.remove_file(path).map_err(remote_error_to_io),
-            Self::WebDav(client, _) => client.remove_file(path).map_err(remote_error_to_io),
+            Self::WebDav(_, transfer) => transfer.remove_webdav_item(path, false),
             Self::Http(client) => client.remove_file(path),
             Self::Nfs(client) => client.remove_file(path),
         }
@@ -1210,7 +1597,7 @@ impl RemoteClient {
         match self {
             Self::Ftp(client) => client.remove_dir(path).map_err(remote_error_to_io),
             Self::Sftp(client) => client.remove_dir(path).map_err(remote_error_to_io),
-            Self::WebDav(client, _) => client.remove_dir(path).map_err(remote_error_to_io),
+            Self::WebDav(_, transfer) => transfer.remove_webdav_item(path, true),
             Self::Http(client) => client.remove_dir(path),
             Self::Nfs(client) => client.remove_dir(path),
         }
@@ -1243,9 +1630,20 @@ impl RemoteClient {
         reader: Box<dyn Read + Send>,
     ) -> io::Result<u64> {
         match self {
-            Self::Ftp(client) => client
-                .create_file(path, metadata, reader)
-                .map_err(remote_error_to_io),
+            Self::Ftp(client) => {
+                let connection = client
+                    .stream()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "Brak połączenia FTP."))?;
+                let sent = send_ftp_payload(connection, path, reader, metadata.size)?;
+                let saved = client.stat(path).map_err(remote_error_to_io)?.metadata().size;
+                if saved != sent {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Serwer FTP zapisał {saved} z {sent} bajtów. Kopia jest niepełna."),
+                    ));
+                }
+                Ok(sent)
+            }
             Self::Sftp(client) => {
                 let mut stream = client.create(path, metadata).map_err(remote_error_to_io)?;
                 let result = progress_io::copy_sized(reader, &mut stream, metadata.size);
@@ -1464,9 +1862,13 @@ impl PanelEntry {
         }
     }
 
+    fn empty_folder() -> Self {
+        Self { name: "Pusty folder".to_string(), kind: EntryKind::EmptyFolder, ..Self::search_empty() }
+    }
+
     fn go_to_drives() -> Self {
         Self {
-            name: "Przejdź do dysków".to_string(),
+            name: "Przejdź do listy lokalizacji".to_string(),
             path: None,
             link_target: None,
             network_resource: None,
@@ -1478,27 +1880,13 @@ impl PanelEntry {
         }
     }
 
-    fn favorite_directories_root() -> Self {
+    fn favorites_root() -> Self {
         Self {
-            name: "Ulubione katalogi".to_string(),
+            name: "Ulubione pliki i foldery".to_string(),
             path: None,
             link_target: None,
             network_resource: None,
-            kind: EntryKind::FavoriteDirectoriesRoot,
-            size_bytes: None,
-            type_label: Some("ulubione katalogi".to_string()),
-            created_label: None,
-            modified_label: None,
-        }
-    }
-
-    fn favorite_files_root() -> Self {
-        Self {
-            name: "Ulubione pliki".to_string(),
-            path: None,
-            link_target: None,
-            network_resource: None,
-            kind: EntryKind::FavoriteFilesRoot,
+            kind: EntryKind::FavoritesRoot,
             size_bytes: None,
             type_label: Some("ulubione pliki".to_string()),
             created_label: None,
@@ -1580,10 +1968,6 @@ impl PanelEntry {
             created_label: metadata.created.map(EntryDate::Timestamp),
             modified_label: metadata.modified.map(EntryDate::Timestamp),
         }
-    }
-
-    fn from_dir_entry(entry: fs::DirEntry) -> io::Result<Self> {
-        Ok(Self::with_metadata(entry.path(), entry.metadata()?))
     }
 
     fn from_path(path: PathBuf) -> io::Result<Self> {
@@ -1672,6 +2056,16 @@ impl PanelEntry {
         self.is_markable()
     }
 
+    fn dates_announcement(&self) -> String {
+        let modified = self.modified_label.as_ref().map(|date| format!("Modyfikacja {date}"));
+        let created = self.created_label.as_ref().map(|date| format!("Utworzenie {date}"));
+        match (modified, created) {
+            (Some(modified), Some(created)) => format!("{modified}. {created}"),
+            (Some(date), None) | (None, Some(date)) => date,
+            (None, None) => "Brak dostępnych dat".to_owned(),
+        }
+    }
+
     fn spoken_details(&self, view_options: ViewOptions) -> Vec<String> {
         let mut details = Vec::new();
         if view_options.show_size && matches!(self.kind, EntryKind::File) {
@@ -1722,19 +2116,18 @@ impl PanelEntry {
         details
     }
 
-    fn accessible_label(&self, marked: bool, view_options: ViewOptions) -> String {
+    fn accessible_label(&self, marked: bool, view_options: ViewOptions, result_folder: Option<&Path>) -> String {
         let mut base = match self.kind {
             EntryKind::Loading => "ładowanie katalogu".to_string(),
             EntryKind::SearchLoading => "trwa wyszukiwanie".to_string(),
             EntryKind::SearchEmpty => "brak wyników".to_string(),
-            EntryKind::GoToDrives => "przejdź do dysków".to_string(),
+            EntryKind::EmptyFolder => self.name.clone(),
+            EntryKind::GoToDrives | EntryKind::FavoritesRoot => self.name.clone(),
             EntryKind::NetworkResource => self
                 .network_resource
                 .as_ref()
                 .map(NetworkResource::summary_line)
                 .unwrap_or_else(|| self.name.clone()),
-            EntryKind::FavoriteDirectoriesRoot => "ulubione katalogi".to_string(),
-            EntryKind::FavoriteFilesRoot => "ulubione pliki".to_string(),
             EntryKind::Parent => "katalog nadrzędny".to_string(),
             EntryKind::Directory => format!("{} katalog", self.name),
             EntryKind::File
@@ -1746,6 +2139,7 @@ impl PanelEntry {
             EntryKind::Drive => format!("dysk {}", self.name),
             EntryKind::NetworkPlaceholder => "zasoby sieciowe".to_string(),
         };
+        append_search_folder(&mut base, ", ", result_folder);
         let details = self.spoken_details(view_options);
         if !details.is_empty() {
             base.push_str(", ");
@@ -1759,13 +2153,14 @@ impl PanelEntry {
         }
     }
 
-    fn visual_label(&self, marked: bool, view_options: ViewOptions) -> String {
-        let prefix = if marked { "[x]" } else { "[ ]" };
+    fn visual_label(&self, marked: bool, view_options: ViewOptions, result_folder: Option<&Path>) -> String {
+        let prefix = if marked { "zaznaczone " } else { "" };
         let mut label = match self.kind {
             EntryKind::Loading => "[...] Ładowanie katalogu...".to_string(),
             EntryKind::SearchLoading => "[SZUK] Trwa wyszukiwanie".to_string(),
             EntryKind::SearchEmpty => "[BRAK] Brak wyników".to_string(),
-            EntryKind::GoToDrives => "[DRV] Przejdź do dysków".to_string(),
+            EntryKind::EmptyFolder => self.name.clone(),
+            EntryKind::GoToDrives | EntryKind::FavoritesRoot => self.name.clone(),
             EntryKind::NetworkResource => format!(
                 "[NET] {}",
                 self.network_resource
@@ -1773,25 +2168,36 @@ impl PanelEntry {
                     .map(NetworkResource::summary_line)
                     .unwrap_or_else(|| self.name.clone())
             ),
-            EntryKind::FavoriteDirectoriesRoot => "[ULUB] Ulubione katalogi".to_string(),
-            EntryKind::FavoriteFilesRoot => "[ULUB] Ulubione pliki".to_string(),
             EntryKind::Parent => "[..] Katalog nadrzędny".to_string(),
-            EntryKind::Directory => format!("{prefix} {}\\", self.name),
+            EntryKind::Directory => format!("{prefix}{}\\", self.name),
             EntryKind::File
                 if self.link_target.is_some() || is_windows_shortcut_name(&self.name) =>
             {
-                format!("{prefix} {} ->", self.name)
+                format!("{prefix}{} ->", self.name)
             }
-            EntryKind::File => format!("{prefix} {}", self.name),
+            EntryKind::File => format!("{prefix}{}", self.name),
             EntryKind::Drive => format!("[DYSK] {}", self.name),
             EntryKind::NetworkPlaceholder => "[NET] Zasoby sieciowe".to_string(),
         };
+        append_search_folder(&mut label, " | ", result_folder);
         let details = self.visual_details(view_options);
         if !details.is_empty() {
             label.push_str(" | ");
             label.push_str(&details.join(" | "));
         }
         label
+    }
+}
+
+fn append_search_folder(label: &mut String, separator: &str, result_folder: Option<&Path>) {
+    if let Some(folder) = result_folder {
+        label.push_str(separator);
+        if folder.as_os_str().is_empty() {
+            label.push_str("katalog główny wyszukiwania");
+        } else {
+            label.push_str("folder ");
+            label.push_str(&folder.to_string_lossy());
+        }
     }
 }
 
@@ -1802,16 +2208,29 @@ struct PanelModel {
     entries: Vec<PanelEntry>,
     selected: usize,
     marked: HashSet<PathBuf>,
+    range_selection: Option<range_selection::RangeSelection>,
+    name_jump: NameJump,
+    filter: panel_filter::PanelFilter,
+    history: panel_navigation::PanelHistory,
     label_hwnd: HWND,
     list_hwnd: HWND,
+    filter_label_hwnd: HWND,
+    filter_hwnd: HWND,
     loading: bool,
+    remote_listing: Option<RemoteListing>,
     load_generation: u64,
     load_cancel: Arc<AtomicBool>,
     pending_select: Option<PathBuf>,
     pending_key: Option<(EntryKind, String)>,
+    pending_favorite_folder: Option<String>,
     search_state: Option<SearchState>,
     search_in_progress: bool,
     fallback_to_drives_on_load_error: bool,
+}
+
+struct RemoteListing {
+    location: RemoteLocation,
+    stale: bool,
 }
 
 impl PanelModel {
@@ -1828,19 +2247,36 @@ impl PanelModel {
             entries: Vec::new(),
             selected: 0,
             marked: HashSet::new(),
+            range_selection: None,
+            name_jump: NameJump::default(),
+            filter: panel_filter::PanelFilter::default(),
+            history: panel_navigation::PanelHistory::default(),
             label_hwnd: null_mut(),
             list_hwnd: null_mut(),
+            filter_label_hwnd: null_mut(),
+            filter_hwnd: null_mut(),
             loading: false,
+            remote_listing: None,
             load_generation: 0,
             load_cancel: Arc::new(AtomicBool::new(false)),
             pending_select: None,
             pending_key: None,
+            pending_favorite_folder: None,
             search_state: None,
             search_in_progress: false,
             fallback_to_drives_on_load_error,
         };
         panel.entries = Self::loading_entries(&panel.location);
         Ok(panel)
+    }
+
+    fn current_remote_listing(&self) -> Option<&RemoteListing> {
+        let PanelLocation::Remote(location) = &self.location else {
+            return None;
+        };
+        self.remote_listing
+            .as_ref()
+            .filter(|listing| &listing.location == location)
     }
 
     fn base_entries(location: &PanelLocation) -> Vec<PanelEntry> {
@@ -1936,21 +2372,22 @@ impl PanelModel {
             }
             PanelLocation::Remote(remote) => {
                 let suffix = remote_display_suffix(&remote.path);
-                if self.loading {
-                    format!(
-                        "{}: {}{} [ładowanie]",
-                        self.title,
-                        remote.resource.effective_display_name(),
-                        suffix
-                    )
+                let state = if self.loading {
+                    if self.current_remote_listing().is_some() {
+                        " [odświeżanie]"
+                    } else {
+                        " [ładowanie]"
+                    }
+                } else if self.current_remote_listing().is_some_and(|listing| listing.stale) {
+                    " [ostatnia wczytana lista]"
                 } else {
-                    format!(
-                        "{}: {}{}",
-                        self.title,
-                        remote.resource.effective_display_name(),
-                        suffix
-                    )
-                }
+                    ""
+                };
+                format!(
+                    "{}: {}{suffix}{state}",
+                    self.title,
+                    remote.resource.effective_display_name(),
+                )
             }
             PanelLocation::Archive(archive) => {
                 let inside = archive_internal_display_path(&archive.inside_path);
@@ -1972,9 +2409,9 @@ impl PanelModel {
             }
             PanelLocation::Drives => {
                 if self.loading {
-                    format!("{}: Dyski i zasoby sieciowe [ładowanie]", self.title)
+                    format!("{}: Lokalizacje — dyski, sieć i ulubione [ładowanie]", self.title)
                 } else {
-                    format!("{}: Dyski i zasoby sieciowe", self.title)
+                    format!("{}: Lokalizacje — dyski, sieć i ulubione", self.title)
                 }
             }
             PanelLocation::NetworkResources => {
@@ -2002,19 +2439,72 @@ impl PanelModel {
     }
 
     fn selected_entry(&self) -> Option<&PanelEntry> {
+        self.filter.row_index(self.selected, self.entries.len())?;
         self.entries.get(self.selected)
+    }
+
+    fn visible_entries(&self) -> impl Iterator<Item = &PanelEntry> {
+        self.filter.indices(self.entries.len()).map(|index| &self.entries[index])
+    }
+
+    fn folder_count_announcement(&self, options: ViewOptions) -> Option<String> {
+        if !options.announce_folder_item_count
+            || self.is_search_active()
+            || !matches!(self.location, PanelLocation::Filesystem(_) | PanelLocation::Remote(_) | PanelLocation::Archive(_))
+        {
+            return None;
+        }
+        let visible = self.visible_entries().filter(|entry| entry.is_operable()).count();
+        Some(pluralized_elements(visible))
+    }
+
+    fn file_with_same_extension(&self, forward: bool) -> Option<usize> {
+        let current = self.selected_entry()?;
+        if current.kind != EntryKind::File {
+            return None;
+        }
+        let extension = file_extension_for_navigation(&current.name);
+        let count = self.entries.len();
+        let row = self.filter.row_index(self.selected, count)?;
+        let candidate = |row| {
+            let index = self.filter.entry_index(row, count)?;
+            let entry = &self.entries[index];
+            (entry.kind == EntryKind::File && file_extension_for_navigation(&entry.name) == extension)
+                .then_some(index)
+        };
+        if forward {
+            (row + 1..self.filter.len(count)).find_map(candidate)
+        } else {
+            (0..row).rev().find_map(candidate)
+        }
+    }
+
+    fn only_hidden_marks(&self) -> bool {
+        self.filter.active() && !self.marked.is_empty()
+            && !self.visible_entries().filter_map(|entry| entry.path.as_ref()).any(|path| self.marked.contains(path))
     }
 
     fn is_search_active(&self) -> bool {
         self.search_state.is_some()
     }
 
+    fn result_folder<'a>(&self, entry: &'a PanelEntry, options: ViewOptions) -> Option<&'a Path> {
+        (self.is_search_active() && options.announce_collection_folder)
+            .then(|| entry.path.as_deref().and_then(Path::parent)).flatten()
+    }
+
     fn set_selection(&mut self, index: usize) {
-        if self.entries.is_empty() {
-            self.selected = 0;
-        } else {
-            self.selected = index.min(self.entries.len() - 1);
+        let next = index.min(self.entries.len().saturating_sub(1));
+        if self.selected != next {
+            self.range_selection = None;
+            self.selected = next;
         }
+    }
+
+    fn adjacent_selection_row(&self, forward: bool) -> Option<(usize, usize)> {
+        let count = self.entries.len();
+        let row = self.filter.row_index(self.selected, count)?;
+        Some((row, range_selection::adjacent_row(row, self.filter.len(count), forward)?))
     }
 
     fn select_path(&mut self, path: &Path) {
@@ -2022,6 +2512,30 @@ impl PanelModel {
             .entries
             .iter()
             .position(|entry| entry.path.as_deref() == Some(path))
+        {
+            self.selected = index;
+        }
+    }
+
+    fn select_favorite_landing(&mut self) {
+        if !self.entries.iter().any(PanelEntry::is_operable) {
+            self.entries.push(PanelEntry::empty_folder());
+        }
+        self.filter.rebuild(&self.entries);
+        self.selected = self.filter.indices(self.entries.len())
+            .find(|&index| {
+                let entry = &self.entries[index];
+                entry.is_operable() || entry.kind == EntryKind::EmptyFolder
+            })
+            .unwrap_or(usize::MAX);
+    }
+
+    fn resort_entries(&mut self, sort: PanelSort) {
+        let current = self.selected_entry().map(|entry| (entry.kind, entry.path.clone(), entry.name.clone()));
+        let first = self.entries.iter().position(PanelEntry::is_operable).unwrap_or(self.entries.len());
+        sort.apply(&mut self.entries[first..]);
+        if let Some((kind, path, name)) = current
+            && let Some(index) = self.entries.iter().position(|entry| entry.kind == kind && entry.path == path && entry.name == name)
         {
             self.selected = index;
         }
@@ -2036,11 +2550,11 @@ impl PanelModel {
                     .as_ref()
                     .map(|path| self.marked.contains(path))
                     .unwrap_or(false);
-                entry.accessible_label(marked, view_options)
+                entry.accessible_label(marked, view_options, self.result_folder(entry, view_options))
             })
-            .unwrap_or_else(|| "brak elementów".to_string());
+            .unwrap_or_else(|| if self.filter.active() { "Brak wyników" } else { "brak elementów" }.to_string());
 
-        if !self.entries.is_empty() && self.selected == self.entries.len().saturating_sub(1) {
+        if self.filter.row_index(self.selected, self.entries.len()).is_some_and(|row| row + 1 == self.filter.len(self.entries.len())) {
             message.push_str(", koniec listy");
         }
 
@@ -2048,11 +2562,12 @@ impl PanelModel {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PanelAction {
     Open,
     Up,
     ToggleMark,
+    ExtendSelection(bool),
     ClipboardCopy,
     ClipboardCut,
     ClipboardPaste,
@@ -2065,18 +2580,74 @@ enum PanelAction {
     Move,
     NewFolder,
     Delete,
+    DeletePermanently,
     Refresh,
+    Sort(SortBy),
+    UndoFileOperation,
     SelectFirst,
     SelectLast,
+    PreviousSameExtension,
+    NextSameExtension,
+    BackgroundAudio(u8),
+    ConvertDocument,
+    QuickFilters,
+    QuickFilterSlot(u8),
+    ClearPanelFilter,
+    ReadContainingFolder,
+    ShowResultFolder,
     MarkAll,
     Search,
     ExitSearch,
     MarkByExtension,
     MarkByName,
     MediaPreview,
+    ToggleKeyboardHelp,
+    ShortcutList,
+    CommandPalette,
+    Filter,
+    Favorites,
+    ToggleFavorite,
+    FavoriteSlot(u8),
+    AssignFavoriteSlot(u8),
+    GoToPath,
+    GoToDocuments,
+    GoToDownloads,
+    GoToProfile,
+    GoToCloud(cloud_folders::Provider),
+    CopyToCloud(cloud_folders::Provider),
+    MoveToCloud(cloud_folders::Provider),
+    CloudWindowsMenu(cloud_folders::Provider),
+    ConfigureCloudFolders,
+    DrivePicker(usize),
+    HistoryBack,
+    HistoryForward,
+    RecentFiles,
+    DeferFiles,
+    DeferredFiles,
+    ChangedFiles,
+    Properties,
+    FileDetails,
+    FileDates,
+    FilePreview,
+    EditFile,
+    NewTextFile,
+    FileApplications,
+    QuickFileApplication,
+    WindowsOpenWith,
+    CheckUpdate,
+    SystemContextMenu,
+    RevealInExplorer,
+    CloudLinks,
+    CopyPath,
+    WindowsShare,
+    PasteToFolder,
+    CopyToFolder,
+    MoveToFolder,
+    Preferences,
 }
 
 impl PanelAction {
+    // Keep these values stable. Shortcut settings use the same IDs as panel messages.
     fn from_wparam(value: WPARAM) -> Option<Self> {
         match value as u32 {
             1 => Some(Self::Open),
@@ -2103,6 +2674,73 @@ impl PanelAction {
             22 => Some(Self::MarkByExtension),
             23 => Some(Self::MarkByName),
             24 => Some(Self::MediaPreview),
+            25 => Some(Self::ToggleKeyboardHelp),
+            26 => Some(Self::ShortcutList),
+            27 => Some(Self::CommandPalette),
+            28 => Some(Self::Filter),
+            29 => Some(Self::Favorites),
+            30 => Some(Self::ToggleFavorite),
+            40..=49 => Some(Self::FavoriteSlot((value - 40) as u8)),
+            50..=59 => Some(Self::AssignFavoriteSlot((value - 50) as u8)),
+            60 => Some(Self::GoToPath),
+            61..=62 => Some(Self::DrivePicker((value - 61) as usize)),
+            63 => Some(Self::HistoryBack),
+            64 => Some(Self::HistoryForward),
+            65 => Some(Self::Properties),
+            66 => Some(Self::FilePreview),
+            67 => Some(Self::EditFile),
+            68 => Some(Self::NewTextFile),
+            69 => Some(Self::FileApplications),
+            70 => Some(Self::QuickFileApplication),
+            71 => Some(Self::WindowsOpenWith),
+            72 => Some(Self::CheckUpdate),
+            73 => Some(Self::SystemContextMenu),
+            74 => Some(Self::CopyPath),
+            75 => Some(Self::WindowsShare),
+            76 => Some(Self::PasteToFolder),
+            77 => Some(Self::CopyToFolder),
+            78 => Some(Self::MoveToFolder),
+            79 => Some(Self::Preferences),
+            80 => Some(Self::DeletePermanently),
+            81 => Some(Self::FileDetails),
+            82 => Some(Self::RecentFiles),
+            83 => Some(Self::ChangedFiles),
+            85 => Some(Self::PreviousSameExtension),
+            86 => Some(Self::NextSameExtension),
+            87..=93 => Some(Self::BackgroundAudio((value - 87) as u8)),
+            94 => Some(Self::ConvertDocument),
+            95 => Some(Self::QuickFilters),
+            96 => Some(Self::ClearPanelFilter),
+            97..=105 => Some(Self::QuickFilterSlot((value - 96) as u8)),
+            106 => Some(Self::ReadContainingFolder),
+            107 => Some(Self::ShowResultFolder),
+            108 => Some(Self::GoToDocuments),
+            109 => Some(Self::GoToDownloads),
+            110 => Some(Self::FileDates),
+            111..=116 => match SortBy::from_index(value - 111) {
+                Some(by) => Some(Self::Sort(by)),
+                None => None,
+            },
+            117 => Some(Self::UndoFileOperation),
+            118 => Some(Self::GoToCloud(cloud_folders::Provider::OneDrive)),
+            119 => Some(Self::GoToCloud(cloud_folders::Provider::GoogleDrive)),
+            120 => Some(Self::GoToCloud(cloud_folders::Provider::ICloudDrive)),
+            121 => Some(Self::ConfigureCloudFolders),
+            122 => Some(Self::GoToCloud(cloud_folders::Provider::Dropbox)),
+            123 => Some(Self::CopyToCloud(cloud_folders::Provider::ICloudDrive)),
+            124 => Some(Self::CopyToCloud(cloud_folders::Provider::GoogleDrive)),
+            125 => Some(Self::CopyToCloud(cloud_folders::Provider::Dropbox)),
+            126 => Some(Self::CopyToCloud(cloud_folders::Provider::OneDrive)),
+            127..=128 => Some(Self::FavoriteSlot((value - 117) as u8)),
+            129..=130 => Some(Self::AssignFavoriteSlot((value - 119) as u8)),
+            131..=134 => Some(Self::MoveToCloud(cloud_folders::Provider::ALL[(value - 131) as usize])),
+            135..=138 => Some(Self::CloudWindowsMenu(cloud_folders::Provider::ALL[(value - 135) as usize])),
+            139 => Some(Self::GoToProfile),
+            140 => Some(Self::DeferFiles),
+            141 => Some(Self::DeferredFiles),
+            142 => Some(Self::RevealInExplorer),
+            143 => Some(Self::CloudLinks),
+            144..=145 => Some(Self::ExtendSelection(value == 145)),
             _ => None,
         }
     }
@@ -2133,6 +2771,68 @@ impl PanelAction {
             Self::MarkByExtension => 22,
             Self::MarkByName => 23,
             Self::MediaPreview => 24,
+            Self::ToggleKeyboardHelp => 25,
+            Self::ShortcutList => 26,
+            Self::CommandPalette => 27,
+            Self::Filter => 28,
+            Self::Favorites => 29,
+            Self::ToggleFavorite => 30,
+            Self::FavoriteSlot(slot) => (if slot < 10 { 40 } else { 117 }) + slot as WPARAM,
+            Self::AssignFavoriteSlot(slot) => (if slot < 10 { 50 } else { 119 }) + slot as WPARAM,
+            Self::GoToPath => 60,
+            Self::DrivePicker(panel) => 61 + panel as WPARAM,
+            Self::HistoryBack => 63,
+            Self::HistoryForward => 64,
+            Self::Properties => 65,
+            Self::FilePreview => 66,
+            Self::EditFile => 67,
+            Self::NewTextFile => 68,
+            Self::FileApplications => 69,
+            Self::QuickFileApplication => 70,
+            Self::WindowsOpenWith => 71,
+            Self::CheckUpdate => 72,
+            Self::SystemContextMenu => 73,
+            Self::CopyPath => 74,
+            Self::WindowsShare => 75,
+            Self::PasteToFolder => 76,
+            Self::CopyToFolder => 77,
+            Self::MoveToFolder => 78,
+            Self::Preferences => 79,
+            Self::DeletePermanently => 80,
+            Self::FileDetails => 81,
+            Self::RecentFiles => 82,
+            Self::ChangedFiles => 83,
+            Self::PreviousSameExtension => 85,
+            Self::NextSameExtension => 86,
+            Self::BackgroundAudio(index) => 87 + index as WPARAM,
+            Self::ConvertDocument => 94,
+            Self::QuickFilters => 95,
+            Self::ClearPanelFilter => 96,
+            Self::QuickFilterSlot(digit) => 96 + digit as WPARAM,
+            Self::ReadContainingFolder => 106,
+            Self::ShowResultFolder => 107,
+            Self::GoToDocuments => 108,
+            Self::GoToDownloads => 109,
+            Self::FileDates => 110,
+            Self::Sort(by) => 111 + by as WPARAM,
+            Self::UndoFileOperation => 117,
+            Self::GoToCloud(cloud_folders::Provider::OneDrive) => 118,
+            Self::GoToCloud(cloud_folders::Provider::GoogleDrive) => 119,
+            Self::GoToCloud(cloud_folders::Provider::ICloudDrive) => 120,
+            Self::ConfigureCloudFolders => 121,
+            Self::GoToCloud(cloud_folders::Provider::Dropbox) => 122,
+            Self::CopyToCloud(cloud_folders::Provider::ICloudDrive) => 123,
+            Self::CopyToCloud(cloud_folders::Provider::GoogleDrive) => 124,
+            Self::CopyToCloud(cloud_folders::Provider::Dropbox) => 125,
+            Self::CopyToCloud(cloud_folders::Provider::OneDrive) => 126,
+            Self::MoveToCloud(provider) => 131 + provider as WPARAM,
+            Self::CloudWindowsMenu(provider) => 135 + provider as WPARAM,
+            Self::GoToProfile => 139,
+            Self::DeferFiles => 140,
+            Self::DeferredFiles => 141,
+            Self::RevealInExplorer => 142,
+            Self::CloudLinks => 143,
+            Self::ExtendSelection(forward) => 144 + forward as WPARAM,
         }
     }
 }
@@ -2170,6 +2870,8 @@ struct InputDialogState {
     owner: HWND,
     prompt: String,
     prompt_lines: Vec<String>,
+    accept_label: &'static str,
+    cancel_label: &'static str,
     initial: String,
     result: Option<String>,
     done: bool,
@@ -2180,17 +2882,44 @@ struct InputDialogState {
     cancel_hwnd: HWND,
 }
 
+enum SearchDialogResult {
+    Search { pattern: String, recursive: bool },
+    ChangeScope(String),
+    ShowHistory(String),
+    ShowSavedSearches(String),
+}
+
 struct SearchDialogState {
     owner: HWND,
-    result: Option<(String, bool)>,
+    initial: String,
+    result: Option<SearchDialogResult>,
     done: bool,
-    accepted: bool,
     prompt_lines: Vec<String>,
     prompt_hwnd: HWND,
     edit_hwnd: HWND,
     local_hwnd: HWND,
     recursive_hwnd: HWND,
+    scope_hwnd: HWND,
+    history_hwnd: HWND,
+    saved_hwnd: HWND,
     cancel_hwnd: HWND,
+}
+
+impl SearchDialogState {
+    unsafe fn move_focus(&self, current: HWND, previous: bool) {
+        let order = [
+            self.prompt_hwnd,
+            self.edit_hwnd,
+            self.local_hwnd,
+            self.recursive_hwnd,
+            self.scope_hwnd,
+            self.history_hwnd,
+            self.saved_hwnd,
+            self.cancel_hwnd,
+        ];
+        let order: Vec<_> = order.into_iter().filter(|hwnd| !hwnd.is_null()).collect();
+        focus_in_order(&order, current, previous);
+    }
 }
 
 struct NetworkDialogState {
@@ -2362,6 +3091,8 @@ enum ExtractMode {
 struct ArchiveCreateDialogState {
     owner: HWND,
     initial_name: String,
+    single_file_source: bool,
+    dropdown_selection: Option<(HWND, usize)>,
     result: Option<ArchiveCreateOptions>,
     done: bool,
     accepted: bool,
@@ -2384,18 +3115,22 @@ struct OperationPromptState {
     done: bool,
     result: i32,
     buttons: Vec<DialogButton>,
+    details: bool,
+    content_height: i32,
+    ready: bool,
     info_hwnd: HWND,
     button_hwnds: Vec<HWND>,
+    chosen_number: Option<usize>,
+    require_enter: bool,
 }
 
 struct ProgressDialogState {
-    spoken_percent: u8,
+    spoken_progress: progress_io::SpokenProgress,
     owner: HWND,
     lines: Vec<String>,
     done: bool,
     running: bool,
-    auto_close_on_success: bool,
-    auto_close_on_retryable_error: bool,
+    options: ProgressDialogOptions,
     cancel_flag: Arc<AtomicBool>,
     receiver: Receiver<ProgressEvent>,
     conflict_response_sender: Sender<ConflictChoice>,
@@ -2415,7 +3150,27 @@ struct DialogButton {
 #[derive(Clone, Copy, Default)]
 struct ProgressDialogOptions {
     auto_close_on_success: bool,
+    auto_close_on_cancel: bool,
     auto_close_on_retryable_error: bool,
+    defer_open: bool,
+    details_on_request: bool,
+}
+
+impl ProgressDialogOptions {
+    fn file_transfer() -> Self {
+        Self {
+            auto_close_on_success: true,
+            auto_close_on_cancel: true,
+            auto_close_on_retryable_error: true,
+            defer_open: true,
+            details_on_request: true,
+        }
+    }
+
+    fn closes_for_sftp_retry(self, outcome: &WorkerOutcome) -> bool {
+        self.auto_close_on_retryable_error
+            && matches!(outcome, WorkerOutcome::Error(message) if is_sftp_retry_message(message))
+    }
 }
 
 struct PanelLoadMessage {
@@ -2424,6 +3179,8 @@ struct PanelLoadMessage {
     entries: Vec<PanelEntry>,
     first_chunk: bool,
     last_chunk: bool,
+    stale: bool,
+    sort: PanelSort,
     error: Option<String>,
 }
 
@@ -2432,6 +3189,12 @@ enum MediaPreviewSource {
     Local {
         path: PathBuf,
         name: String,
+    },
+    Archive {
+        archive: PathBuf,
+        path: PathBuf,
+        name: String,
+        size: Option<u64>,
     },
     Remote {
         remote: RemoteLocation,
@@ -2442,10 +3205,7 @@ enum MediaPreviewSource {
 }
 
 enum PreparedMediaPreview {
-    File {
-        path: PathBuf,
-        temp_path: Option<PathBuf>,
-    },
+    File(Arc<transfer_io::WorkingFile>),
     Url(String),
 }
 
@@ -2454,7 +3214,15 @@ enum MediaPreviewCommand {
         id: u64,
         source: MediaPreviewSource,
         cancel_flag: Arc<AtomicBool>,
+        feedback: Option<media_window::Feedback>,
+        resume_at: Option<u64>,
+        cached_file: Option<Arc<transfer_io::WorkingFile>>,
     },
+    Transport { id: u64, transport: media_window::Transport },
+    ClipPosition {
+        id: u64, point: audio_clip::Point, window: usize, file: audio_clip::PlaybackFile,
+    },
+    InspectFile(file_details::MediaRequest),
     Stop,
     Shutdown,
 }
@@ -2463,14 +3231,19 @@ enum MediaPreviewEvent {
     Started { id: u64, name: String },
     Finished { id: u64 },
     Error { id: u64, message: String },
+    FileInspected(file_details::MediaRequest, String),
+    BackgroundTransport { id: u64, feedback: media_window::ControlFeedback },
 }
 
 struct MediaPreviewController {
     sender: Sender<MediaPreviewCommand>,
+    event_sender: Sender<MediaPreviewEvent>,
     receiver: Receiver<MediaPreviewEvent>,
     current_id: Option<u64>,
     current_cancel: Option<Arc<AtomicBool>>,
     current_signature: Option<String>,
+    current_feedback: Option<media_window::Feedback>,
+    follow_selection: bool,
     next_id: u64,
     enabled: bool,
     active: bool,
@@ -2482,6 +3255,7 @@ struct AppState {
     active_panel: usize,
     status_hwnd: HWND,
     status_line: String,
+    keyboard_help: bool,
     nvda: NvdaController,
     font: HFONT,
     background_brush: HBRUSH,
@@ -2492,19 +3266,20 @@ struct AppState {
     discovery_cache: DiscoveryCache,
     clipboard: Option<AppClipboardState>,
     media_preview: Option<MediaPreviewController>,
-}
-
-#[repr(C)]
-struct DropFilesHeader {
-    p_files: u32,
-    pt_x: i32,
-    pt_y: i32,
-    f_nc: i32,
-    f_wide: i32,
+    file_details_cancel: Option<Arc<AtomicBool>>,
+    update: Option<application_update::UpdateState>,
+    windows_share: Option<windows_actions::ShareSession>,
+    windows_open_with: Option<Receiver<io::Result<()>>>,
+    indexed_recent: indexed_recent::Snapshot,
+    cloud_folders: cloud_folders::Snapshot,
+    file_undo: file_undo::History,
+    remote_edits: remote_edit::Sessions,
 }
 
 struct ProgressReporter {
     phase: progress_io::Phase,
+    publication: progress_io::PublicationProgress,
+    report_saved_counts: bool,
     last_percent: Option<u8>,
     sender: Sender<ProgressEvent>,
     notify_hwnd: HWND,
@@ -2518,6 +3293,10 @@ struct ProgressReporter {
     status: String,
     current: Option<PathBuf>,
     destination: Option<PathBuf>,
+    numbered_copies: Vec<PathBuf>,
+    remote_staging_paths: Vec<String>,
+    partial_move_destination: Option<PathBuf>,
+    replacement_requires_bin: bool,
     conflict_response_receiver: Receiver<ConflictChoice>,
 }
 
@@ -2527,6 +3306,8 @@ enum ProgressEvent {
     Update(Vec<String>),
     Conflict {
         destination: PathBuf,
+        can_keep_both: bool,
+        backup: ConflictBackup,
     },
     Finished {
         lines: Vec<String>,
@@ -2535,11 +3316,35 @@ enum ProgressEvent {
     },
 }
 
+#[derive(Clone, Copy)]
+enum ConflictBackup {
+    None,
+    Recycled,
+    Undoable,
+}
+
+impl ConflictBackup {
+    fn description(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Recycled => Some("Po wybraniu Zastąp poprzednia wersja trafi do Kosza Windows."),
+            Self::Undoable => Some("Po wybraniu Zastąp poprzednia wersja trafi do Kosza Windows. Ctrl+Z może ją przywrócić."),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 enum WorkerOutcome {
     Success,
     Canceled,
     Error(String),
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PermanentDeletion {
+    removed: HashSet<PathBuf>,
+    changed: bool,
+    uncertain: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2566,18 +3371,27 @@ struct ElevatedLocalRequestFile {
     operation: ElevatedLocalOperation,
     success: Option<bool>,
     error: Option<String>,
+    #[serde(default)]
+    deletion: PermanentDeletion,
 }
 
 impl MediaPreviewSource {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Local { path, .. } | Self::Archive { path, .. } | Self::Remote { path, .. } => path,
+        }
+    }
+
     fn name(&self) -> &str {
         match self {
-            Self::Local { name, .. } | Self::Remote { name, .. } => name,
+            Self::Local { name, .. } | Self::Archive { name, .. } | Self::Remote { name, .. } => name,
         }
     }
 
     fn signature(&self) -> String {
         match self {
             Self::Local { path, .. } => format!("local:{}", path.display()),
+            Self::Archive { archive, path, .. } => format!("archive:{}\0{}", archive.display(), path.display()),
             Self::Remote { remote, path, .. } => {
                 format!("remote:{}:{}", remote.resource.stable_key(), path.display())
             }
@@ -2590,13 +3404,17 @@ impl MediaPreviewController {
         let (command_sender, command_receiver) = mpsc::channel();
         let (event_sender, event_receiver) = mpsc::channel();
         let hwnd = hwnd as usize;
-        thread::spawn(move || media_preview_worker(command_receiver, event_sender, hwnd));
+        let worker_events = event_sender.clone();
+        thread::spawn(move || media_preview_worker(command_receiver, worker_events, hwnd));
         Self {
             sender: command_sender,
+            event_sender,
             receiver: event_receiver,
             current_id: None,
             current_cancel: None,
             current_signature: None,
+            current_feedback: None,
+            follow_selection: false,
             next_id: 1,
             enabled: false,
             active: false,
@@ -2609,14 +3427,20 @@ impl MediaPreviewController {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let signature = source.signature();
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let feedback = Arc::new(Mutex::new(media_window::Snapshot::new(media_window::PlaybackStatus::Loading)));
         let _ = self.sender.send(MediaPreviewCommand::Play {
             id,
             source,
             cancel_flag: cancel_flag.clone(),
+            feedback: Some(feedback.clone()),
+            resume_at: None,
+            cached_file: None,
         });
         self.current_id = Some(id);
         self.current_cancel = Some(cancel_flag);
         self.current_signature = Some(signature);
+        self.current_feedback = Some(feedback);
+        self.follow_selection = true;
         self.enabled = true;
         self.active = true;
         id
@@ -2624,6 +3448,7 @@ impl MediaPreviewController {
 
     fn stop(&mut self) {
         self.enabled = false;
+        self.follow_selection = false;
         self.stop_current();
     }
 
@@ -2639,6 +3464,7 @@ impl MediaPreviewController {
         self.current_id = None;
         self.current_cancel = None;
         self.current_signature = None;
+        self.current_feedback = None;
         self.active = false;
     }
 
@@ -2660,11 +3486,18 @@ impl MediaPreviewController {
         self.current_id == Some(id)
     }
 
+    fn background_action_available(&self, index: u8) -> bool {
+        let Some(feedback) = &self.current_feedback else { return false; };
+        let Some(action) = media_window::BACKGROUND_TRANSPORTS.get(usize::from(index)) else { return false; };
+        action.available(&feedback.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
     fn mark_finished(&mut self, id: u64) {
         if self.current_id == Some(id) {
             self.current_id = None;
             self.current_cancel = None;
             self.current_signature = None;
+            self.current_feedback = None;
             self.active = false;
         }
     }
@@ -2698,9 +3531,77 @@ type BassChannelIsActive = unsafe extern "system" fn(BassHandle) -> BassDword;
 type BassErrorGetCode = unsafe extern "system" fn() -> i32;
 type BassPluginLoad = unsafe extern "system" fn(*const c_void, BassDword) -> BassHandle;
 type BassPluginFree = unsafe extern "system" fn(BassHandle) -> BassBool;
+type BassChannelPause = unsafe extern "system" fn(BassHandle) -> BassBool;
+type BassChannelGet = unsafe extern "system" fn(BassHandle, BassDword) -> BassQword;
+type BassChannelSetPosition = unsafe extern "system" fn(BassHandle, BassQword, BassDword) -> BassBool;
+type BassChannelBytes2Seconds = unsafe extern "system" fn(BassHandle, BassQword) -> f64;
+type BassChannelSeconds2Bytes = unsafe extern "system" fn(BassHandle, f64) -> BassQword;
+type BassChannelGetAttribute = unsafe extern "system" fn(BassHandle, BassDword, *mut f32) -> BassBool;
+type BassChannelSetAttribute = unsafe extern "system" fn(BassHandle, BassDword, f32) -> BassBool;
 
 const BASS_UNICODE: BassDword = 0x8000_0000;
+const BASS_DEVICE_DEFAULT: i32 = -1;
+const BASS_DEVICE_NO_SOUND: i32 = 0;
 const BASS_ACTIVE_STOPPED: BassDword = 0;
+const BASS_ACTIVE_PAUSED: BassDword = 3;
+const BASS_POS_BYTE: BassDword = 0;
+const BASS_STREAM_DECODE: BassDword = 0x20_0000;
+const BASS_FX_FREESOURCE: BassDword = 0x1_0000;
+const BASS_ATTRIB_TEMPO: BassDword = 0x1_0000;
+
+struct BassTransport {
+    pause: BassChannelPause,
+    position: BassChannelGet,
+    length: BassChannelGet,
+    set_position: BassChannelSetPosition,
+    to_seconds: BassChannelBytes2Seconds,
+    to_bytes: BassChannelSeconds2Bytes,
+}
+
+impl BassTransport {
+    unsafe fn load(library: &Library) -> Option<Self> {
+        Some(Self {
+            pause: load_bass_symbol(library, b"BASS_ChannelPause\0").ok()?,
+            position: load_bass_symbol(library, b"BASS_ChannelGetPosition\0").ok()?,
+            length: load_bass_symbol(library, b"BASS_ChannelGetLength\0").ok()?,
+            set_position: load_bass_symbol(library, b"BASS_ChannelSetPosition\0").ok()?,
+            to_seconds: load_bass_symbol(library, b"BASS_ChannelBytes2Seconds\0").ok()?,
+            to_bytes: load_bass_symbol(library, b"BASS_ChannelSeconds2Bytes\0").ok()?,
+        })
+    }
+
+    unsafe fn seconds(&self, stream: BassHandle, bytes: BassQword) -> Option<f64> {
+        if bytes == BassQword::MAX { return None; }
+        let seconds = (self.to_seconds)(stream, bytes);
+        (seconds.is_finite() && seconds >= 0.0).then_some(seconds)
+    }
+}
+
+struct BassRate {
+    _library: Library,
+    create: unsafe extern "system" fn(BassHandle, BassDword) -> BassHandle,
+    get: BassChannelGetAttribute,
+    set: BassChannelSetAttribute,
+}
+
+impl BassRate {
+    unsafe fn load(library: &Library, path: &Path) -> Option<Self> {
+        let path = path.parent()?.join("bass_fx.dll");
+        let effects = Library::new(fs::canonicalize(path).ok()?).ok()?;
+        Some(Self {
+            create: load_bass_symbol(&effects, b"BASS_FX_TempoCreate\0").ok()?,
+            _library: effects,
+            get: load_bass_symbol(library, b"BASS_ChannelGetAttribute\0").ok()?,
+            set: load_bass_symbol(library, b"BASS_ChannelSetAttribute\0").ok()?,
+        })
+    }
+
+    unsafe fn percent(&self, stream: BassHandle) -> Option<u16> {
+        let mut tempo = 0.0;
+        ((self.get)(stream, BASS_ATTRIB_TEMPO, &mut tempo) != 0 && tempo.is_finite())
+            .then_some((100.0 + tempo).round() as u16)
+    }
+}
 
 struct BassRuntime {
     _library: Library,
@@ -2714,10 +3615,12 @@ struct BassRuntime {
     channel_is_active: BassChannelIsActive,
     error_get_code: BassErrorGetCode,
     plugin_free: BassPluginFree,
+    transport: Option<BassTransport>,
+    rate: Option<BassRate>,
 }
 
 impl BassRuntime {
-    unsafe fn load() -> io::Result<Self> {
+    unsafe fn load(device: i32) -> io::Result<Self> {
         let (library, library_path) = load_bass_library()?;
         let init: BassInit = load_bass_symbol(&library, b"BASS_Init\0")?;
         let free: BassFree = load_bass_symbol(&library, b"BASS_Free\0")?;
@@ -2733,8 +3636,10 @@ impl BassRuntime {
         let error_get_code: BassErrorGetCode = load_bass_symbol(&library, b"BASS_ErrorGetCode\0")?;
         let plugin_load: BassPluginLoad = load_bass_symbol(&library, b"BASS_PluginLoad\0")?;
         let plugin_free: BassPluginFree = load_bass_symbol(&library, b"BASS_PluginFree\0")?;
+        let transport = BassTransport::load(&library);
+        let rate = BassRate::load(&library, &library_path);
 
-        if init(-1, 44_100, 0, null_mut(), null()) == 0 {
+        if init(device, 44_100, 0, null_mut(), null()) == 0 {
             let code = error_get_code();
             return Err(io::Error::other(format!(
                 "BASS_Init: {}",
@@ -2754,6 +3659,8 @@ impl BassRuntime {
             channel_is_active,
             error_get_code,
             plugin_free,
+            transport,
+            rate,
         };
         runtime.load_plugins_near(&library_path, plugin_load);
         Ok(runtime)
@@ -2784,7 +3691,6 @@ impl BassRuntime {
             "basswma.dll",
             "basswv.dll",
             "bassmix.dll",
-            "bass_fx.dll",
         ] {
             let path = directory.join(name);
             if !path.exists() {
@@ -2798,10 +3704,22 @@ impl BassRuntime {
         }
     }
 
-    unsafe fn play_file(&self, path: &Path, cancel: &AtomicBool) -> io::Result<BassHandle> {
+    unsafe fn play_file(&self, path: &Path, cancel: &AtomicBool, use_tempo: bool, resume_at: Option<u64>) -> io::Result<BassHandle> {
         let wide_path = path_wide(path);
-        let stream =
-            (self.stream_create_file)(0, wide_path.as_ptr() as *const c_void, 0, 0, BASS_UNICODE);
+        let open = |flags| (self.stream_create_file)(0, wide_path.as_ptr() as *const c_void, 0, 0, BASS_UNICODE | flags);
+        let mut stream = 0;
+        if use_tempo && let Some(rate) = &self.rate {
+            let source = open(BASS_STREAM_DECODE);
+            if source != 0 {
+                stream = (rate.create)(source, BASS_FX_FREESOURCE);
+                if stream == 0 {
+                    (self.stream_free)(source);
+                }
+            }
+        }
+        if stream == 0 {
+            stream = open(0);
+        }
         if stream == 0 {
             let code = (self.error_get_code)();
             return Err(io::Error::other(format!(
@@ -2813,7 +3731,14 @@ impl BassRuntime {
             (self.stream_free)(stream);
             return Err(io::Error::new(io::ErrorKind::Interrupted, "anulowano"));
         }
-        if (self.channel_play)(stream, 1) == 0 {
+        if let (Some(seconds), Some(transport)) = (resume_at, &self.transport) {
+            let length = (transport.length)(stream, BASS_POS_BYTE);
+            if transport.seconds(stream, length).is_some_and(|duration| (seconds as f64) < duration) {
+                let bytes = (transport.to_bytes)(stream, seconds as f64);
+                let _ = (transport.set_position)(stream, bytes, BASS_POS_BYTE);
+            }
+        }
+        if (self.channel_play)(stream, 0) == 0 {
             let code = (self.error_get_code)();
             let _ = (self.stream_free)(stream);
             return Err(io::Error::other(format!(
@@ -2862,6 +3787,65 @@ impl BassRuntime {
 
     unsafe fn is_stream_stopped(&self, stream: BassHandle) -> bool {
         (self.channel_is_active)(stream) == BASS_ACTIVE_STOPPED
+    }
+
+    unsafe fn window_snapshot(&self, stream: BassHandle, seekable: bool) -> media_window::Snapshot {
+        use media_window::{PlaybackStatus, Snapshot};
+        let mut state = Snapshot::new(if (self.channel_is_active)(stream) == BASS_ACTIVE_PAUSED { PlaybackStatus::Paused } else { PlaybackStatus::Playing });
+        if let Some(transport) = &self.transport {
+            state.can_pause = true;
+            state.position = transport.seconds(stream, (transport.position)(stream, BASS_POS_BYTE)).map(|seconds| seconds as u64);
+            let duration = transport.seconds(stream, (transport.length)(stream, BASS_POS_BYTE));
+            state.duration = duration.map(|seconds| seconds as u64);
+            state.can_seek = seekable && state.position.is_some() && duration.is_some_and(|length| length > 0.0);
+        }
+        if let Some(rate) = &self.rate {
+            state.rate = rate.percent(stream);
+        }
+        state
+    }
+
+    unsafe fn set_window_rate(&self, stream: BassHandle, offset: Option<i16>) -> bool {
+        let Some(rate) = &self.rate else { return false; };
+        let tempo = if let Some(offset) = offset {
+            let Some(current) = rate.percent(stream) else { return false; };
+            (i32::from(current) + i32::from(offset)).clamp(50, 200) as f32 - 100.0
+        } else {
+            0.0
+        };
+        (rate.set)(stream, BASS_ATTRIB_TEMPO, tempo) != 0
+    }
+
+    unsafe fn window_transport(&self, stream: BassHandle, action: media_window::Transport, seekable: bool) -> bool {
+        use media_window::Transport;
+        match action {
+            Transport::ChangeRate(offset) => self.set_window_rate(stream, Some(offset)),
+            Transport::ResetRate => self.set_window_rate(stream, None),
+            Transport::PauseOrResume => {
+                let Some(api) = &self.transport else { return false; };
+                if (self.channel_is_active)(stream) == BASS_ACTIVE_PAUSED {
+                    (self.channel_play)(stream, 0) != 0
+                } else { (api.pause)(stream) != 0 }
+            }
+            Transport::Seek(_) | Transport::SeekPercent(_) | Transport::SeekBeforeEnd(_) | Transport::SeekMillis(_) if seekable => {
+                let Some(api) = &self.transport else { return false; };
+                let length = (api.length)(stream, BASS_POS_BYTE);
+                let Some(duration) = api.seconds(stream, length) else { return false; };
+                let position = match action {
+                    Transport::Seek(offset) => {
+                        let Some(position) = api.seconds(stream, (api.position)(stream, BASS_POS_BYTE)) else { return false; };
+                        (position + f64::from(offset)).clamp(0.0, duration)
+                    }
+                    Transport::SeekPercent(percent) => duration * f64::from(percent) / 100.0,
+                    Transport::SeekBeforeEnd(seconds) => (duration - seconds as f64).max(0.0),
+                    Transport::SeekMillis(millis) => (millis as f64 / 1000.0).min(duration),
+                    _ => unreachable!(),
+                };
+                let bytes = (api.to_bytes)(stream, position);
+                bytes != BassQword::MAX && (api.set_position)(stream, bytes.min(length.saturating_sub(1)), BASS_POS_BYTE) != 0
+            }
+            _ => false,
+        }
     }
 
     unsafe fn shutdown(&self) {
@@ -2970,11 +3954,14 @@ fn media_preview_worker(
     event_sender: Sender<MediaPreviewEvent>,
     hwnd: usize,
 ) {
+    use media_window::{PlaybackStatus, Snapshot, Transport, refresh_feedback, set_feedback};
     let mut bass = None::<BassRuntime>;
     let mut current_stream = None::<BassHandle>;
     let mut current_process = None::<preview_player::Player>;
-    let mut current_temp = None::<PathBuf>;
+    let mut current_file = None::<Arc<transfer_io::WorkingFile>>;
     let mut current_id = None::<u64>;
+    let mut window = None::<media_window::Feedback>;
+    let mut seekable = false;
 
     let send_event = |event: MediaPreviewEvent| {
         let _ = event_sender.send(event);
@@ -2986,16 +3973,14 @@ fn media_preview_worker(
     let stop_current = |bass: &Option<BassRuntime>,
                         stream: &mut Option<BassHandle>,
                         process: &mut Option<preview_player::Player>,
-                        temp: &mut Option<PathBuf>| {
+                        file: &mut Option<Arc<transfer_io::WorkingFile>>| {
         if let (Some(runtime), Some(handle)) = (bass.as_ref(), stream.take()) {
             unsafe {
                 runtime.stop_stream(handle);
             }
         }
         drop(process.take());
-        if let Some(path) = temp.take() {
-            let _ = fs::remove_file(path);
-        }
+        drop(file.take());
     };
 
     loop {
@@ -3004,35 +3989,37 @@ fn media_preview_worker(
                 id,
                 source,
                 cancel_flag,
+                feedback,
+                resume_at,
+                cached_file,
             }) => {
                 stop_current(
                     &bass,
                     &mut current_stream,
                     &mut current_process,
-                    &mut current_temp,
+                    &mut current_file,
                 );
                 current_id = Some(id);
+                window = feedback;
+                seekable = false;
                 if cancel_flag.load(Ordering::Acquire) {
                     current_id = None;
                     continue;
                 }
-                match prepare_media_preview_source(&source, cancel_flag.clone()) {
+                let prepared = match cached_file {
+                    Some(file) => Ok(PreparedMediaPreview::File(file)),
+                    None => prepare_media_preview_source(&source, cancel_flag.clone()),
+                };
+                match prepared {
                     Ok(prepared) => {
                         if cancel_flag.load(Ordering::Relaxed) {
-                            if let PreparedMediaPreview::File {
-                                temp_path: Some(path),
-                                ..
-                            } = prepared
-                            {
-                                let _ = fs::remove_file(path);
-                            }
                             send_event(MediaPreviewEvent::Finished { id });
                             current_id = None;
                             continue;
                         }
                         let mut bass_error = None::<String>;
                         if bass.is_none() {
-                            match unsafe { BassRuntime::load() } {
+                            match unsafe { BassRuntime::load(BASS_DEVICE_DEFAULT) } {
                                 Ok(runtime) => bass = Some(runtime),
                                 Err(error) => bass_error = Some(error.to_string()),
                             }
@@ -3040,8 +4027,8 @@ fn media_preview_worker(
                         let mut started = false;
                         if let Some(runtime) = bass.as_ref() {
                             let play_result = match &prepared {
-                                PreparedMediaPreview::File { path, .. } => unsafe {
-                                    runtime.play_file(path, &cancel_flag)
+                                PreparedMediaPreview::File(file) => unsafe {
+                                    runtime.play_file(&file.path, &cancel_flag, window.is_some(), resume_at)
                                 },
                                 PreparedMediaPreview::Url(url) => unsafe {
                                     runtime.play_url(url, &cancel_flag)
@@ -3050,13 +4037,15 @@ fn media_preview_worker(
                             match play_result {
                                 Ok(stream) => {
                                     current_stream = Some(stream);
-                                    current_temp = match &prepared {
-                                        PreparedMediaPreview::File { temp_path, .. } => {
-                                            temp_path.clone()
-                                        }
+                                    current_file = match &prepared {
+                                        PreparedMediaPreview::File(file) => Some(Arc::clone(file)),
                                         PreparedMediaPreview::Url(_) => None,
                                     };
+                                    seekable = current_file.is_some();
                                     started = true;
+                                    if window.is_some() {
+                                        set_feedback(window.as_ref(), unsafe { runtime.window_snapshot(stream, seekable) });
+                                    }
                                     send_event(MediaPreviewEvent::Started {
                                         id,
                                         name: source.name().to_string(),
@@ -3067,27 +4056,30 @@ fn media_preview_worker(
                         }
                         if !started {
                             if cancel_flag.load(Ordering::Acquire) {
-                                if let PreparedMediaPreview::File {
-                                    temp_path: Some(path),
-                                    ..
-                                } = prepared
-                                {
-                                    let _ = fs::remove_file(path);
-                                }
+                                current_id = None;
+                                continue;
+                            }
+                            if matches!(source, MediaPreviewSource::Archive { .. }) {
+                                send_event(MediaPreviewEvent::Error {
+                                    id,
+                                    message: "Nie można odtworzyć tego nagrania z archiwum w podglądzie.".to_owned(),
+                                });
+                                set_feedback(window.as_ref(), Snapshot::new(PlaybackStatus::Failed));
                                 current_id = None;
                                 continue;
                             }
                             let target = match &prepared {
-                                PreparedMediaPreview::File { path, .. } => {
-                                    path.display().to_string()
+                                PreparedMediaPreview::File(file) => {
+                                    file.path.display().to_string()
                                 }
                                 PreparedMediaPreview::Url(url) => url.clone(),
                             };
                             match start_hidden_media_process_target(&target) {
                                 Ok(child) => {
                                     current_process = Some(child);
-                                    current_temp = match prepared {
-                                        PreparedMediaPreview::File { temp_path, .. } => temp_path,
+                                    set_feedback(window.as_ref(), Snapshot::new(PlaybackStatus::Playing));
+                                    current_file = match prepared {
+                                        PreparedMediaPreview::File(file) => Some(file),
                                         PreparedMediaPreview::Url(_) => None,
                                     };
                                     send_event(MediaPreviewEvent::Started {
@@ -3096,13 +4088,6 @@ fn media_preview_worker(
                                     });
                                 }
                                 Err(error) => {
-                                    if let PreparedMediaPreview::File {
-                                        temp_path: Some(path),
-                                        ..
-                                    } = prepared
-                                    {
-                                        let _ = fs::remove_file(path);
-                                    }
                                     let message = match bass_error {
                                         Some(bass_error) => {
                                             format!("{bass_error}; fallback ffplay/mpv: {error}")
@@ -3110,6 +4095,7 @@ fn media_preview_worker(
                                         None => error.to_string(),
                                     };
                                     send_event(MediaPreviewEvent::Error { id, message });
+                                    set_feedback(window.as_ref(), Snapshot::new(PlaybackStatus::Failed));
                                     current_id = None;
                                 }
                             }
@@ -3117,6 +4103,7 @@ fn media_preview_worker(
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                         send_event(MediaPreviewEvent::Finished { id });
+                        set_feedback(window.as_ref(), Snapshot::new(PlaybackStatus::Stopped));
                         current_id = None;
                     }
                     Err(error) => {
@@ -3124,8 +4111,47 @@ fn media_preview_worker(
                             id,
                             message: error.to_string(),
                         });
+                        set_feedback(window.as_ref(), Snapshot::new(PlaybackStatus::Failed));
                         current_id = None;
                     }
+                }
+            }
+            Ok(MediaPreviewCommand::Transport { id, transport }) if current_id == Some(id) && window.is_some() => {
+                if matches!(transport, Transport::Stop) {
+                    stop_current(&bass, &mut current_stream, &mut current_process, &mut current_file);
+                    set_feedback(window.take().as_ref(), Snapshot::new(PlaybackStatus::Stopped));
+                    current_id = None;
+                } else if let (Some(runtime), Some(stream)) = (bass.as_ref(), current_stream) {
+                    let succeeded = unsafe { runtime.window_transport(stream, transport, seekable) };
+                    let mut state = unsafe { runtime.window_snapshot(stream, seekable) };
+                    state.control_feedback = state.transport_feedback(transport, succeeded);
+                    if let Some(feedback) = state.control_feedback.clone() {
+                        send_event(MediaPreviewEvent::BackgroundTransport { id, feedback });
+                    } else if succeeded && transport == Transport::PauseOrResume {
+                        let message = if state.status == PlaybackStatus::Paused { "Wstrzymano" } else { "Wznowiono" };
+                        send_event(MediaPreviewEvent::BackgroundTransport { id, feedback: media_window::ControlFeedback::Action(message.to_owned()) });
+                    }
+                    set_feedback(window.as_ref(), state);
+                }
+            }
+            Ok(MediaPreviewCommand::Transport { .. }) => {}
+            Ok(MediaPreviewCommand::ClipPosition { id, point, window: hwnd, file }) => {
+                let millis = if current_id == Some(id) && window.is_some() && seekable
+                    && let (Some(api), Some(stream)) = (bass.as_ref().and_then(|runtime| runtime.transport.as_ref()), current_stream)
+                {
+                    unsafe { api.seconds(stream, (api.position)(stream, BASS_POS_BYTE)) }
+                        .map_or(-1, |seconds| (seconds * 1000.0).round() as isize)
+                } else {
+                    -1
+                };
+                if millis >= 0 {
+                    *file.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = current_file.clone();
+                }
+                unsafe { PostMessageW(hwnd as HWND, media_window::clip_position_message(point), id as usize, millis); }
+            }
+            Ok(MediaPreviewCommand::InspectFile(request)) => {
+                if let Some(details) = request.inspect(bass.as_ref()) {
+                    send_event(MediaPreviewEvent::FileInspected(request, details));
                 }
             }
             Ok(MediaPreviewCommand::Stop) => {
@@ -3133,8 +4159,9 @@ fn media_preview_worker(
                     &bass,
                     &mut current_stream,
                     &mut current_process,
-                    &mut current_temp,
+                    &mut current_file,
                 );
+                set_feedback(window.take().as_ref(), Snapshot::new(PlaybackStatus::Stopped));
                 current_id = None;
             }
             Ok(MediaPreviewCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -3142,7 +4169,7 @@ fn media_preview_worker(
                     &bass,
                     &mut current_stream,
                     &mut current_process,
-                    &mut current_temp,
+                    &mut current_file,
                 );
                 if let Some(runtime) = &bass {
                     unsafe {
@@ -3160,10 +4187,13 @@ fn media_preview_worker(
                             &bass,
                             &mut current_stream,
                             &mut current_process,
-                            &mut current_temp,
+                            &mut current_file,
                         );
                         current_id = None;
+                        set_feedback(window.take().as_ref(), Snapshot::new(PlaybackStatus::Ended));
                         send_event(MediaPreviewEvent::Finished { id });
+                    } else if let Some(feedback) = &window {
+                        refresh_feedback(feedback, unsafe { runtime.window_snapshot(stream, seekable) });
                     }
                 }
                 if let (Some(child), Some(id)) = (current_process.as_mut(), current_id) {
@@ -3172,9 +4202,10 @@ fn media_preview_worker(
                             &bass,
                             &mut current_stream,
                             &mut current_process,
-                            &mut current_temp,
+                            &mut current_file,
                         );
                         current_id = None;
+                        set_feedback(window.take().as_ref(), Snapshot::new(PlaybackStatus::Ended));
                         send_event(MediaPreviewEvent::Finished { id });
                     }
                 }
@@ -3211,11 +4242,15 @@ fn prepare_media_preview_source(
     source: &MediaPreviewSource,
     cancel_flag: Arc<AtomicBool>,
 ) -> io::Result<PreparedMediaPreview> {
+    let file = |path, temporary| PreparedMediaPreview::File(Arc::new(transfer_io::WorkingFile { path, temporary }));
     match source {
-        MediaPreviewSource::Local { path, .. } => Ok(PreparedMediaPreview::File {
-            path: path.clone(),
-            temp_path: None,
-        }),
+        MediaPreviewSource::Local { path, .. } => Ok(file(path.clone(), false)),
+        MediaPreviewSource::Archive { archive, path, size, .. } => {
+            let extension = path.extension().and_then(OsStr::to_str).unwrap_or("bin");
+            let copy = unique_temp_file_path("AmigaFmPreview", &format!("nagranie-z-archiwum.{extension}"))?;
+            extract_archive_copy(archive, path, *size, &copy, &cancel_flag)?;
+            Ok(file(copy, true))
+        }
         MediaPreviewSource::Remote {
             remote,
             path,
@@ -3226,17 +4261,18 @@ fn prepare_media_preview_source(
                 return Ok(PreparedMediaPreview::Url(url.clone()));
             }
             let local_path = download_remote_file_to_temp_for_preview(remote, path, cancel_flag)?;
-            Ok(PreparedMediaPreview::File {
-                path: local_path.clone(),
-                temp_path: Some(local_path),
-            })
+            Ok(file(local_path, true))
         }
     }
 }
 
 impl AppState {
     fn new() -> io::Result<Self> {
-        let settings = load_settings();
+        Self::with_settings(load_settings())
+    }
+
+    fn with_settings(mut settings: AppSettings) -> io::Result<Self> {
+        settings.migrate_network_profile_ids();
         let fallback_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("C:\\"));
         let (left_location, left_fallback) =
             startup_panel_location(settings.left_panel_location.clone());
@@ -3288,6 +4324,7 @@ impl AppState {
             active_panel: 0,
             status_hwnd: null_mut(),
             status_line,
+            keyboard_help: false,
             nvda,
             font,
             background_brush,
@@ -3298,6 +4335,14 @@ impl AppState {
             discovery_cache: settings.discovery_cache.clone(),
             clipboard: None,
             media_preview: None,
+            file_details_cancel: None,
+            update: None,
+            windows_share: None,
+            windows_open_with: None,
+            indexed_recent: indexed_recent::Snapshot::default(),
+            cloud_folders: cloud_folders::Snapshot::default(),
+            file_undo: file_undo::History::default(),
+            remote_edits: remote_edit::Sessions::default(),
         })
     }
 
@@ -3328,48 +4373,53 @@ impl AppState {
     }
 
     unsafe fn create_menu(&self) {
+        let shortcuts = &self.settings.keyboard_shortcuts;
         let menu = CreateMenu();
         let file_menu = CreatePopupMenu();
         let edit_menu = CreatePopupMenu();
         let mark_menu = CreatePopupMenu();
         let view_menu = CreatePopupMenu();
         let options_menu = CreatePopupMenu();
+        let favorites_menu = CreatePopupMenu();
+        let navigation_menu = CreatePopupMenu();
+        let help_menu = CreatePopupMenu();
         let old_menu = if self.hwnd.is_null() {
             null_mut()
         } else {
             GetMenu(self.hwnd)
         };
-        AppendMenuW(
-            file_menu,
-            MF_STRING,
-            IDM_RENAME as usize,
-            wide("Zmień nazwę\tF2").as_ptr(),
-        );
-        AppendMenuW(
-            file_menu,
-            MF_STRING,
-            IDM_NEW_FOLDER as usize,
-            wide("Nowy katalog\tF7").as_ptr(),
-        );
-        AppendMenuW(
-            file_menu,
-            MF_STRING,
-            IDM_MEDIA_PREVIEW as usize,
-            wide("Podgląd multimediów\tF3").as_ptr(),
-        );
-        AppendMenuW(
-            file_menu,
-            MF_STRING,
-            IDM_DELETE as usize,
-            wide("Usuń\tDelete").as_ptr(),
-        );
+        append_panel_command(file_menu, &panel_commands::OPEN_SELECTED, shortcuts);
+        append_panel_command(file_menu, &panel_commands::RENAME, shortcuts);
+        append_panel_command(file_menu, &panel_commands::UNDO_FILE_OPERATION, shortcuts);
+        append_panel_command(file_menu, &panel_commands::NEW_FOLDER, shortcuts);
+        append_panel_command(file_menu, &panel_commands::FILE_PREVIEW, shortcuts);
+        append_panel_command(file_menu, &panel_commands::CONVERT_DOCUMENT, shortcuts);
+        append_panel_command(file_menu, &panel_commands::DEFER_FILES, shortcuts);
+        append_panel_command(file_menu, &panel_commands::DEFERRED_FILES, shortcuts);
+        append_panel_command(file_menu, &panel_commands::RECENT_FILES, shortcuts);
+        append_panel_command(file_menu, &panel_commands::CHANGED_FILES, shortcuts);
+        AppendMenuW(file_menu, MF_STRING, IDM_WEBDAV_COPIES as usize, wide(remote_edit::COPIES_LABEL).as_ptr());
+        append_panel_command(file_menu, &panel_commands::PREVIEW, shortcuts);
+        let transport_menu = CreatePopupMenu();
+        for command in &panel_commands::BACKGROUND_AUDIO {
+            append_panel_command(transport_menu, command, shortcuts);
+        }
+        AppendMenuW(file_menu, MF_POPUP, transport_menu as usize, wide("Sterowanie audio w tle").as_ptr());
+        append_panel_command(file_menu, &panel_commands::EDIT_FILE, shortcuts);
+        append_panel_command(file_menu, &panel_commands::NEW_TEXT_FILE, shortcuts);
+        append_panel_command(file_menu, &panel_commands::FILE_APPS, shortcuts);
+        append_panel_command(file_menu, &panel_commands::QUICK_FILE_APP, shortcuts);
+        append_panel_command(file_menu, &panel_commands::WINDOWS_OPEN_WITH, shortcuts);
+        append_panel_command(file_menu, &panel_commands::WINDOWS_SHARE, shortcuts);
+        append_panel_command(file_menu, &panel_commands::REVEAL_IN_EXPLORER, shortcuts);
+        append_panel_command(file_menu, &panel_commands::CLOUD_LINKS, shortcuts);
+        append_panel_command(file_menu, &panel_commands::DELETE, shortcuts);
+        append_panel_command(file_menu, &panel_commands::DELETE_PERMANENTLY, shortcuts);
         AppendMenuW(file_menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(
-            file_menu,
-            MF_STRING,
-            IDM_PROPERTIES as usize,
-            wide("Właściwości").as_ptr(),
-        );
+        append_panel_command(file_menu, &panel_commands::PROPERTIES, shortcuts);
+        append_panel_command(file_menu, &panel_commands::FILE_DETAILS, shortcuts);
+        append_panel_command(file_menu, &panel_commands::FILE_DATES, shortcuts);
+        append_panel_command(file_menu, &panel_commands::READ_CONTAINING_FOLDER, shortcuts);
         AppendMenuW(
             file_menu,
             MF_STRING,
@@ -3377,55 +4427,34 @@ impl AppState {
             wide("Uprawnienia").as_ptr(),
         );
         AppendMenuW(file_menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(
-            file_menu,
-            MF_STRING,
-            IDM_EXTRACT_HERE as usize,
-            wide("Wypakuj tutaj").as_ptr(),
-        );
-        AppendMenuW(
-            file_menu,
-            MF_STRING,
-            IDM_EXTRACT_TO_FOLDER as usize,
-            wide("Wypakuj do katalogu z nazwą archiwum").as_ptr(),
-        );
-        AppendMenuW(
-            file_menu,
-            MF_STRING,
-            IDM_EXTRACT_TO_OTHER_PANEL as usize,
-            wide("Wypakuj do drugiego panelu").as_ptr(),
-        );
-        AppendMenuW(
-            file_menu,
-            MF_STRING,
-            IDM_CREATE_ARCHIVE as usize,
-            wide("Utwórz archiwum lub obraz dysku").as_ptr(),
-        );
+        for &(id, name, _) in command_context::ARCHIVE_MENU_COMMANDS {
+            AppendMenuW(file_menu, MF_STRING, usize::from(id), wide(name).as_ptr());
+        }
         AppendMenuW(
             file_menu,
             MF_STRING,
             IDM_JOIN_SPLIT_ARCHIVE as usize,
-            wide("Połącz podzielone archiwum").as_ptr(),
+            wide(JOIN_SPLIT_ARCHIVE_LABEL).as_ptr(),
         );
         AppendMenuW(file_menu, MF_SEPARATOR, 0, null());
         AppendMenuW(
             file_menu,
             MF_STRING,
             IDM_CHECKSUM_CREATE as usize,
-            wide("Utwórz sumę kontrolną SHA-256").as_ptr(),
+            wide(CHECKSUM_CREATE_LABEL).as_ptr(),
         );
         AppendMenuW(
             file_menu,
             MF_STRING,
             IDM_CHECKSUM_VERIFY as usize,
-            wide("Sprawdź sumę kontrolną SHA-256").as_ptr(),
+            wide(CHECKSUM_VERIFY_LABEL).as_ptr(),
         );
         AppendMenuW(file_menu, MF_SEPARATOR, 0, null());
         AppendMenuW(
             file_menu,
             MF_STRING,
             IDM_ADD_NETWORK_CONNECTION as usize,
-            wide("Dodaj połączenie sieciowe").as_ptr(),
+            wide(ADD_NETWORK_CONNECTION_LABEL).as_ptr(),
         );
         AppendMenuW(
             file_menu,
@@ -3437,7 +4466,7 @@ impl AppState {
             file_menu,
             MF_STRING,
             IDM_EDIT_NETWORK_CONNECTION as usize,
-            wide("Edytuj połączenie sieciowe").as_ptr(),
+            wide(EDIT_NETWORK_CONNECTION_LABEL).as_ptr(),
         );
         AppendMenuW(
             file_menu,
@@ -3453,31 +4482,25 @@ impl AppState {
             wide("Zamknij\tAlt+F4").as_ptr(),
         );
 
-        AppendMenuW(
-            edit_menu,
-            MF_STRING,
-            IDM_COPY as usize,
-            wide("Kopiuj\tF5").as_ptr(),
-        );
-        AppendMenuW(
-            edit_menu,
-            MF_STRING,
-            IDM_MOVE as usize,
-            wide("Przenieś\tF6").as_ptr(),
-        );
-        AppendMenuW(
-            edit_menu,
-            MF_STRING,
-            IDM_SEARCH as usize,
-            wide("Wyszukaj\tCtrl+F").as_ptr(),
-        );
+        append_panel_command(edit_menu, &panel_commands::COPY, shortcuts);
+        append_panel_command(edit_menu, &panel_commands::MOVE, shortcuts);
+        append_panel_command(edit_menu, &panel_commands::COPY_PATH, shortcuts);
+        append_panel_command(edit_menu, &panel_commands::PASTE_TO_FOLDER, shortcuts);
+        append_panel_command(edit_menu, &panel_commands::COPY_TO_FOLDER, shortcuts);
+        append_panel_command(edit_menu, &panel_commands::MOVE_TO_FOLDER, shortcuts);
+        append_panel_command(edit_menu, &panel_commands::SEARCH, shortcuts);
+        for (id, label, _) in wide_search::MENU_COMMANDS {
+            AppendMenuW(edit_menu, MF_STRING, usize::from(*id), wide(label).as_ptr());
+        }
+        append_panel_command(edit_menu, &panel_commands::FILTER, shortcuts);
+        append_panel_command(edit_menu, &panel_commands::QUICK_FILTERS, shortcuts);
+        append_panel_command(edit_menu, &panel_commands::CLEAR_PANEL_FILTER, shortcuts);
+        append_panel_command(edit_menu, &panel_commands::PREVIOUS_SAME_EXTENSION, shortcuts);
+        append_panel_command(edit_menu, &panel_commands::NEXT_SAME_EXTENSION, shortcuts);
 
-        AppendMenuW(
-            mark_menu,
-            MF_STRING,
-            IDM_MARK_ALL as usize,
-            wide("Zaznacz wszystko\tCtrl+A").as_ptr(),
-        );
+        append_panel_command(mark_menu, &panel_commands::MARK_ALL, shortcuts);
+        append_panel_command(mark_menu, &panel_commands::EXTEND_SELECTION_UP, shortcuts);
+        append_panel_command(mark_menu, &panel_commands::EXTEND_SELECTION_DOWN, shortcuts);
         AppendMenuW(
             mark_menu,
             MF_STRING,
@@ -3503,12 +4526,7 @@ impl AppState {
             IDM_MARK_NAME as usize,
             wide("Zaznacz po nazwie lub regexie").as_ptr(),
         );
-        AppendMenuW(
-            view_menu,
-            MF_STRING,
-            IDM_REFRESH as usize,
-            wide("Odśwież\tF12").as_ptr(),
-        );
+        append_panel_command(view_menu, &panel_commands::REFRESH, shortcuts);
         AppendMenuW(
             view_menu,
             MF_STRING
@@ -3555,22 +4573,23 @@ impl AppState {
         );
         AppendMenuW(view_menu, MF_SEPARATOR, 0, null());
         let sort = self.view_options.sort;
-        for (index, (by, label)) in SortBy::MENU.iter().enumerate() {
+        for by in SortBy::MENU_ORDER {
             let submenu = CreatePopupMenu();
-            for (direction, name) in ["Rosnąco", "Malejąco"].iter().enumerate() {
-                let checked = *by == sort.by && sort.descending == (direction == 1);
+            append_panel_command(submenu, &panel_commands::sort_command(by), shortcuts);
+            for descending in [false, true] {
+                let checked = by == sort.by && sort.descending == descending;
                 AppendMenuW(
                     submenu,
                     MF_STRING | if checked { MF_CHECKED } else { 0 },
-                    usize::from(IDM_SORT_FIRST) + index * 2 + direction,
-                    wide(name).as_ptr(),
+                    usize::from(by.direction_menu_id(descending)),
+                    wide(PanelSort::direction_label(descending)).as_ptr(),
                 );
             }
             AppendMenuW(
                 view_menu,
-                MF_POPUP | if *by == sort.by { MF_CHECKED } else { 0 },
+                MF_POPUP | if by == sort.by { MF_CHECKED } else { 0 },
                 submenu as usize,
-                wide(label).as_ptr(),
+                wide(&format!("Sortowanie {}", by.criterion())).as_ptr(),
             );
         }
         AppendMenuW(
@@ -3579,12 +4598,36 @@ impl AppState {
             IDM_FOLDERS_FIRST as usize,
             wide("Wyświetlaj katalogi na początku listy plików").as_ptr(),
         );
+        append_panel_command(options_menu, &panel_commands::PREFERENCES, shortcuts);
+        append_panel_command(favorites_menu, &panel_commands::FAVORITES, shortcuts);
+        append_panel_command(navigation_menu, &panel_commands::GO_TO_PATH, shortcuts);
+        append_panel_command(navigation_menu, &panel_commands::GO_TO_PROFILE, shortcuts);
+        append_panel_command(navigation_menu, &panel_commands::GO_TO_DOCUMENTS, shortcuts);
+        append_panel_command(navigation_menu, &panel_commands::GO_TO_DOWNLOADS, shortcuts);
+        for command in &panel_commands::CLOUD_FOLDERS {
+            append_panel_command(navigation_menu, command, shortcuts);
+        }
+        append_panel_command(navigation_menu, &panel_commands::CONFIGURE_CLOUD_FOLDERS, shortcuts);
+        append_panel_command(navigation_menu, &panel_commands::LEFT_DRIVES, shortcuts);
+        append_panel_command(navigation_menu, &panel_commands::RIGHT_DRIVES, shortcuts);
+        AppendMenuW(navigation_menu, MF_SEPARATOR, 0, null());
+        append_panel_command(navigation_menu, &panel_commands::HISTORY_BACK, shortcuts);
+        append_panel_command(navigation_menu, &panel_commands::HISTORY_FORWARD, shortcuts);
+        append_panel_command(favorites_menu, &panel_commands::TOGGLE_FAVORITE, shortcuts);
+        AppendMenuW(favorites_menu, MF_STRING, usize::from(IDM_ADD_CURRENT_FOLDER), wide("Dodaj bieżący folder do ulubionych").as_ptr());
+        AppendMenuW(favorites_menu, MF_STRING | if self.settings.favorites.options.open_file_on_shortcut { MF_CHECKED } else { MF_UNCHECKED }, usize::from(IDM_FAVORITE_OPEN_DIRECTLY), wide("Otwieraj od razu plik przypisany do cyfry").as_ptr());
+        let help_caption = wide(&panel_commands::KEYBOARD_HELP.menu_caption(shortcuts));
         AppendMenuW(
-            options_menu,
-            MF_STRING,
-            IDM_OPTIONS as usize,
-            wide("Ustawienia").as_ptr(),
+            help_menu,
+            MF_STRING | if self.keyboard_help { MF_CHECKED } else { MF_UNCHECKED },
+            usize::from(IDM_KEYBOARD_HELP),
+            help_caption.as_ptr(),
         );
+        append_panel_command(help_menu, &panel_commands::SHORTCUT_LIST, shortcuts);
+        append_panel_command(help_menu, &panel_commands::COMMAND_PALETTE, shortcuts);
+        AppendMenuW(help_menu, MF_SEPARATOR, 0, null());
+        append_panel_command(help_menu, &panel_commands::CHECK_UPDATE, shortcuts);
+        AppendMenuW(help_menu, MF_STRING, usize::from(IDM_ABOUT), wide("O programie").as_ptr());
 
         AppendMenuW(menu, MF_POPUP, file_menu as usize, wide("&Plik").as_ptr());
         AppendMenuW(menu, MF_POPUP, edit_menu as usize, wide("&Edycja").as_ptr());
@@ -3595,18 +4638,16 @@ impl AppState {
             wide("&Zaznaczanie").as_ptr(),
         );
         AppendMenuW(menu, MF_POPUP, view_menu as usize, wide("&Widok").as_ptr());
+        AppendMenuW(menu, MF_POPUP, navigation_menu as usize, wide("&Nawigacja").as_ptr());
+        AppendMenuW(menu, MF_POPUP, favorites_menu as usize, wide("&Ulubione").as_ptr());
         AppendMenuW(
             menu,
             MF_POPUP,
             options_menu as usize,
             wide("&Opcje").as_ptr(),
         );
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            IDM_ABOUT as usize,
-            wide("&O programie").as_ptr(),
-        );
+        AppendMenuW(menu, MF_POPUP, help_menu as usize, wide("Pomo&c").as_ptr());
+        self.refresh_command_menu(menu);
         SetMenu(self.hwnd, menu);
         DrawMenuBar(self.hwnd);
         if !old_menu.is_null() {
@@ -3616,7 +4657,9 @@ impl AppState {
 
     unsafe fn show_context_menu(&mut self, panel_index: usize) {
         self.activate_panel(panel_index, false);
-        let menu = create_context_popup_menu(self.terminal_command(panel_index).is_some());
+        self.refresh_cloud_folders();
+        let menu = self.create_panel_context_menu(panel_index);
+        self.refresh_command_menu(menu);
         let mut rect: RECT = std::mem::zeroed();
         GetWindowRect(self.panels[panel_index].list_hwnd, &mut rect);
         let x = rect.left + 24;
@@ -3638,8 +4681,10 @@ impl AppState {
 
     unsafe fn create_controls(&mut self) -> Result<(), String> {
         self.panels[0].label_hwnd = create_static(self.hwnd, IDC_LEFT_LABEL)?;
+        self.create_filter_controls(0)?;
         self.panels[0].list_hwnd = create_listbox(self.hwnd, IDC_LEFT_LIST)?;
         self.panels[1].label_hwnd = create_static(self.hwnd, IDC_RIGHT_LABEL)?;
+        self.create_filter_controls(1)?;
         self.panels[1].list_hwnd = create_listbox(self.hwnd, IDC_RIGHT_LIST)?;
         self.status_hwnd = create_static(self.hwnd, IDC_STATUS)?;
 
@@ -3700,22 +4745,11 @@ impl AppState {
             label_height,
             1,
         );
-        MoveWindow(
-            self.panels[0].list_hwnd,
-            left,
-            list_top,
-            panel_width,
-            list_height,
-            1,
-        );
-        MoveWindow(
-            self.panels[1].list_hwnd,
-            left + panel_width + gap,
-            list_top,
-            panel_width,
-            list_height,
-            1,
-        );
+        for panel_index in 0..2 {
+            let x = left + if panel_index == 0 { 0 } else { panel_width + gap };
+            let offset = self.layout_filter(panel_index, x, list_top, panel_width);
+            MoveWindow(self.panels[panel_index].list_hwnd, x, list_top + offset, panel_width, (list_height - offset).max(0), 1);
+        }
         MoveWindow(
             self.status_hwnd,
             left,
@@ -3735,6 +4769,9 @@ impl AppState {
     }
 
     fn set_status(&mut self, message: impl Into<String>) {
+        if let Some(cancel) = self.file_details_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.status_line = message.into();
         self.update_status_control();
     }
@@ -3751,11 +4788,23 @@ impl AppState {
         self.nvda.speak_non_interrupting(&message);
     }
 
+    fn notify_extra_action(&mut self, message: impl Into<String>) {
+        if self.view_options.announce_extra_actions {
+            self.notify_non_interrupting(message);
+        } else {
+            self.set_status(message);
+        }
+    }
+
     fn report_error<E: std::fmt::Display>(&mut self, error: E) {
+        self.report_error_for(self.hwnd, error);
+    }
+
+    fn report_error_for(&mut self, owner: HWND, error: impl std::fmt::Display) {
         self.notify(format!("błąd: {error}"));
         unsafe {
             MessageBoxW(
-                self.hwnd,
+                owner,
                 wide(&error.to_string()).as_ptr(),
                 wide("Błąd").as_ptr(),
                 MB_OK | MB_ICONERROR,
@@ -3764,11 +4813,16 @@ impl AppState {
     }
 
     fn announce_panel_for(&mut self, panel_index: usize) {
-        self.notify(if panel_index == 0 {
-            "lewy panel"
+        let label = if panel_index == 0 {
+            "lewy"
         } else {
-            "prawy panel"
-        });
+            "prawy"
+        };
+        if self.view_options.announce_panel_switches {
+            self.notify(label);
+        } else {
+            self.set_status(label);
+        }
     }
 
     fn announce_selection(&mut self) {
@@ -3779,8 +4833,27 @@ impl AppState {
         }
     }
 
+    unsafe fn announce_navigation_selection(&mut self, panel_index: usize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        let panel = &self.panels[panel_index];
+        if GetForegroundWindow() == self.hwnd && GetFocus() == panel.list_hwnd {
+            // The focused Win32 list reports the new row through its own accessibility events.
+            let message = panel.selection_announcement(self.view_options);
+            self.set_status(message);
+            self.update_media_preview_for_focus();
+        } else {
+            self.announce_selection();
+        }
+        if self.view_options.announce_collection_details && self.panels[panel_index].is_search_active()
+            && self.panels[panel_index].selected_entry().is_some_and(|entry| entry.kind == EntryKind::File)
+        {
+            self.announce_file_details(panel_index, false);
+        }
+    }
+
     unsafe fn start_panel_load(&mut self, panel_index: usize, preferred_path: Option<PathBuf>) {
-        self.request_panel_entries(panel_index, preferred_path, false);
+        self.request_panel_entries(panel_index, preferred_path, false, None);
     }
 
     unsafe fn request_panel_entries(
@@ -3788,14 +4861,21 @@ impl AppState {
         panel_index: usize,
         preferred_path: Option<PathBuf>,
         reuse_entries: bool,
+        favorite_folder: Option<String>,
     ) {
+        self.reset_filter_on_navigation(panel_index);
         let panel = &mut self.panels[panel_index];
+        if !panel.loading {
+            let selected = panel.filter.row_index(panel.selected, panel.entries.len()).and_then(|_| panel.entries.get(panel.selected));
+            panel.history.save_cursor(selected);
+        }
         panel.load_cancel.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         panel.load_cancel = cancel.clone();
         panel.load_generation = panel.load_generation.wrapping_add(1);
         let generation = panel.load_generation;
         let location = panel.location.clone();
+        panel.history.retarget(&location);
         let search = panel.search_state.clone();
         panel.pending_select =
             preferred_path.or_else(|| panel.selected_entry().and_then(|e| e.path.clone()));
@@ -3803,33 +4883,49 @@ impl AppState {
             .selected_entry()
             .filter(|e| e.path.is_none())
             .map(|e| (e.kind, e.name.clone()));
-        let cached = (reuse_entries && !panel.loading).then(|| std::mem::take(&mut panel.entries));
+        panel.pending_favorite_folder = favorite_folder;
+        if panel.pending_favorite_folder.is_some() {
+            panel.pending_select = None;
+            panel.pending_key = None;
+        }
+        let current_listing = panel.current_remote_listing();
+        let retain_remote_rows = current_listing.is_some();
+        let stale = reuse_entries && current_listing.is_some_and(|listing| listing.stale);
+        let cached = (reuse_entries && (!panel.loading || retain_remote_rows)).then(|| {
+            if retain_remote_rows {
+                panel.entries.clone()
+            } else {
+                std::mem::take(&mut panel.entries)
+            }
+        });
         panel.loading = true;
         panel.search_in_progress = search.is_some();
-        panel.entries = if search.is_some() {
-            vec![PanelEntry::search_loading()]
+        if retain_remote_rows {
+            SetWindowTextW(panel.label_hwnd, wide(&panel.location_label()).as_ptr());
         } else {
-            PanelModel::loading_entries(&location)
-        };
-        panel.selected = 0;
-        self.rebuild_panel(panel_index);
-        self.update_media_preview_for_focus();
+            panel.remote_listing = None;
+            panel.entries = if search.is_some() {
+                vec![PanelEntry::search_loading()]
+            } else {
+                PanelModel::loading_entries(&location)
+            };
+            panel.selected = 0;
+            self.rebuild_panel(panel_index);
+            self.update_media_preview_for_focus();
+        }
 
         let favorites = match &location {
-            PanelLocation::FavoriteDirectories => self.settings.favorite_directories.clone(),
-            PanelLocation::FavoriteFiles => self.settings.favorite_files.clone(),
+            PanelLocation::FavoriteDirectories => self.settings.favorites.directories.clone(),
+            PanelLocation::FavoriteFiles => self.settings.favorites.files.clone(),
             _ => Vec::new(),
         };
         let resources = matches!(location, PanelLocation::NetworkResources)
             .then(|| self.settings.network_resources.clone());
-        let sort = self.view_options.sort;
+        let ViewOptions { sort, show_hidden, .. } = self.view_options;
         let sender = self.panel_load_sender.clone();
         let hwnd = self.hwnd as usize;
         thread::spawn(move || {
-            let sortable = !matches!(
-                location,
-                PanelLocation::Drives | PanelLocation::NetworkResources
-            );
+            let sortable = location.can_sort();
             let result = if let Some(mut rows) = cached {
                 rows.retain(PanelEntry::is_operable);
                 Ok(rows)
@@ -3848,7 +4944,7 @@ impl AppState {
                     PanelLocation::Archive(archive) => read_archive_entries(archive),
                     PanelLocation::Remote(remote) => read_remote_entries(remote),
                     PanelLocation::Filesystem(path) => {
-                        read_filesystem_entries(path, search.as_ref(), &cancel)
+                        read_filesystem_entries(path, search.as_ref(), show_hidden, &cancel)
                     }
                 }
             };
@@ -3861,6 +4957,8 @@ impl AppState {
                             entries,
                             first_chunk,
                             last_chunk,
+                            stale,
+                            sort,
                             error,
                         })
                         .is_ok()
@@ -3897,6 +4995,7 @@ impl AppState {
             }
 
             if let Some(error) = message.error {
+                let favorite = self.panels[message.panel_index].pending_favorite_folder.take();
                 let location = self.panels[message.panel_index].location.clone();
                 let retry_remote = match location {
                     PanelLocation::Remote(remote) => self.next_sftp_retry_remote(&remote, &error),
@@ -3906,7 +5005,16 @@ impl AppState {
                 if let Some(remote) = retry_remote {
                     self.panels[message.panel_index].loading = false;
                     self.panels[message.panel_index].location = PanelLocation::Remote(remote);
-                    let _ = self.refresh_and_keep(message.panel_index, None);
+                    if favorite.is_some() {
+                        self.request_panel_entries(message.panel_index, None, false, favorite);
+                    } else {
+                        let _ = self.refresh_and_keep(message.panel_index, None);
+                    }
+                    return;
+                }
+                if let Some(previous) = self.panels[message.panel_index].history.cancel_failed_step() {
+                    self.request_visit(message.panel_index, previous);
+                    self.notify(format!("Nie można wrócić do tej lokalizacji. {error}"));
                     return;
                 }
                 if self.panels[message.panel_index].fallback_to_drives_on_load_error
@@ -3936,19 +5044,36 @@ impl AppState {
                 panel.fallback_to_drives_on_load_error = false;
                 panel.loading = false;
                 panel.search_in_progress = false;
+                if panel.current_remote_listing().is_some() {
+                    if let Some(listing) = &mut panel.remote_listing {
+                        listing.stale = true;
+                    }
+                    SetWindowTextW(panel.label_hwnd, wide(&panel.location_label()).as_ptr());
+                    self.notify_non_interrupting(format!(
+                        "Nie udało się odświeżyć katalogu. Pokazuję ostatnią wczytaną listę. {error}"
+                    ));
+                    return;
+                }
                 panel.entries = if panel.is_search_active() {
                     vec![PanelEntry::search_empty()]
                 } else {
                     PanelModel::base_entries(&panel.location)
                 };
                 self.rebuild_panel(message.panel_index);
-                self.report_error(error);
+                if let Some(name) = favorite {
+                    self.report_error(format!("Nie można otworzyć folderu „{name}”. {error}"));
+                } else {
+                    self.report_error(error);
+                }
                 return;
             }
 
             let panel = &mut self.panels[message.panel_index];
             let search = panel.is_search_active();
+            let favorite_jump = panel.pending_favorite_folder.is_some();
             if message.first_chunk {
+                panel.remote_listing = None;
+                panel.selected = 0;
                 panel.entries = if search {
                     Vec::new()
                 } else {
@@ -3958,12 +5083,23 @@ impl AppState {
             let start = panel.entries.len();
             panel.entries.extend(message.entries);
             let matches = panel.entries.len();
+            let sort = self.view_options.sort;
+            let sort_changed = message.last_chunk && message.sort != sort && panel.location.can_sort();
             if message.last_chunk {
                 panel.search_in_progress = false;
                 panel.loading = false;
                 panel.fallback_to_drives_on_load_error = false;
+                if let PanelLocation::Remote(location) = &panel.location {
+                    panel.remote_listing = Some(RemoteListing {
+                        location: location.clone(),
+                        stale: message.stale,
+                    });
+                }
                 if search && matches == 0 {
                     panel.entries.push(PanelEntry::search_empty());
+                }
+                if sort_changed {
+                    panel.resort_entries(sort);
                 }
                 if !panel.marked.is_empty() {
                     let paths: HashSet<_> = panel
@@ -3973,7 +5109,9 @@ impl AppState {
                         .collect();
                     panel.marked.retain(|path| paths.contains(path.as_path()));
                 }
-                if let Some(path) = panel.pending_select.take() {
+                if favorite_jump {
+                    panel.select_favorite_landing();
+                } else if let Some(path) = panel.pending_select.take() {
                     panel.select_path(&path);
                 } else if let Some((kind, name)) = panel.pending_key.take() {
                     if let Some(i) = panel
@@ -3984,28 +5122,61 @@ impl AppState {
                         panel.selected = i;
                     }
                 }
-                panel.selected = panel.selected.min(panel.entries.len().saturating_sub(1));
+                if !favorite_jump {
+                    panel.selected = panel.selected.min(panel.entries.len().saturating_sub(1));
+                }
+                panel.name_jump.reset();
             }
-            let (list, label, selected) = (panel.list_hwnd, panel.label_hwnd, panel.selected);
-            if message.first_chunk {
+            if favorite_jump && !message.last_chunk {
+                return;
+            }
+            let (list, label) = (panel.list_hwnd, panel.label_hwnd);
+            let favorite = panel.pending_favorite_folder.take();
+            let native_focus = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == self.hwnd
+                && self.active_panel == message.panel_index && GetFocus() == list;
+            if native_focus && let Some(name) = &favorite {
+                self.notify_non_interrupting(name.clone());
+            }
+            let rebuild = favorite_jump || message.first_chunk || sort_changed;
+            if rebuild {
                 self.rebuild_panel(message.panel_index);
             } else {
-                self.append_entries_to_panel(
-                    message.panel_index,
-                    &self.panels[message.panel_index].entries[start..],
-                );
+                let panel = &mut self.panels[message.panel_index];
+                panel.filter.append(&panel.entries, start);
+                self.append_entries_to_panel(message.panel_index, start);
             }
             if message.last_chunk {
-                self.update_listbox_view(list, selected);
+                if !favorite_jump && !rebuild {
+                    self.update_listbox_view(message.panel_index);
+                }
+                let panel = &mut self.panels[message.panel_index];
+                let selected = panel.filter.row_index(panel.selected, panel.entries.len()).and_then(|_| panel.entries.get(panel.selected));
+                panel.history.loaded(&panel.location, selected);
                 SetWindowTextW(
                     label,
                     wide(&self.panels[message.panel_index].location_label()).as_ptr(),
                 );
                 if self.active_panel == message.panel_index && GetFocus() == list {
-                    if search {
+                    if let Some(name) = favorite {
+                        let panel = &self.panels[message.panel_index];
+                        let selection = panel.selection_announcement(self.view_options);
+                        let count = panel.folder_count_announcement(self.view_options);
+                        let announcement = format!("{name}. {selection}");
+                        if native_focus {
+                            self.set_status(announcement);
+                        } else {
+                            self.notify_non_interrupting(announcement);
+                        }
+                        if let Some(count) = count {
+                            self.notify_non_interrupting(count);
+                        }
+                    } else if search {
                         self.notify(format!("znaleziono {}", pluralized_elements(matches)));
                     } else {
                         self.announce_selection();
+                        if let Some(count) = self.panels[message.panel_index].folder_count_announcement(self.view_options) {
+                            self.notify_non_interrupting(count);
+                        }
                     }
                     self.update_media_preview_for_focus();
                 }
@@ -4020,34 +5191,40 @@ impl AppState {
     }
 
     unsafe fn rebuild_panel(&mut self, panel_index: usize) {
-        let panel = &self.panels[panel_index];
+        let panel = &mut self.panels[panel_index];
+        panel.name_jump.reset();
+        panel.range_selection = None;
+        panel.filter.rebuild(&panel.entries);
+        let list = panel.list_hwnd;
         SetWindowTextW(panel.label_hwnd, wide(&panel.location_label()).as_ptr());
-        SendMessageW(panel.list_hwnd, LB_RESETCONTENT, 0, 0);
-        self.append_entries_to_panel(panel_index, &panel.entries);
-        self.update_listbox_view(panel.list_hwnd, panel.selected);
-        InvalidateRect(panel.list_hwnd, null(), 1);
+        SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        self.append_entries_to_panel(panel_index, 0);
+        self.update_listbox_view(panel_index);
+        InvalidateRect(list, null(), 1);
     }
 
-    unsafe fn append_entries_to_panel(&self, panel_index: usize, entries: &[PanelEntry]) {
+    unsafe fn append_entries_to_panel(&self, panel_index: usize, start: usize) {
         let panel = &self.panels[panel_index];
         use windows_sys::Win32::UI::WindowsAndMessaging::{LB_INITSTORAGE, WM_SETREDRAW};
-        if entries.is_empty() {
+        let hint = panel.entries.len().saturating_sub(start).min(panel.filter.len(panel.entries.len()));
+        if hint == 0 {
             return;
         }
         SendMessageW(panel.list_hwnd, WM_SETREDRAW, 0, 0);
         SendMessageW(
             panel.list_hwnd,
             LB_INITSTORAGE,
-            entries.len(),
-            (entries.len() * 96) as LPARAM,
+            hint,
+            (hint * 96) as LPARAM,
         );
-        for entry in entries {
+        for index in panel.filter.indices(panel.entries.len()).skip_while(|&index| index < start) {
+            let entry = &panel.entries[index];
             let marked = entry
                 .path
                 .as_ref()
                 .map(|path| panel.marked.contains(path))
                 .unwrap_or(false);
-            let text = wide(&entry.visual_label(marked, self.view_options));
+            let text = wide(&entry.visual_label(marked, self.view_options, panel.result_folder(entry, self.view_options)));
             SendMessageW(panel.list_hwnd, LB_ADDSTRING, 0, text.as_ptr() as LPARAM);
         }
         SendMessageW(panel.list_hwnd, WM_SETREDRAW, 1, 0);
@@ -4055,16 +5232,29 @@ impl AppState {
     }
 
     unsafe fn sync_selection_from_control(&mut self, panel_index: usize) {
-        let current = SendMessageW(self.panels[panel_index].list_hwnd, LB_GETCURSEL, 0, 0);
-        if current >= 0 {
-            self.panels[panel_index].set_selection(current as usize);
+        let panel = &mut self.panels[panel_index];
+        let current = SendMessageW(panel.list_hwnd, LB_GETCURSEL, 0, 0);
+        if let Some(index) = panel.filter.entry_index(current as usize, panel.entries.len()) {
+            panel.set_selection(index);
         }
     }
 
-    unsafe fn update_listbox_view(&self, list_hwnd: HWND, selected: usize) {
-        SendMessageW(list_hwnd, LB_SETCURSEL, selected, 0);
-        let top_index = selected.saturating_sub(2);
-        SendMessageW(list_hwnd, LB_SETTOPINDEX, top_index, 0);
+    unsafe fn update_listbox_view(&mut self, panel_index: usize) {
+        let panel = &mut self.panels[panel_index];
+        let row = if panel.pending_favorite_folder.is_some() || panel.selected == usize::MAX {
+            usize::MAX
+        } else if let Some(row) = panel.filter.row_index(panel.selected, panel.entries.len()) {
+            row
+        } else if let Some(index) = panel.filter.entry_index(0, panel.entries.len()) {
+            panel.selected = index;
+            0
+        } else {
+            usize::MAX
+        };
+        SendMessageW(panel.list_hwnd, LB_SETCURSEL, row, 0);
+        if row != usize::MAX {
+            SendMessageW(panel.list_hwnd, LB_SETTOPINDEX, row.saturating_sub(2), 0);
+        }
     }
 
     unsafe fn activate_panel(&mut self, panel_index: usize, announce: bool) {
@@ -4083,15 +5273,29 @@ impl AppState {
     }
 
     unsafe fn handle_panel_action(&mut self, panel_index: usize, action: PanelAction) {
+        self.commit_name_jump(panel_index, false);
+        self.panels[panel_index].name_jump.reset();
         self.activate_panel(panel_index, matches!(action, PanelAction::SwitchPanel));
         self.sync_selection_from_control(panel_index);
+        if matches!(action, PanelAction::GoToCloud(_) | PanelAction::CopyToCloud(_) | PanelAction::MoveToCloud(_) | PanelAction::CloudWindowsMenu(_) | PanelAction::CloudLinks) {
+            self.refresh_cloud_folders();
+        }
+        if !matches!(action, PanelAction::FavoriteSlot(_))
+            && let Some(reason) = self.unavailable_action_message(panel_index, action)
+        {
+            if !matches!(action, PanelAction::ExtendSelection(_)) {
+                self.notify(reason);
+            }
+            return;
+        }
         match action {
             PanelAction::Open => self.open_selected(panel_index),
             PanelAction::Up => self.go_up(panel_index),
             PanelAction::ToggleMark => self.toggle_mark(panel_index),
+            PanelAction::ExtendSelection(forward) => self.extend_panel_selection(panel_index, forward),
             PanelAction::ClipboardCopy => self.copy_selection_to_clipboard(panel_index, false),
             PanelAction::ClipboardCut => self.copy_selection_to_clipboard(panel_index, true),
-            PanelAction::ClipboardPaste => self.paste_clipboard_into_panel(panel_index),
+            PanelAction::ClipboardPaste => self.paste_clipboard_into_panel(panel_index, false),
             PanelAction::UnmarkAll => self.unmark_all(panel_index),
             PanelAction::InvertMarks => self.invert_marks(panel_index),
             PanelAction::SwitchPanel => self.focus_panel(1 - panel_index, true),
@@ -4100,61 +5304,210 @@ impl AppState {
             PanelAction::Copy => self.copy_or_move_selected(panel_index, false),
             PanelAction::Move => self.copy_or_move_selected(panel_index, true),
             PanelAction::NewFolder => self.create_folder(panel_index),
-            PanelAction::Delete => self.delete_selected(panel_index),
+            PanelAction::Delete => self.recycle_selection(panel_index),
+            PanelAction::DeletePermanently => self.delete_selected(panel_index),
             PanelAction::Refresh => {
                 if let Err(error) = self.refresh_and_keep(panel_index, None) {
                     self.report_error(error);
                 }
             }
-            PanelAction::SelectFirst => self.select_index(panel_index, 0, true),
+            PanelAction::Sort(by) => self.apply_panel_sort(self.view_options.sort.cycle(by)),
+            PanelAction::UndoFileOperation => { self.undo_file_operation(); }
+            PanelAction::SelectFirst => self.select_visible_row(panel_index, 0),
             PanelAction::SelectLast => {
-                let last = self.panels[panel_index].entries.len().saturating_sub(1);
-                self.select_index(panel_index, last, true);
+                let panel = &self.panels[panel_index];
+                self.select_visible_row(panel_index, panel.filter.len(panel.entries.len()).saturating_sub(1));
+            }
+            PanelAction::PreviousSameExtension | PanelAction::NextSameExtension => {
+                let forward = action == PanelAction::NextSameExtension;
+                if let Some(index) = self.panels[panel_index].file_with_same_extension(forward) {
+                    self.select_index(panel_index, index, true);
+                } else {
+                    self.notify(if forward {
+                        "Dalej nie ma pliku o tym samym rozszerzeniu."
+                    } else {
+                        "Wcześniej nie ma pliku o tym samym rozszerzeniu."
+                    });
+                }
             }
             PanelAction::MarkAll => self.mark_all(panel_index),
-            PanelAction::Search => self.show_search_dialog_for_panel(panel_index),
+            PanelAction::Search => self.show_wide_search(panel_index),
             PanelAction::ExitSearch => self.exit_search_results(panel_index),
             PanelAction::MarkByExtension => self.mark_by_extension(panel_index),
             PanelAction::MarkByName => self.mark_by_name_pattern(panel_index),
+            PanelAction::FilePreview => self.show_file_preview(panel_index),
+            PanelAction::ConvertDocument => self.convert_panel_documents(panel_index),
+            PanelAction::DeferFiles => self.defer_panel_files(panel_index),
+            PanelAction::DeferredFiles => { self.show_deferred_files(panel_index); }
+            PanelAction::BackgroundAudio(index) => {
+                if let Some(preview) = &self.media_preview
+                    && let Some(id) = preview.current_id
+                    && preview.background_action_available(index)
+                {
+                    let transport = media_window::BACKGROUND_TRANSPORTS[usize::from(index)];
+                    let _ = preview.sender.send(MediaPreviewCommand::Transport { id, transport });
+                }
+            }
             PanelAction::MediaPreview => self.toggle_media_preview(panel_index),
+            PanelAction::EditFile => self.open_file_in_application(panel_index, file_apps::Purpose::Editor),
+            PanelAction::NewTextFile => self.create_text_file_for_panel(panel_index),
+            PanelAction::FileApplications => self.open_file_in_application(panel_index, file_apps::Purpose::Once),
+            PanelAction::QuickFileApplication => self.open_file_in_application(panel_index, file_apps::Purpose::Quick),
+            PanelAction::WindowsOpenWith => self.show_windows_open_with(panel_index),
+            PanelAction::CheckUpdate => self.start_update_check(true),
+            PanelAction::Preferences => self.show_preferences(),
+            PanelAction::SystemContextMenu => self.show_shell_context_for_selected(panel_index, ShellMenuMode::Windows),
+            PanelAction::RevealInExplorer => self.show_selection_in_explorer(panel_index),
+            PanelAction::CopyPath => self.copy_path_text(panel_index),
+            PanelAction::WindowsShare => self.share_in_windows(panel_index),
+            PanelAction::PasteToFolder => self.paste_clipboard_into_panel(panel_index, true),
+            PanelAction::CopyToFolder => self.transfer_selection_to_folder(panel_index, false),
+            PanelAction::MoveToFolder => self.transfer_selection_to_folder(panel_index, true),
+            PanelAction::ToggleKeyboardHelp => self.toggle_keyboard_help(),
+            PanelAction::ShortcutList => self.show_picker(panel_index, command_picker::Mode::Help),
+            PanelAction::CommandPalette => self.show_picker(panel_index, command_picker::Mode::Palette),
+            PanelAction::Filter => self.edit_panel_filter(panel_index),
+            PanelAction::QuickFilters => self.show_quick_filters(panel_index),
+            PanelAction::QuickFilterSlot(digit) => self.apply_quick_filter_slot(panel_index, digit),
+            PanelAction::ClearPanelFilter => self.clear_panel_filter(panel_index),
+            PanelAction::ReadContainingFolder => {
+                if let Some(folder) = self.panels[panel_index].selected_entry()
+                    .and_then(|entry| entry.path.as_deref()).and_then(Path::parent)
+                {
+                    self.notify_non_interrupting(folder.display().to_string());
+                }
+            }
+            PanelAction::ShowResultFolder => {
+                if let Some(path) = self.panels[panel_index].selected_entry().and_then(|entry| entry.path.clone())
+                    && let Some(folder) = path.parent().filter(|folder| folder.is_dir())
+                {
+                    self.open_local_location(panel_index, folder.to_path_buf(), Some(path));
+                } else {
+                    self.notify("Folder wyniku jest niedostępny.");
+                }
+            }
+            PanelAction::Favorites => self.show_favorites(panel_index),
+            PanelAction::RecentFiles => self.show_recent_files(panel_index),
+            PanelAction::ChangedFiles => self.show_changed_files(panel_index),
+            PanelAction::ToggleFavorite => self.toggle_favorite_under_cursor(panel_index),
+            PanelAction::FavoriteSlot(digit) => self.navigate_numbered_favorite(panel_index, digit),
+            PanelAction::AssignFavoriteSlot(digit) => self.assign_favorite_under_cursor(panel_index, digit),
+            PanelAction::GoToPath => self.go_to_path(panel_index),
+            PanelAction::GoToProfile => self.open_windows_folder(
+                panel_index, &windows::Win32::UI::Shell::FOLDERID_Profile, "użytkownika",
+            ),
+            PanelAction::GoToDocuments => self.open_windows_folder(
+                panel_index, &windows::Win32::UI::Shell::FOLDERID_Documents, "Dokumenty",
+            ),
+            PanelAction::GoToDownloads => self.open_windows_folder(
+                panel_index, &windows::Win32::UI::Shell::FOLDERID_Downloads, "Pobrane",
+            ),
+            PanelAction::GoToCloud(provider) => self.open_cloud_folder(panel_index, provider),
+            PanelAction::CopyToCloud(provider) => self.transfer_to_cloud_folder(panel_index, provider, false),
+            PanelAction::MoveToCloud(provider) => self.transfer_to_cloud_folder(panel_index, provider, true),
+            PanelAction::CloudWindowsMenu(provider) => self.show_shell_context_for_selected(panel_index, ShellMenuMode::Provider(provider)),
+            PanelAction::CloudLinks => {
+                if let Some(provider) = self.cloud_link_provider(panel_index) {
+                    self.show_shell_context_for_selected(panel_index, ShellMenuMode::Links(provider));
+                }
+            }
+            PanelAction::ConfigureCloudFolders => self.configure_cloud_folders(),
+            PanelAction::DrivePicker(target) => self.show_drive_picker(target),
+            PanelAction::HistoryBack => self.step_panel_history(panel_index, false),
+            PanelAction::HistoryForward => self.step_panel_history(panel_index, true),
+            PanelAction::Properties => self.show_properties_for_selected(panel_index),
+            PanelAction::FileDetails => self.announce_file_details(panel_index, true),
+            PanelAction::FileDates => {
+                if let Some(entry) = self.panels[panel_index].selected_entry() {
+                    self.notify_non_interrupting(entry.dates_announcement());
+                }
+            }
         }
     }
 
     unsafe fn select_index(&mut self, panel_index: usize, index: usize, announce: bool) {
+        let previous = self.panels[panel_index].selected;
         self.panels[panel_index].set_selection(index);
-        self.update_listbox_view(
-            self.panels[panel_index].list_hwnd,
-            self.panels[panel_index].selected,
-        );
+        self.update_listbox_view(panel_index);
         if self.active_panel != panel_index {
             self.active_panel = panel_index;
         }
         if announce {
-            self.announce_selection();
+            if self.panels[panel_index].selected != previous {
+                self.announce_navigation_selection(panel_index);
+            } else {
+                self.announce_selection();
+            }
         }
     }
 
-    unsafe fn search_next(&mut self, panel_index: usize, ch: char) {
-        let needle = ch.to_lowercase().to_string();
+    unsafe fn select_visible_row(&mut self, panel_index: usize, row: usize) {
         let panel = &self.panels[panel_index];
-        if panel.entries.is_empty() {
+        if let Some(index) = panel.filter.entry_index(row, panel.entries.len()) {
+            self.select_index(panel_index, index, true);
+        }
+    }
+
+    unsafe fn jump_by_name(&mut self, panel_index: usize, ch: char) {
+        let panel = &mut self.panels[panel_index];
+        let entries = &panel.entries;
+        let filter = &panel.filter;
+        let current = panel.name_jump.pending_index().unwrap_or(panel.selected);
+        let selected = filter.row_index(current, entries.len()).unwrap_or_default();
+        let found = panel.name_jump.advance(filter.len(entries.len()), selected, Instant::now(), ch, |row| {
+            let index = filter.entry_index(row, entries.len())?;
+            let entry = &entries[index];
+            let name = entry.name.as_str();
+            let initial_words = match entry.kind {
+                EntryKind::File => Path::new(name).file_stem()?.to_str()?,
+                EntryKind::Loading | EntryKind::SearchLoading | EntryKind::SearchEmpty | EntryKind::EmptyFolder => return None,
+                _ => name,
+            };
+            Some((name, initial_words))
+        });
+        if let Some(index) = found.and_then(|row| filter.entry_index(row, entries.len())) {
+            panel.name_jump.set_pending_index((index != panel.selected).then_some(index));
+        }
+        let timer = name_jump::TIMER_START + panel_index;
+        if panel.name_jump.pending_index().is_none() {
+            KillTimer(self.hwnd, timer);
+        } else if SetTimer(self.hwnd, timer, name_jump::FOCUS_DELAY_MS, None) == 0 {
+            self.commit_name_jump(panel_index, true);
+        }
+    }
+
+    unsafe fn finish_name_jump(&mut self, panel_index: usize) {
+        let timer = name_jump::TIMER_START + panel_index;
+        KillTimer(self.hwnd, timer);
+        let panel = &mut self.panels[panel_index];
+        if self.active_panel != panel_index || GetFocus() != panel.list_hwnd {
+            panel.name_jump.reset();
             return;
         }
+        let Some(remaining) = panel.name_jump.focus_delay(Instant::now()) else {
+            return;
+        };
+        // A timer already in the message queue may precede the pause after the latest key.
+        if !remaining.is_zero()
+            && SetTimer(self.hwnd, timer, remaining.as_millis().max(1) as u32, None) != 0
+        {
+            return;
+        }
+        self.commit_name_jump(panel_index, true);
+    }
 
-        let start = panel.selected + 1;
-        let len = panel.entries.len();
-        let found = (0..len).find_map(|offset| {
-            let index = (start + offset) % len;
-            let entry = &panel.entries[index];
-            if entry.name.to_lowercase().starts_with(&needle) {
-                Some(index)
-            } else {
-                None
-            }
-        });
-
-        if let Some(index) = found {
-            self.select_index(panel_index, index, true);
+    unsafe fn commit_name_jump(&mut self, panel_index: usize, announce: bool) {
+        let panel = &mut self.panels[panel_index];
+        let Some(index) = panel.name_jump.take_pending_index() else { return; };
+        KillTimer(self.hwnd, name_jump::TIMER_START + panel_index);
+        let Some(row) = panel.filter.row_index(index, panel.entries.len()) else { return; };
+        panel.pending_select = None;
+        panel.pending_key = None;
+        panel.set_selection(index);
+        // Selecting a native list item produces a focus event of its own.
+        SendMessageW(panel.list_hwnd, LB_SETCURSEL, row, 0);
+        if announce {
+            self.announce_navigation_selection(panel_index);
         }
     }
 
@@ -4197,9 +5550,9 @@ impl AppState {
                         self.enter_directory(panel_index, target.clone());
                         self.notify(format!("otwieram skrót do {}", display_name(&target)));
                     } else {
-                        match open_with_system(&target) {
+                        match self.open_and_record_local_file(&target) {
                             Ok(()) => {
-                                self.notify(format!("otwieram skrót do {}", display_name(&target)))
+                                self.notify_extra_action(format!("otwieram skrót do {}", display_name(&target)))
                             }
                             Err(error) => self.report_error(error),
                         }
@@ -4221,8 +5574,8 @@ impl AppState {
                 return;
             }
             if target.is_file() {
-                match open_with_system(&target) {
-                    Ok(()) => self.notify(format!("otwieram link do {}", display_name(&target))),
+                match self.open_and_record_local_file(&target) {
+                    Ok(()) => self.notify_extra_action(format!("otwieram link do {}", display_name(&target))),
                     Err(error) => self.report_error(error),
                 }
                 return;
@@ -4230,6 +5583,10 @@ impl AppState {
         }
 
         if is_archive_file_path(&path) {
+            if seven_zip_executable().is_err() {
+                self.notify(ARCHIVE_REQUIRES_7ZIP);
+                return;
+            }
             self.panels[panel_index].search_state = None;
             self.panels[panel_index].location =
                 PanelLocation::Archive(ArchiveLocation::root(path.clone()));
@@ -4241,8 +5598,8 @@ impl AppState {
             return;
         }
 
-        match open_with_system(&path) {
-            Ok(()) => self.notify(format!("otwieram {}", display_name(&path))),
+        match self.open_and_record_local_file(&path) {
+            Ok(()) => self.notify_extra_action(format!("otwieram {}", display_name(&path))),
             Err(error) => self.report_error(error),
         }
     }
@@ -4317,6 +5674,9 @@ impl AppState {
             EntryKind::SearchEmpty => {
                 self.notify("brak wyników");
             }
+            EntryKind::EmptyFolder => {
+                self.notify("Pusty folder");
+            }
             EntryKind::GoToDrives => {
                 self.panels[panel_index].location = PanelLocation::Drives;
                 if let Err(error) = self.refresh_and_keep(panel_index, None) {
@@ -4359,20 +5719,7 @@ impl AppState {
                     }
                 }
             }
-            EntryKind::FavoriteDirectoriesRoot => {
-                self.panels[panel_index].search_state = None;
-                self.panels[panel_index].location = PanelLocation::FavoriteDirectories;
-                if let Err(error) = self.refresh_and_keep(panel_index, None) {
-                    self.report_error(error);
-                }
-            }
-            EntryKind::FavoriteFilesRoot => {
-                self.panels[panel_index].search_state = None;
-                self.panels[panel_index].location = PanelLocation::FavoriteFiles;
-                if let Err(error) = self.refresh_and_keep(panel_index, None) {
-                    self.report_error(error);
-                }
-            }
+            EntryKind::FavoritesRoot => self.show_favorites(panel_index),
             EntryKind::Parent => {
                 if let Some(path) = entry.path {
                     let child = match &self.panels[panel_index].location {
@@ -4439,7 +5786,12 @@ impl AppState {
                 }
                 PanelLocation::Archive(archive) => {
                     if let Some(path) = entry.path {
-                        self.open_archive_file_in_background(archive, path, entry.name);
+                        if let Some(copy) = self.prepare_archive_copy(&archive.archive_path, &path, entry.size_bytes, None) {
+                            match open_with_system(&copy) {
+                                Ok(()) => self.notify_non_interrupting(format!("otwieram {}", entry.name)),
+                                Err(error) => self.report_error(error),
+                            }
+                        }
                     }
                 }
                 _ => self.open_local_file_or_link(panel_index, entry),
@@ -4472,17 +5824,15 @@ impl AppState {
             self.notify("brak elementu do podglądu");
             return;
         };
-        let source = match self.media_preview_source(panel_index, &entry) {
+        let source = match Self::media_preview_source(&self.panels[panel_index].location, &entry) {
             Ok(source) => source,
             Err(message) => {
                 self.notify(message);
                 return;
             }
         };
-        let name = source.name().to_string();
         if let Some(preview) = &mut self.media_preview {
             preview.play(source);
-            self.notify_non_interrupting(format!("uruchamiam podgląd multimediów {}", name));
         } else {
             self.notify("podgląd multimediów jest niedostępny");
         }
@@ -4491,14 +5841,14 @@ impl AppState {
     fn focused_media_preview_source(&self) -> Option<MediaPreviewSource> {
         let panel = &self.panels[self.active_panel];
         let entry = panel.selected_entry()?;
-        self.media_preview_source(self.active_panel, entry).ok()
+        Self::media_preview_source(&panel.location, entry).ok()
     }
 
     unsafe fn update_media_preview_for_focus(&mut self) {
         if !self
             .media_preview
             .as_ref()
-            .map(|preview| preview.enabled)
+            .map(|preview| preview.enabled && preview.follow_selection)
             .unwrap_or(false)
         {
             return;
@@ -4514,22 +5864,21 @@ impl AppState {
                 if preview.current_signature.as_deref() == Some(signature.as_str()) {
                     return;
                 }
-                let name = source.name().to_string();
                 preview.play(source);
-                self.notify_non_interrupting(format!("podgląd multimediów {}", name));
             }
             None => {
                 if preview.active || preview.current_signature.is_some() {
                     preview.stop_current();
-                    self.notify_non_interrupting("podgląd multimediów zatrzymany");
+                    if self.view_options.audio_announcements {
+                        self.notify_non_interrupting("podgląd multimediów zatrzymany".to_owned());
+                    }
                 }
             }
         }
     }
 
     fn media_preview_source(
-        &self,
-        panel_index: usize,
+        location: &PanelLocation,
         entry: &PanelEntry,
     ) -> Result<MediaPreviewSource, String> {
         if entry.kind != EntryKind::File {
@@ -4540,7 +5889,7 @@ impl AppState {
             .clone()
             .ok_or_else(|| "brak ścieżki pliku do podglądu".to_string())?;
         let name = entry.name.clone();
-        match &self.panels[panel_index].location {
+        match location {
             PanelLocation::Remote(remote) => {
                 if !is_media_extension(&path) {
                     return Err("to nie jest rozpoznany plik audio ani video".to_string());
@@ -4553,9 +5902,17 @@ impl AppState {
                     stream_url,
                 })
             }
-            PanelLocation::Archive(_) => Err(
-                "podgląd multimediów z wnętrza archiwum nie jest jeszcze obsługiwany".to_string(),
-            ),
+            PanelLocation::Archive(archive) => {
+                if !is_media_extension(&path) {
+                    return Err("to nie jest rozpoznany plik audio ani video".to_string());
+                }
+                Ok(MediaPreviewSource::Archive {
+                    archive: archive.archive_path.clone(),
+                    path,
+                    name,
+                    size: entry.size_bytes,
+                })
+            }
             _ => {
                 let resolved = entry
                     .link_target
@@ -4575,6 +5932,7 @@ impl AppState {
     }
 
     fn process_media_preview_messages(&mut self) {
+        let mut file_details = Vec::new();
         let notifications = {
             let Some(preview) = &mut self.media_preview else {
                 return;
@@ -4595,6 +5953,14 @@ impl AppState {
                         preview.mark_finished(id);
                         notifications.push(Err(format!("podgląd multimediów: {message}")));
                     }
+                    MediaPreviewEvent::FileInspected(request, details) => {
+                        file_details.push((request, details));
+                    }
+                    MediaPreviewEvent::BackgroundTransport { id, feedback } if preview.accepts_event(id) => {
+                        if let Some(message) = feedback.spoken(self.view_options.audio_announcements) {
+                            self.nvda.speak_non_interrupting(message);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -4603,9 +5969,13 @@ impl AppState {
 
         for notification in notifications {
             match notification {
-                Ok(message) => self.notify_non_interrupting(message),
+                Ok(message) if self.view_options.audio_announcements => self.notify_non_interrupting(message),
+                Ok(_) => {},
                 Err(message) => self.report_error(message),
             }
+        }
+        for (request, details) in file_details {
+            self.present_file_details(request, &details);
         }
     }
 
@@ -4716,85 +6086,113 @@ impl AppState {
         Ok(())
     }
 
+    fn announce_mark_change(&mut self, status: impl Into<String>) {
+        let status = status.into();
+        self.set_status(status.clone());
+        speak_mark_change(&self.nvda, self.view_options, &status);
+    }
+
     unsafe fn toggle_mark(&mut self, panel_index: usize) {
         let Some(entry) = self.panels[panel_index].selected_entry().cloned() else {
             self.notify("brak elementów");
             return;
         };
         if !entry.is_markable() {
-            self.notify(entry.accessible_label(false, self.view_options));
+            self.notify(entry.accessible_label(false, self.view_options, None));
             return;
         }
         let Some(path) = entry.path.clone() else {
-            self.notify(entry.accessible_label(false, self.view_options));
+            self.notify(entry.accessible_label(false, self.view_options, None));
             return;
         };
 
         let panel = &mut self.panels[panel_index];
+        panel.range_selection = None;
         let selected = panel.selected;
-        if !panel.marked.insert(path.clone()) {
+        let Some(row) = panel.filter.row_index(selected, panel.entries.len()) else { return; };
+        let marked = panel.marked.insert(path.clone());
+        if !marked {
             panel.marked.remove(&path);
         }
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             LB_DELETESTRING, LB_GETTOPINDEX, LB_INSERTSTRING,
         };
-        let label = wide(
-            &panel.entries[selected].visual_label(panel.marked.contains(&path), self.view_options),
-        );
+        let entry = &panel.entries[selected];
+        let label = wide(&entry.visual_label(panel.marked.contains(&path), self.view_options, panel.result_folder(entry, self.view_options)));
         let top = SendMessageW(panel.list_hwnd, LB_GETTOPINDEX, 0, 0);
-        SendMessageW(panel.list_hwnd, LB_DELETESTRING, selected, 0);
+        SendMessageW(panel.list_hwnd, LB_DELETESTRING, row, 0);
         SendMessageW(
             panel.list_hwnd,
             LB_INSERTSTRING,
-            selected,
+            row,
             label.as_ptr() as LPARAM,
         );
-        SendMessageW(panel.list_hwnd, LB_SETCURSEL, selected, 0);
+        SendMessageW(panel.list_hwnd, LB_SETCURSEL, row, 0);
         SendMessageW(panel.list_hwnd, LB_SETTOPINDEX, top as usize, 0);
         self.focus_panel(panel_index, false);
-        self.notify(
-            self.panels[panel_index]
-                .selected_entry()
-                .map(|current| {
-                    let marked = current
-                        .path
-                        .as_ref()
-                        .map(|item| self.panels[panel_index].marked.contains(item))
-                        .unwrap_or(false);
-                    current.accessible_label(marked, self.view_options)
-                })
-                .unwrap_or_else(|| "brak elementów".to_string()),
-        );
+        self.announce_mark_change(if marked { "Zaznaczono" } else { "Odznaczono" });
+    }
+
+    unsafe fn extend_panel_selection(&mut self, panel_index: usize, forward: bool) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            LB_DELETESTRING, LB_GETTOPINDEX, LB_INSERTSTRING,
+        };
+        let panel = &mut self.panels[panel_index];
+        let Some((row, next)) = panel.adjacent_selection_row(forward) else { return; };
+        let entries = &panel.entries;
+        let entry_at = |row| panel.filter.entry_index(row, entries.len()).and_then(|index| entries.get(index));
+        let changed = range_selection::extend(&mut panel.range_selection, &mut panel.marked, row, next, |row| {
+            entry_at(row).filter(|entry| entry.is_markable()).and_then(|entry| entry.path.as_deref())
+        });
+        let top = SendMessageW(panel.list_hwnd, LB_GETTOPINDEX, 0, 0);
+        for row in changed.into_iter().flatten() {
+            if let Some(entry) = entry_at(row) {
+                let marked = entry.path.as_ref().is_some_and(|path| panel.marked.contains(path));
+                let label = wide(&entry.visual_label(marked, self.view_options, panel.result_folder(entry, self.view_options)));
+                SendMessageW(panel.list_hwnd, LB_DELETESTRING, row, 0);
+                SendMessageW(panel.list_hwnd, LB_INSERTSTRING, row, label.as_ptr() as LPARAM);
+            }
+        }
+        SendMessageW(panel.list_hwnd, LB_SETTOPINDEX, top as usize, 0);
+        SendMessageW(panel.list_hwnd, LB_SETCURSEL, next, 0);
+        panel.selected = panel.filter.entry_index(next, entries.len()).unwrap_or(panel.selected);
+        self.announce_navigation_selection(panel_index);
     }
 
     unsafe fn mark_all(&mut self, panel_index: usize) {
         let panel = &mut self.panels[panel_index];
-        panel.marked.clear();
-        for entry in &panel.entries {
-            if entry.is_markable() {
-                if let Some(path) = &entry.path {
-                    panel.marked.insert(path.clone());
-                }
+        if !panel.filter.active() { panel.marked.clear(); }
+        let mut count = 0;
+        for index in panel.filter.indices(panel.entries.len()) {
+            let entry = &panel.entries[index];
+            if entry.is_markable() && let Some(path) = &entry.path {
+                panel.marked.insert(path.clone());
+                count += 1;
             }
         }
-        let count = panel.marked.len();
         self.rebuild_panel(panel_index);
         self.focus_panel(panel_index, false);
-        self.notify(format!("zaznaczono {}", pluralized_elements(count)));
+        self.announce_mark_change(format!("Zaznaczono {}", pluralized_elements(count)));
     }
 
     unsafe fn unmark_all(&mut self, panel_index: usize) {
-        self.panels[panel_index].marked.clear();
+        let panel = &mut self.panels[panel_index];
+        let filtered = panel.filter.active();
+        if filtered {
+            for index in panel.filter.indices(panel.entries.len()) {
+                if let Some(path) = &panel.entries[index].path { panel.marked.remove(path); }
+            }
+        } else {
+            panel.marked.clear();
+        }
         self.rebuild_panel(panel_index);
         self.focus_panel(panel_index, false);
-        self.notify("odznaczono wszystkie elementy");
+        self.announce_mark_change(if filtered { "Odznaczono widoczne elementy" } else { "Odznaczono wszystkie elementy" });
     }
 
     unsafe fn invert_marks(&mut self, panel_index: usize) {
         let panel = &mut self.panels[panel_index];
-        let visible_paths = panel
-            .entries
-            .iter()
+        let visible_paths = panel.visible_entries()
             .filter(|entry| entry.is_markable())
             .filter_map(|entry| entry.path.clone())
             .collect::<Vec<_>>();
@@ -4803,18 +6201,39 @@ impl AppState {
                 panel.marked.remove(&path);
             }
         }
-        let count = panel
-            .entries
-            .iter()
+        let count = panel.visible_entries()
             .filter_map(|entry| entry.path.as_ref())
             .filter(|path| panel.marked.contains(*path))
             .count();
         self.rebuild_panel(panel_index);
         self.focus_panel(panel_index, false);
-        self.notify(format!("zaznaczono {}", pluralized_elements(count)));
+        self.announce_mark_change(format!("Zaznaczono {}", pluralized_elements(count)));
     }
 
-    unsafe fn refresh_view_options(&mut self) -> io::Result<()> {
+    unsafe fn apply_panel_sort(&mut self, sort: PanelSort) {
+        let previous = self.view_options.sort;
+        if previous != sort {
+            self.sync_selection_from_control(self.active_panel);
+            self.view_options.sort = sort;
+            self.create_menu();
+            for index in 0..self.panels.len() {
+                let panel = &mut self.panels[index];
+                if panel.location.can_sort() && (!panel.loading || panel.current_remote_listing().is_some()) {
+                    panel.resort_entries(sort);
+                    self.rebuild_panel(index);
+                }
+            }
+            self.save_settings_or_report();
+        }
+        if previous.folders_first != sort.folders_first {
+            self.notify(if sort.folders_first { "Katalogi na początku listy" } else { "Sortuj katalogi razem z plikami" });
+        } else {
+            let direction = PanelSort::direction_label(sort.descending).to_lowercase();
+            self.notify(format!("Sortowanie {}, {direction}", sort.by.criterion()));
+        }
+    }
+
+    unsafe fn refresh_view_options(&mut self, reload_local: bool) -> io::Result<()> {
         self.create_menu();
         for panel_index in 0..2 {
             let preferred_path = self.panels[panel_index]
@@ -4824,7 +6243,9 @@ impl AppState {
                 self.panels[panel_index].location,
                 PanelLocation::Drives | PanelLocation::NetworkResources
             ) {
-                self.request_panel_entries(panel_index, preferred_path, true);
+                let reuse_entries = !reload_local
+                    || !matches!(self.panels[panel_index].location, PanelLocation::Filesystem(_));
+                self.request_panel_entries(panel_index, preferred_path, reuse_entries, None);
             }
         }
         self.focus_panel(self.active_panel, false);
@@ -4848,24 +6269,6 @@ impl AppState {
             self.start_panel_load(panel_index, preferred_path);
         }
         Ok(())
-    }
-
-    unsafe fn show_search_dialog_for_panel(&mut self, panel_index: usize) {
-        let Some(_) = self.panels[panel_index].current_dir_owned() else {
-            self.notify("wyszukiwanie działa tylko w katalogu");
-            return;
-        };
-        let Some((pattern, recursive)) = ({
-            self.notify("wyszukiwanie, pole edycji");
-            show_search_dialog(self.hwnd, Some(&self.nvda))
-        }) else {
-            self.notify("anulowano");
-            return;
-        };
-        match self.apply_search(panel_index, pattern.trim(), recursive, None) {
-            Ok(()) => {}
-            Err(error) => self.report_error(error),
-        }
     }
 
     unsafe fn apply_search(
@@ -4933,7 +6336,8 @@ impl AppState {
         }
         let panel = &mut self.panels[panel_index];
         let mut matched = 0usize;
-        for entry in &panel.entries {
+        for index in panel.filter.indices(panel.entries.len()) {
+            let entry = &panel.entries[index];
             if entry.kind != EntryKind::File {
                 continue;
             }
@@ -4951,16 +6355,21 @@ impl AppState {
         }
         self.rebuild_panel(panel_index);
         self.focus_panel(panel_index, false);
-        self.notify(format!("zaznaczono {}", pluralized_elements(matched)));
+        self.announce_mark_change(format!("Zaznaczono {}", pluralized_elements(matched)));
     }
 
     unsafe fn mark_by_name_pattern(&mut self, panel_index: usize) {
         let Some(pattern) = ({
             self.notify("zaznaczanie po nazwie, pole edycji");
-            show_input_dialog(
+            show_input_dialog_with_labels(
                 self.hwnd,
-                "Zaznacz po nazwie",
-                "Nazwa lub wyrażenie regularne:",
+                InputDialogLabels {
+                    title: "Zaznacz po nazwie",
+                    field: "Wzorzec nazwy",
+                    instructions: Some(search_pattern::HINT),
+                    accept: "&Zaznacz",
+                    cancel: "&Anuluj",
+                },
                 "",
                 Some(&self.nvda),
             )
@@ -4973,37 +6382,36 @@ impl AppState {
             self.notify("nazwa nie może być pusta");
             return;
         }
-        let regex = match RegexBuilder::new(pattern).case_insensitive(true).build() {
-            Ok(regex) => regex,
+        let query = match search_pattern::Pattern::filename(pattern) {
+            Ok(query) => query,
             Err(error) => {
-                self.report_error(format!("nieprawidłowe wyrażenie regularne: {error}"));
+                self.report_error(error);
                 return;
             }
         };
         let panel = &mut self.panels[panel_index];
         let mut matched = 0usize;
-        for entry in &panel.entries {
+        for index in panel.filter.indices(panel.entries.len()) {
+            let entry = &panel.entries[index];
             if !entry.is_markable() {
                 continue;
             }
             let Some(path) = &entry.path else {
                 continue;
             };
-            if regex.is_match(&entry.name) {
+            if query.matches(&entry.name) {
                 panel.marked.insert(path.clone());
                 matched += 1;
             }
         }
         self.rebuild_panel(panel_index);
         self.focus_panel(panel_index, false);
-        self.notify(format!("zaznaczono {}", pluralized_elements(matched)));
+        self.announce_mark_change(format!("Zaznaczono {}", pluralized_elements(matched)));
     }
 
     fn current_targets(&self, panel_index: usize) -> Result<Vec<PathBuf>, String> {
         let panel = &self.panels[panel_index];
-        let mut items = panel
-            .entries
-            .iter()
+        let mut items = panel.visible_entries()
             .filter_map(|entry| entry.path.as_ref())
             .filter(|path| panel.marked.contains(*path))
             .cloned()
@@ -5011,6 +6419,9 @@ impl AppState {
         if !items.is_empty() {
             items.sort();
             return Ok(items);
+        }
+        if panel.only_hidden_marks() {
+            return Err(panel_filter::HIDDEN_MARKS_MESSAGE.to_string());
         }
 
         let Some(entry) = panel.selected_entry() else {
@@ -5035,102 +6446,162 @@ impl AppState {
             }
         };
         let source_remote = self.remote_location_for_panel(panel_index);
-        let source_entries = self.panels[panel_index].entries.clone();
+        self.copy_targets_to_clipboard(Some(panel_index), source_remote, targets, cut_mode, None);
+    }
+
+    unsafe fn copy_targets_to_clipboard(
+        &mut self,
+        source_panel_index: Option<usize>,
+        source_remote: Option<RemoteLocation>,
+        targets: Vec<PathBuf>,
+        cut_mode: bool,
+        expected_sequence: Option<u32>,
+    ) {
         let requested_operation = if cut_mode {
             ClipboardOperation::Move
         } else {
             ClipboardOperation::Copy
         };
 
-        let (paths_for_clipboard, system_operation) = if let Some(remote) = &source_remote {
+        let expected_sequence = expected_sequence.or_else(|| source_remote.as_ref().map(|_| GetClipboardSequenceNumber()));
+        let staging = if let Some(remote) = &source_remote {
             match self.stage_remote_targets_for_clipboard(remote, &targets) {
-                Ok(paths) => {
-                    if cut_mode {
-                        self.notify_non_interrupting(
-                            "zdalne wycięcie do schowka systemowego będzie wklejane jako kopia poza Amiga FM"
-                                .to_string(),
-                        );
-                    }
-                    (paths, ClipboardOperation::Copy)
-                }
+                Ok(Some(staging)) => Some(staging),
+                Ok(None) => return,
                 Err(error) => {
                     self.report_error(error);
                     return;
                 }
             }
         } else {
-            (targets.clone(), requested_operation)
+            None
+        };
+        let remote_cut = cut_mode && staging.is_some();
+        let (paths, system_operation) = match &staging {
+            Some(staging) => (staging.paths.as_slice(), ClipboardOperation::Copy),
+            None => (targets.as_slice(), requested_operation),
         };
 
-        match write_file_paths_to_clipboard(self.hwnd, &paths_for_clipboard, system_operation) {
-            Ok(sequence) => {
+        match clipboard_files::publish(self.hwnd, paths, system_operation, expected_sequence) {
+            Ok(Some(sequence)) => {
+                let (staging_dir, paths_for_clipboard) = match staging {
+                    Some(staging) => {
+                        let (directory, paths) = staging.keep();
+                        (Some(directory), paths)
+                    }
+                    None => (None, targets.clone()),
+                };
                 self.clear_internal_clipboard();
                 self.clipboard = Some(AppClipboardState {
                     operation: requested_operation,
-                    source_panel_index: Some(panel_index),
+                    source_panel_index,
                     source_remote,
-                    source_entries,
-                    items: targets,
-                    staged_paths: paths_for_clipboard,
+                    entries: targets
+                        .into_iter()
+                        .zip(paths_for_clipboard)
+                        .map(|(source, system)| ClipboardEntry { source, system })
+                        .collect(),
+                    staging_dir,
                     clipboard_sequence: sequence,
                 });
-                self.notify(if cut_mode {
-                    "wycięto do schowka"
-                } else {
-                    "skopiowano do schowka"
-                });
+                if remote_cut {
+                    self.notify("Wycięto do schowka. Poza Amiga FM pliki zostaną wklejone jako kopie");
+                }
             }
-            Err(error) => self.report_error(error),
+            Ok(None) => {
+                drop(staging);
+                show_info_prompt(
+                    self.hwnd,
+                    "Schowek zmienił się podczas przygotowania",
+                    vec!["Zachowano bieżącą zawartość schowka.".into()],
+                    Some(&self.nvda),
+                );
+            }
+            Err(error) => {
+                drop(staging);
+                self.report_error(error);
+            }
         }
     }
 
-    unsafe fn paste_clipboard_into_panel(&mut self, panel_index: usize) {
+    unsafe fn paste_clipboard_into_panel(&mut self, panel_index: usize, choose_destination: bool) {
+        self.paste_file_clipboard(panel_index, choose_destination);
+    }
+
+    unsafe fn paste_file_clipboard(&mut self, panel_index: usize, choose_destination: bool) -> HashSet<PathBuf> {
         let current_sequence = GetClipboardSequenceNumber();
-        let clipboard = self
-            .clipboard
-            .clone()
+        let internal = self.clipboard.as_ref()
             .filter(|clipboard| clipboard.clipboard_sequence == current_sequence);
-        let using_internal_clipboard = clipboard.is_some();
-
-        let (operation, source_panel_index, source_remote, source_entries, targets) =
-            if let Some(clipboard) = clipboard {
-                (
-                    clipboard.operation,
-                    clipboard.source_panel_index,
-                    clipboard.source_remote,
-                    clipboard.source_entries,
-                    clipboard.items,
-                )
-            } else {
-                let Some((paths, operation)) = (match read_file_paths_from_clipboard(self.hwnd) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        self.report_error(error);
-                        return;
-                    }
-                }) else {
+        let from_amigafm = internal.is_some();
+        let mut clipboard = match internal.cloned() {
+            Some(clipboard) => clipboard,
+            None => match clipboard_files::read(self.hwnd) {
+                Ok(Some(clipboard)) => clipboard,
+                Ok(None) => {
                     self.notify("schowek nie zawiera plików ani katalogów");
-                    return;
-                };
-                (operation, None, None, Vec::new(), paths)
-            };
+                    return HashSet::new();
+                }
+                Err(error) => {
+                    self.report_error(error);
+                    return HashSet::new();
+                }
+            },
+        };
 
-        if targets.is_empty() {
+        if clipboard.entries.is_empty() {
             self.notify("schowek nie zawiera plików ani katalogów");
-            return;
+            return HashSet::new();
         }
 
-        self.transfer_targets(
-            source_panel_index,
-            panel_index,
-            source_remote,
-            source_entries,
-            targets,
-            operation == ClipboardOperation::Move,
+        let moving = clipboard.operation == ClipboardOperation::Move;
+        let destination = if choose_destination {
+            let Some(destination) = self.choose_transfer_destination(panel_index, moving) else {
+                return HashSet::new();
+            };
+            destination
+        } else {
+            transfer_destinations::Destination::Panel(panel_index)
+        };
+        let committed = self.transfer_targets(
+            clipboard.source_panel_index,
+            destination,
+            clipboard.source_remote.clone(),
+            clipboard.entries.iter().map(|entry| entry.source.clone()).collect(),
+            moving,
             false,
         );
-        if using_internal_clipboard && operation == ClipboardOperation::Move {
-            self.clear_internal_clipboard();
+        if !moving {
+            return HashSet::new();
+        }
+        if committed.is_empty() {
+            return committed;
+        }
+
+        let active_cut = if from_amigafm {
+            self
+                .clipboard
+                .as_mut()
+                .filter(|clipboard| clipboard.clipboard_sequence == current_sequence)
+        } else {
+            Some(&mut clipboard)
+        };
+        if let Some(active_cut) = active_cut {
+            let owner = self.hwnd;
+            match active_cut.finish_cut(&committed, |expected_sequence, paths, operation| {
+                clipboard_files::publish(owner, paths, operation, Some(expected_sequence))
+            }) {
+                Ok(true) if from_amigafm => self.clear_internal_clipboard(),
+                Ok(_) => {}
+                Err(error) => self.notify_non_interrupting(format!(
+                    "Nie zaktualizowano schowka Windows po przeniesieniu. {error}"
+                )),
+            }
+        }
+        if clipboard.source_remote.is_none() {
+            self.forget_recent_files_after_clipboard_move(&committed);
+            committed
+        } else {
+            HashSet::new()
         }
     }
 
@@ -5151,20 +6622,11 @@ impl AppState {
     }
 
     fn clear_internal_clipboard(&mut self) {
-        let Some(clipboard) = self.clipboard.take() else {
-            return;
-        };
-        if clipboard.source_remote.is_none() {
-            return;
-        }
-
-        let mut staging_roots = HashSet::new();
-        for path in clipboard.staged_paths {
-            if let Some(parent) = path.parent() {
-                staging_roots.insert(parent.to_path_buf());
-            }
-        }
-        for root in staging_roots {
+        if let Some(root) = self
+            .clipboard
+            .take()
+            .and_then(|clipboard| clipboard.staging_dir)
+        {
             let _ = fs::remove_dir_all(root);
         }
     }
@@ -5173,28 +6635,25 @@ impl AppState {
         &mut self,
         remote: &RemoteLocation,
         targets: &[PathBuf],
-    ) -> io::Result<Vec<PathBuf>> {
-        let staging_root = unique_temp_file_path("AmigaFmNativeClipboard", "staging")?;
-        fs::create_dir_all(&staging_root)?;
+    ) -> io::Result<Option<RemoteClipboardStaging>> {
+        let Some(transfer_preparation::TransferSources {
+            counts,
+            items: target_summaries,
+            sftp_fallback,
+        }) = self.prepare_transfer_sources(targets, Some(remote)) else {
+            return Ok(None);
+        };
 
-        let mut used_names = HashSet::new();
-        let staged_targets = targets
-            .iter()
-            .map(|target| unique_staging_destination(&staging_root, target, &mut used_names))
-            .collect::<Vec<_>>();
-
-        let mut counts = ItemCounts::default();
-        let mut target_summaries = Vec::new();
-        for target in targets {
-            counts.add(summarize_remote_path(remote, target)?);
-            target_summaries.push((target.clone(), summarize_remote_path(remote, target)?));
-        }
-
-        let mut active_remote = remote.clone();
+        let mut retry_remote = None;
         loop {
-            let worker_remote = active_remote.clone();
-            let worker_staged = staged_targets.clone();
+            let staging = RemoteClipboardStaging::new(targets)?;
+            let worker_remote = remote.clone();
+            let worker_retry = retry_remote.clone();
+            let worker_fallback = sftp_fallback.clone();
+            let worker_staged = staging.paths.clone();
             let worker_summaries = target_summaries.clone();
+            let failed_remote = Arc::new(Mutex::new(None));
+            let worker_failed_remote = failed_remote.clone();
             let outcome = run_progress_dialog(
                 self.hwnd,
                 "Przygotowanie schowka",
@@ -5202,16 +6661,13 @@ impl AppState {
                     "przygotowanie schowka",
                     "Przygotowanie kopiowanych elementów.",
                     None,
-                    Some(&staging_root),
+                    Some(&staging.directory),
                     ItemCounts::default(),
                     counts,
                     Duration::ZERO,
                 ),
                 Some(&self.nvda),
-                ProgressDialogOptions {
-                    auto_close_on_success: true,
-                    auto_close_on_retryable_error: true,
-                },
+                ProgressDialogOptions::file_transfer(),
                 move |progress_hwnd, sender, cancel_flag, conflict_receiver| {
                     let mut progress = ProgressReporter::new(
                         sender,
@@ -5221,50 +6677,42 @@ impl AppState {
                         counts,
                         conflict_receiver,
                     );
-                    for ((target, summary), destination) in
+                    for ((target, summary, needed_fallback), destination) in
                         worker_summaries.iter().zip(worker_staged.iter())
                     {
-                        let result = if worker_remote.uses_sftp_sudo() {
-                            copy_remote_to_local_via_sudo(
-                                &worker_remote,
+                        let source = worker_retry.as_ref()
+                            .or_else(|| if *needed_fallback { worker_fallback.as_ref() } else { None })
+                            .unwrap_or(&worker_remote);
+                        let result = if progress.is_canceled() {
+                            Ok(OperationResult::Canceled)
+                        } else {
+                            copy_remote_to_local_with_sftp_fallback(
+                                source,
+                                None,
                                 target,
                                 destination,
                                 *summary,
                                 &mut progress,
                             )
+                        };
+                        let result = if progress.is_canceled() {
+                            Ok(OperationResult::Canceled)
                         } else {
-                            let mut client = match connect_remote_client(&worker_remote.resource) {
-                                Ok(client) => client,
-                                Err(error) => {
-                                    progress.finish(
-                                        &format!("Błąd: {error}"),
-                                        format!("przygotowanie schowka zakończone błędem: {error}"),
-                                        WorkerOutcome::Error(error.to_string()),
-                                    );
-                                    return;
-                                }
-                            };
-                            let result = copy_remote_to_local_with_client(
-                                &mut client,
-                                target,
-                                destination,
-                                *summary,
-                                &mut progress,
-                            );
-                            client.disconnect();
                             result
                         };
                         match result {
-                            Ok(OperationResult::Done) | Ok(OperationResult::Skipped) => {}
-                            Ok(OperationResult::Canceled) => {
+                            Ok(OperationResult::Done) => {}
+                            Ok(_) => {
                                 progress.finish(
                                     "Przygotowanie schowka anulowane.",
-                                    "anulowano".to_string(),
+                                    String::new(),
                                     WorkerOutcome::Canceled,
                                 );
                                 return;
                             }
                             Err(error) => {
+                                *worker_failed_remote.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(source.clone());
                                 progress.finish(
                                     &format!("Błąd: {error}"),
                                     format!("przygotowanie schowka zakończone błędem: {error}"),
@@ -5276,20 +6724,20 @@ impl AppState {
                     }
                     progress.finish(
                         "Przygotowanie schowka ukończone.",
-                        "schowek przygotowany".to_string(),
+                        String::new(),
                         WorkerOutcome::Success,
                     );
                 },
             )?;
 
             match outcome {
-                WorkerOutcome::Success => return Ok(staged_targets),
-                WorkerOutcome::Canceled => {
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, "anulowano"));
-                }
+                WorkerOutcome::Success => return Ok(Some(staging)),
+                WorkerOutcome::Canceled => return Ok(None),
                 WorkerOutcome::Error(message) => {
-                    if let Some(candidate) = self.next_sftp_retry_remote(&active_remote, &message) {
-                        active_remote = candidate;
+                    drop(staging);
+                    let failed = failed_remote.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                    if let Some(candidate) = failed.as_ref().and_then(|failed| self.next_sftp_retry_remote(failed, &message)) {
+                        retry_remote = Some(candidate);
                         continue;
                     }
                     return Err(io::Error::other(message));
@@ -5301,26 +6749,40 @@ impl AppState {
     unsafe fn transfer_targets(
         &mut self,
         source_panel_index: Option<usize>,
-        destination_panel_index: usize,
+        destination: transfer_destinations::Destination,
         source_remote: Option<RemoteLocation>,
-        _source_entries: Vec<PanelEntry>,
         targets: Vec<PathBuf>,
         move_mode: bool,
         show_prompt: bool,
-    ) {
-        let destination_remote = self.remote_location_for_panel(destination_panel_index);
-        let mut source_sftp_fallback: Option<RemoteLocation> = None;
-        let mut destination_sftp_fallback: Option<RemoteLocation> = None;
-        let destination_dir = if let Some(remote) = &destination_remote {
-            remote.path.clone()
-        } else {
-            let Some(destination_dir) = self.panels[destination_panel_index].current_dir_owned()
-            else {
-                self.notify("panel docelowy musi być katalogiem");
-                return;
-            };
-            destination_dir
+    ) -> HashSet<PathBuf> {
+        let mut cloud_folder = None;
+        let (destination_panel_index, destination_remote, destination_dir) = match destination {
+            transfer_destinations::Destination::Panel(index) => {
+                let remote = self.remote_location_for_panel(index);
+                let directory = if let Some(remote) = &remote {
+                    remote.path.clone()
+                } else if let Some(path) = self.panels[index].current_dir_owned() {
+                    path
+                } else {
+                    self.notify("Panel docelowy musi być katalogiem");
+                    return HashSet::new();
+                };
+                (Some(index), remote, directory)
+            }
+            transfer_destinations::Destination::Folder(path) => {
+                (self.panel_showing_transfer_folder(&path), None, path)
+            }
+            transfer_destinations::Destination::CloudFolder(folder) => {
+                let path = folder.path.clone();
+                cloud_folder = Some(folder);
+                (self.panel_showing_transfer_folder(&path), None, path)
+            }
+            transfer_destinations::Destination::Remote(remote) => {
+                let path = remote.path.clone();
+                (None, Some(*remote), path)
+            }
         };
+        let mut destination_sftp_fallback: Option<RemoteLocation> = None;
         let destination_label = if let Some(remote) = &destination_remote {
             format!(
                 "{}{}",
@@ -5331,106 +6793,89 @@ impl AppState {
             destination_dir.display().to_string()
         };
 
-        let mut counts = ItemCounts::default();
-        let mut target_summaries = Vec::new();
-        for target in &targets {
-            loop {
-                let summary = if let Some(remote) = &source_remote {
-                    summarize_remote_path(remote, target)
-                } else {
-                    summarize_path(target)
-                };
-                match summary {
-                    Ok(summary) => {
-                        counts.add(summary);
-                        target_summaries.push((target.clone(), summary));
-                        break;
-                    }
-                    Err(error) if is_sftp_retry_error(&error) => {
-                        let fallback = if let Some(fallback) = source_sftp_fallback.clone() {
-                            Some(fallback)
-                        } else {
-                            source_remote.as_ref().and_then(|remote| {
-                                self.next_sftp_retry_remote(remote, &error.to_string())
-                            })
-                        };
-                        if let Some(candidate) = fallback {
-                            match summarize_remote_path(&candidate, target) {
-                                Ok(summary) => {
-                                    source_sftp_fallback = Some(candidate);
-                                    counts.add(summary);
-                                    target_summaries.push((target.clone(), summary));
-                                    break;
-                                }
-                                Err(error) if is_sftp_retry_error(&error) => {
-                                    if let Some(next_candidate) =
-                                        self.next_sftp_retry_remote(&candidate, &error.to_string())
-                                    {
-                                        source_sftp_fallback = Some(next_candidate);
-                                        continue;
-                                    }
-                                    self.report_error(error);
-                                    return;
-                                }
-                                Err(error) => {
-                                    self.report_error(error);
-                                    return;
-                                }
-                            }
-                        }
-                        self.report_error(error);
-                        return;
-                    }
-                    Err(error) => {
-                        self.report_error(error);
-                        return;
-                    }
-                }
-            }
-        }
+        let Some(transfer_preparation::TransferSources {
+            counts,
+            items: target_summaries,
+            sftp_fallback: mut source_sftp_fallback,
+        }) = self.prepare_transfer_sources(&targets, source_remote.as_ref()) else {
+            return HashSet::new();
+        };
 
         if show_prompt {
-            let accepted = show_operation_prompt(
+            let mut lines = vec![
+                format!(
+                    "Operacja: {}",
+                    if move_mode { "przenoszenie" } else { "kopiowanie" }
+                ),
+                format!("Elementy: {}", summarize_targets(&targets)),
+            ];
+            if let Some(panel_index) = source_panel_index {
+                lines.push(format!("Źródło: {}", self.panels[panel_index].location_label()));
+            }
+            lines.extend([
+                format!("Cel: {destination_label}"),
+                format!("Obiekty: {}", counts_description(counts)),
+                format!("Rozmiar: {}", format_bytes(counts.bytes)),
+            ]);
+            if move_mode && cloud_folder.is_some() {
+                lines.push("Po przeniesieniu synchronizację wykona aplikacja chmury.".into());
+            }
+            let accepted = show_transfer_prompt(
                 self.hwnd,
-                if move_mode {
-                    "Przenoszenie"
-                } else {
-                    "Kopiowanie"
-                },
-                vec![
-                    format!(
-                        "Operacja: {}",
-                        if move_mode {
-                            "przenoszenie"
-                        } else {
-                            "kopiowanie"
-                        }
-                    ),
-                    format!("Elementy: {}", summarize_targets(&targets)),
-                    format!("Cel: {destination_label}"),
-                    format!("Obiekty: {}", counts_description(counts)),
-                    format!("Rozmiar: {}", format_bytes(counts.bytes)),
-                ],
+                &transfer_confirmation(move_mode, &targets, &destination_label),
+                lines,
                 Some(&self.nvda),
             );
             if !accepted {
                 self.notify("anulowano");
-                return;
+                return HashSet::new();
             }
         }
 
+        let operation_directory = if let Some(folder) = cloud_folder {
+            match run_read_only_worker(self.hwnd, "Sprawdzanie folderu chmury", vec![destination_label.clone()], &self.nvda, move |_| folder.resolve()) {
+                Ok(Some(Ok(path))) => path,
+                Ok(None) => return HashSet::new(),
+                Ok(Some(Err(error))) | Err(error) => {
+                    self.report_error(format!("Nie można użyć folderu chmury. {error}"));
+                    return HashSet::new();
+                }
+            }
+        } else {
+            destination_dir.clone()
+        };
         if source_remote.is_none() && destination_remote.is_none() {
-            for target in &targets {
-                if let Err(message) = validate_destination(target, &destination_dir) {
-                    self.notify(message);
-                    return;
+            if !self.check_local_transfer_targets(&targets, &operation_directory) {
+                return HashSet::new();
+            }
+        } else if let (Some(source), Some(destination)) = (&source_remote, &destination_remote)
+            && source.resource.stable_key() == destination.resource.stable_key()
+        {
+            for (target, summary, _) in &target_summaries {
+                let Some(name) = target.file_name() else { continue; };
+                let path = remote_child_path(&destination_dir, &name.to_string_lossy());
+                if path == *target || (summary.directories != 0 && destination_dir.starts_with(target)) {
+                    self.notify("Folder docelowy wskazuje plik źródłowy albo znajduje się wewnątrz folderu źródłowego");
+                    return HashSet::new();
                 }
             }
         }
 
-        let focus_target = targets
-            .iter()
-            .find_map(|target| target.file_name().map(|name| destination_dir.join(name)));
+        let move_on_same_server = move_mode
+            && source_remote
+                .as_ref()
+                .zip(destination_remote.as_ref())
+                .is_some_and(|(source, destination)| {
+                    source.resource.stable_key() == destination.resource.stable_key()
+                });
+        let copy_then_remove = move_mode
+            && !move_on_same_server
+            && (source_remote.is_some() || destination_remote.is_some());
+        let settled = Arc::new(Mutex::new(HashMap::<PathBuf, bool>::new()));
+        let undo_records = Arc::new(Mutex::new(Vec::new()));
+        let local_moves = Arc::new(Mutex::new(Vec::new()));
+        let partial_destination = Arc::new(Mutex::new(None::<PathBuf>));
+        let failed_reversible_replacement = Arc::new(AtomicBool::new(false));
         let initial_lines = build_progress_lines(
             if move_mode {
                 "przenoszenie"
@@ -5444,26 +6889,30 @@ impl AppState {
             counts,
             Duration::default(),
         );
-        let outcome = loop {
+        let progress_options = ProgressDialogOptions::file_transfer();
+        let (outcome, result_shown) = loop {
             let progress_source_remote = source_remote.clone();
             let progress_destination_remote = destination_remote.clone();
             let progress_source_sftp_fallback = source_sftp_fallback.clone();
             let progress_destination_sftp_fallback = destination_sftp_fallback.clone();
             let progress_targets = target_summaries.clone();
-            let progress_destination = destination_dir.clone();
+            let progress_destination = operation_directory.clone();
+            let progress_displayed_parent = destination_dir.clone();
+            let progress_settled = settled.clone();
+            let progress_undo = undo_records.clone();
+            let progress_local_moves = local_moves.clone();
+            let progress_partial_destination = partial_destination.clone();
+            let progress_failed_replacement = failed_reversible_replacement.clone();
             let outcome = match run_progress_dialog(
                 self.hwnd,
                 if move_mode {
-                    "Postęp przenoszenia"
+                    "Przenoszenie plików"
                 } else {
-                    "Postęp kopiowania"
+                    "Kopiowanie plików"
                 },
                 initial_lines.clone(),
                 Some(&self.nvda),
-                ProgressDialogOptions {
-                    auto_close_on_success: false,
-                    auto_close_on_retryable_error: true,
-                },
+                progress_options,
                 move |progress_hwnd, sender, cancel_flag, conflict_receiver| {
                     let mut progress = ProgressReporter::new(
                         sender,
@@ -5477,101 +6926,161 @@ impl AppState {
                         counts,
                         conflict_receiver,
                     );
+                    progress.report_saved_counts = true;
 
-                    for (target, summary) in &progress_targets {
+                    for (target, summary, source_needs_fallback) in &progress_targets {
+                        if progress.is_canceled() {
+                            progress.finish("Operacja anulowana.", String::new(), WorkerOutcome::Canceled);
+                            return;
+                        }
+                        if let Some(saved) = progress_settled.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(target).copied() {
+                            if !saved {
+                                progress.publication.skipped.add(*summary);
+                            }
+                            progress.add_counts(*summary, "Wznawiam pracę na pozostałych pozycjach.", None, None);
+                            continue;
+                        }
                         let Some(file_name) = target.file_name() else {
                             continue;
                         };
-                        let destination = progress_destination.join(file_name);
-                        let result = match (&progress_source_remote, &progress_destination_remote) {
-                            (None, None) => {
-                                if move_mode {
-                                    move_item(target, &destination, *summary, &mut progress)
-                                } else {
-                                    copy_item(target, &destination, *summary, &mut progress)
+                        let destination = if progress_destination_remote.is_none() && progress_source_remote.is_some() {
+                            match transfer_io::local_child(&progress_destination, &file_name.to_string_lossy()) {
+                                Ok(path) => path,
+                                Err(error) => {
+                                    let message = format!("Nie można zapisać nazwy elementu z serwera. {error}");
+                                    progress.finish(&message, message.clone(), WorkerOutcome::Error(message.clone()));
+                                    return;
                                 }
                             }
-                            (None, Some(remote)) => {
-                                let result: io::Result<OperationResult> = (|| {
-                                    let result = copy_local_to_remote_with_sftp_fallback(
-                                        remote,
-                                        progress_destination_sftp_fallback.as_ref(),
-                                        target,
-                                        &destination,
-                                        *summary,
-                                        &mut progress,
-                                    );
-                                    if matches!(result, Ok(OperationResult::Done)) && move_mode {
-                                        delete_path_after_move(target)?;
-                                    }
-                                    result
-                                })(
-                                );
-                                result
-                            }
-                            (Some(remote), None) => {
-                                let result: io::Result<OperationResult> = (|| {
-                                    let result = copy_remote_to_local_with_sftp_fallback(
-                                        remote,
-                                        progress_source_sftp_fallback.as_ref(),
-                                        target,
-                                        &destination,
-                                        *summary,
-                                        &mut progress,
-                                    );
-                                    if matches!(result, Ok(OperationResult::Done)) && move_mode {
-                                        delete_remote_path_after_move_with_sftp_fallback(
-                                            remote,
-                                            progress_source_sftp_fallback.as_ref(),
-                                            target,
-                                        )?;
-                                    }
-                                    result
-                                })(
-                                );
-                                result
-                            }
-                            (Some(source_remote), Some(destination_remote)) => {
-                                let same_resource = source_remote.resource.stable_key()
-                                    == destination_remote.resource.stable_key();
-                                let result: io::Result<OperationResult> = (|| {
-                                    if move_mode && same_resource {
-                                        return move_remote_with_sftp_fallback(
-                                            source_remote,
-                                            progress_source_sftp_fallback.as_ref(),
-                                            target,
-                                            &destination,
-                                            *summary,
-                                            &mut progress,
-                                        );
-                                    }
-
-                                    let result = copy_remote_to_remote_with_sftp_fallback(
-                                        source_remote,
-                                        destination_remote,
-                                        progress_source_sftp_fallback.as_ref(),
-                                        progress_destination_sftp_fallback.as_ref(),
-                                        target,
-                                        &destination,
-                                        *summary,
-                                        &mut progress,
-                                    );
-                                    if matches!(result, Ok(OperationResult::Done)) && move_mode {
-                                        delete_remote_path_after_move_with_sftp_fallback(
-                                            source_remote,
-                                            progress_source_sftp_fallback.as_ref(),
-                                            target,
-                                        )?;
-                                    }
-                                    result
-                                })(
-                                );
-                                result
-                            }
+                        } else {
+                            progress_destination.join(file_name)
                         };
+                        let destination_remote = progress_destination_remote.as_ref();
+                        let source_fallback = progress_source_sftp_fallback.as_ref();
+                        let destination_fallback = progress_destination_sftp_fallback.as_ref();
+                        let source_remote = if *source_needs_fallback {
+                            source_fallback.or(progress_source_remote.as_ref())
+                        } else {
+                            progress_source_remote.as_ref()
+                        };
+                        progress.replacement_requires_bin = false;
+                        let previous_numbered_copies = progress.numbered_copies.len();
+                        let result = (|| -> io::Result<OperationResult> {
+                            let verification_remote = source_fallback.or(source_remote);
+                            let source_before = if copy_then_remove {
+                                progress.update(
+                                    "Sprawdzanie stanu źródła przed przeniesieniem.",
+                                    Some(target),
+                                    Some(&destination),
+                                );
+                                Some(transfer_io::MoveSourceSnapshot::capture(verification_remote, target)?)
+                            } else {
+                                None
+                            };
+                            let result = match (source_remote, destination_remote) {
+                                (None, None) if move_mode => {
+                                    let mut undo = None;
+                                    let result = move_item(target, &destination, *summary, &mut progress, Some(&mut undo));
+                                    if let Some(step) = undo {
+                                        progress_undo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(step);
+                                    }
+                                    result
+                                }
+                                (None, None) => {
+                                    let (result, undo) = copy_item(target, &destination, &progress_displayed_parent, *summary, &mut progress)?;
+                                    if let Some(step) = undo {
+                                        progress_undo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(step);
+                                    }
+                                    Ok(result)
+                                }
+                                (None, Some(remote)) => copy_local_to_remote_with_sftp_fallback(
+                                    remote,
+                                    destination_fallback,
+                                    target,
+                                    &destination,
+                                    *summary,
+                                    &mut progress,
+                                ),
+                                (Some(remote), None) => copy_remote_to_local_with_sftp_fallback(
+                                    remote,
+                                    source_fallback,
+                                    target,
+                                    &destination,
+                                    *summary,
+                                    &mut progress,
+                                ),
+                                (Some(source), Some(target_server)) if move_on_same_server => {
+                                    let remote = if target_server.uses_sftp_sudo() {
+                                        target_server
+                                    } else {
+                                        source
+                                    };
+                                    let mut undo = None;
+                                    let result = move_remote_with_sftp_fallback(
+                                        remote,
+                                        source_fallback.or(destination_fallback),
+                                        target,
+                                        &destination,
+                                        *summary,
+                                        &mut progress,
+                                        &mut undo,
+                                    );
+                                    if let Some(step) = undo {
+                                        progress_undo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(step);
+                                    }
+                                    result
+                                }
+                                (Some(source), Some(target_server)) => copy_remote_to_remote_with_sftp_fallback(
+                                    source,
+                                    target_server,
+                                    source_fallback,
+                                    destination_fallback,
+                                    target,
+                                    &destination,
+                                    *summary,
+                                    &mut progress,
+                                ),
+                            }?;
+                            if let Some(before) = source_before.as_ref().filter(|_| result == OperationResult::Done) {
+                                let saved = progress.copied_destination(&destination, previous_numbered_copies);
+                                if let Some(remote) = verification_remote {
+                                    if let Some(tree) = before.sudo_tree() {
+                                        if let Err(error) = verify_network_move_source(
+                                            remote, before, target, &saved, &mut progress,
+                                        ) {
+                                            progress.partial_move_destination = Some(saved);
+                                            return Err(error);
+                                        }
+                                        sftp_sudo_transfer::remove_copied_source(remote, target, &saved, tree, &mut progress)?;
+                                    } else {
+                                        finish_remote_move_from_copy(remote, target, &saved, before, &mut progress)?;
+                                    }
+                                } else {
+                                    finish_local_move_from_copy(target, &saved, before, &mut progress)?;
+                                }
+                            }
+                            Ok(result)
+                        })();
+                        if result.is_err() && progress.replacement_requires_bin {
+                            progress_failed_replacement.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(path) = progress.partial_move_destination.take() {
+                            *progress_partial_destination
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
+                        }
                         match result {
-                            Ok(OperationResult::Done) => {}
+                            Ok(OperationResult::Done) => {
+                                progress_settled.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(target.clone(), true);
+                                if move_mode && source_remote.is_none() && destination_remote.is_none() {
+                                    let saved = progress.copied_destination(&destination, previous_numbered_copies);
+                                    progress_local_moves.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .push((target.clone(), saved));
+                                }
+                            }
                             Ok(OperationResult::Skipped) => {
+                                progress_settled.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(target.clone(), false);
+                                progress.publication.skipped.add(*summary);
                                 progress.add_counts(
                                     *summary,
                                     "Element pominięto.",
@@ -5582,9 +7091,14 @@ impl AppState {
                             Ok(OperationResult::Canceled) => {
                                 progress.finish(
                                     "Operacja anulowana.",
-                                    "anulowano".to_string(),
+                                    String::new(),
                                     WorkerOutcome::Canceled,
                                 );
+                                return;
+                            }
+                            Err(error) if progress_partial_destination.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some() => {
+                                let message = error.to_string();
+                                progress.finish(&message, message.clone(), WorkerOutcome::Error(message.clone()));
                                 return;
                             }
                             Err(error) => {
@@ -5604,25 +7118,19 @@ impl AppState {
                         } else {
                             "Kopiowanie ukończone."
                         },
-                        if move_mode {
-                            "przenoszenie ukończone".to_string()
-                        } else {
-                            "kopiowanie ukończone".to_string()
-                        },
+                        String::new(),
                         WorkerOutcome::Success,
                     );
                 },
             ) {
                 Ok(outcome) => outcome,
-                Err(error) => {
-                    self.report_error(error);
-                    return;
-                }
+                Err(error) => break (WorkerOutcome::Error(error.to_string()), false),
             };
 
+            let closes_for_retry = progress_options.closes_for_sftp_retry(&outcome);
             let mut retry_remote = false;
-            if let WorkerOutcome::Error(message) = &outcome
-                && is_sftp_retry_message(message)
+            if closes_for_retry
+                && let WorkerOutcome::Error(message) = &outcome
             {
                 if is_sftp_source_retry_message(message) {
                     if let Some(remote) = source_sftp_fallback.clone()
@@ -5693,20 +7201,24 @@ impl AppState {
             if retry_remote {
                 continue;
             }
-            break outcome;
+            break (outcome, !closes_for_retry);
         };
 
-        match outcome {
-            WorkerOutcome::Success => {}
-            WorkerOutcome::Canceled => {
-                self.notify("anulowano");
-                return;
-            }
+        let settled = settled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let partial_destination = partial_destination.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let mut committed: HashSet<_> = settled.iter().filter(|(_, done)| **done).map(|(path, _)| path.clone()).collect();
+        let mut local_moves = std::mem::take(&mut *local_moves.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let finished = match outcome {
+            WorkerOutcome::Success => true,
+            WorkerOutcome::Canceled => false,
             WorkerOutcome::Error(message)
-                if source_remote.is_none()
+                if partial_destination.is_none()
+                    && !failed_reversible_replacement.load(Ordering::Relaxed)
+                    && source_remote.is_none()
                     && destination_remote.is_none()
                     && is_permission_denied_message(&message) =>
             {
+                let remaining: Vec<_> = targets.iter().filter(|path| !settled.contains_key(*path)).cloned().collect();
                 if !self.confirm_elevated_operation(
                     if move_mode {
                         "przenoszenie"
@@ -5714,67 +7226,121 @@ impl AppState {
                         "kopiowanie"
                     },
                     vec![
-                        format!("Elementy: {}", summarize_targets(&targets)),
+                        format!("Pozostałe elementy: {}", summarize_targets(&remaining)),
                         format!("Cel: {destination_label}"),
                         format!("Obiekty: {}", counts_description(counts)),
                     ],
                 ) {
                     self.notify("anulowano");
-                    return;
-                }
-                match run_elevated_local_operation(ElevatedLocalOperation::CopyMove {
-                    sources: targets.clone(),
-                    destination_dir: destination_dir.clone(),
-                    move_mode,
-                }) {
-                    Ok(()) => {}
-                    Err(error) if is_uac_canceled_error(&error) => {
-                        self.notify("anulowano");
-                        return;
-                    }
-                    Err(error) => {
-                        self.report_error(error);
-                        return;
+                    false
+                } else {
+                    match run_elevated_local_operation(ElevatedLocalOperation::CopyMove {
+                        sources: remaining.clone(),
+                        destination_dir: destination_dir.clone(),
+                        move_mode,
+                    }) {
+                        Ok(()) => {
+                            if move_mode {
+                                local_moves.extend(remaining.iter().filter_map(|source| {
+                                    source.file_name().map(|name| (source.clone(), destination_dir.join(name)))
+                                }));
+                            }
+                            committed.extend(remaining);
+                            true
+                        }
+                        Err(error) if is_uac_canceled_error(&error) => {
+                            self.notify("anulowano");
+                            false
+                        }
+                        Err(error) => {
+                            self.report_error(error);
+                            false
+                        }
                     }
                 }
             }
             WorkerOutcome::Error(message) => {
-                self.report_error(message);
-                return;
+                if result_shown {
+                    self.set_status(format!("błąd: {message}"));
+                } else if partial_destination.is_some() {
+                    self.notify_non_interrupting(message);
+                } else {
+                    self.report_error(message);
+                }
+                false
             }
+        };
+        drop(settled);
+        let entries = std::mem::take(&mut *undo_records.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let undo_kind = if move_mode { file_undo::Kind::Move } else { file_undo::Kind::Copy };
+        let undoable = entries.len() == committed.len();
+        self.file_undo.record(undo_kind, entries, committed.len());
+        let mut moved_paths = file_undo::Changes::default();
+        for (from, to) in &local_moves {
+            moved_paths.record_move(from, to);
+        }
+        let reloaded = self.retarget_local_panels(&moved_paths);
+        self.update_local_file_references(&local_moves, undoable);
+
+        if committed.is_empty() {
+            if let Some(path) = partial_destination
+                && let Some(panel_index) = destination_panel_index
+                && let Err(error) = self.refresh_panel_after_mutation(panel_index, Some(path))
+            {
+                self.report_error(error);
+            }
+            return committed;
         }
 
         if let Some(source_panel_index) = source_panel_index {
             self.panels[source_panel_index]
                 .marked
-                .retain(|path| !targets.iter().any(|target| path == target));
+                .retain(|path| !committed.contains(path));
         }
 
         if let Some(source_panel_index) = source_panel_index
-            && source_panel_index != destination_panel_index
+            && Some(source_panel_index) != destination_panel_index
         {
-            if let Err(error) = self.refresh_panel_after_mutation(source_panel_index, None) {
+            if !reloaded[source_panel_index]
+                && let Err(error) = self.refresh_panel_after_mutation(source_panel_index, None)
+            {
                 self.report_error(error);
-                return;
             }
         }
-        if let Err(error) =
-            self.refresh_panel_after_mutation(destination_panel_index, focus_target.clone())
-        {
-            self.report_error(error);
-            return;
+        if move_mode && source_panel_index.is_none() && source_remote.is_none() {
+            for (index, already_loaded) in reloaded.into_iter().enumerate() {
+                if already_loaded || Some(index) == destination_panel_index { continue; }
+                let panel = &mut self.panels[index];
+                let Some(folder) = panel.current_dir() else { continue; };
+                let recursive = panel.search_state.as_ref().is_some_and(|search| search.recursive);
+                if !committed.iter().any(|path| path.parent() == Some(folder) || recursive && path.starts_with(folder)) {
+                    continue;
+                }
+                panel.marked.retain(|path| !committed.contains(path));
+                let preferred = panel.selected_entry().and_then(|entry| entry.path.clone())
+                    .filter(|path| !committed.contains(path));
+                if let Err(error) = self.refresh_panel_after_mutation(index, preferred) {
+                    self.report_error(error);
+                }
+            }
         }
-        self.active_panel = destination_panel_index;
-        self.focus_panel(destination_panel_index, false);
-        self.notify_non_interrupting(format!(
-            "{}, {}",
-            if move_mode {
-                "przenoszenie ukończone"
-            } else {
-                "kopiowanie ukończone"
-            },
-            counts_description(counts)
-        ));
+        if let Some(destination_panel_index) = destination_panel_index {
+            let focus_target = partial_destination.or_else(|| local_moves.first()
+                .and_then(|(_, destination)| destination.file_name()).map(|name| destination_dir.join(name)))
+                .or_else(|| targets.iter()
+                .filter(|path| committed.contains(*path))
+                .find_map(|target| target.file_name().map(|name| destination_dir.join(name))));
+            if !reloaded[destination_panel_index]
+                && let Err(error) = self.refresh_panel_after_mutation(destination_panel_index, focus_target)
+            {
+                self.report_error(error);
+            }
+            self.focus_panel(destination_panel_index, false);
+        }
+        if finished {
+            self.remember_transfer_directory(&destination_dir, destination_remote.as_ref());
+        }
+        committed
     }
 
     unsafe fn refresh_favorite_panels(&mut self) {
@@ -5799,68 +7365,7 @@ impl AppState {
         }
     }
 
-    unsafe fn add_to_favorites(&mut self, panel_index: usize) {
-        if self.remote_location_for_panel(panel_index).is_some() {
-            self.notify("ulubione działają tylko dla lokalnych elementów");
-            return;
-        }
-        let targets = match self.current_targets(panel_index) {
-            Ok(targets) => targets,
-            Err(message) => {
-                self.notify(message);
-                return;
-            }
-        };
-
-        let mut added_directories = 0usize;
-        let mut added_files = 0usize;
-        for target in targets {
-            let metadata = match fs::symlink_metadata(&target) {
-                Ok(metadata) => metadata,
-                Err(_) => continue,
-            };
-            if metadata.is_dir() {
-                if !self.settings.favorite_directories.contains(&target) {
-                    self.settings.favorite_directories.push(target);
-                    added_directories += 1;
-                }
-            } else if metadata.is_file() || metadata.file_type().is_symlink() {
-                if !self.settings.favorite_files.contains(&target) {
-                    self.settings.favorite_files.push(target);
-                    added_files += 1;
-                }
-            }
-        }
-
-        self.settings
-            .favorite_directories
-            .sort_by_key(|path| path.to_string_lossy().to_lowercase());
-        self.settings
-            .favorite_files
-            .sort_by_key(|path| path.to_string_lossy().to_lowercase());
-
-        self.save_settings_or_report();
-        self.refresh_favorite_panels();
-
-        let summary = match (added_directories, added_files) {
-            (0, 0) => "element już jest w ulubionych".to_string(),
-            (directories, 0) => {
-                format!(
-                    "dodano do ulubionych {}",
-                    pluralized_directories(directories)
-                )
-            }
-            (0, files) => format!("dodano do ulubionych {}", pluralized_files(files)),
-            (directories, files) => format!(
-                "dodano do ulubionych {}, {}",
-                pluralized_directories(directories),
-                pluralized_files(files)
-            ),
-        };
-        self.notify(summary);
-    }
-
-    unsafe fn add_network_resource(&mut self, resource: NetworkResource) {
+    unsafe fn add_network_resource(&mut self, mut resource: NetworkResource) {
         let key = resource.stable_key();
         if self
             .settings
@@ -5871,6 +7376,7 @@ impl AppState {
             self.notify("połączenie sieciowe już istnieje");
             return;
         }
+        resource.ensure_profile_id();
         self.settings.network_resources.push(resource.clone());
         self.settings.network_resources.sort_by(|left, right| {
             left.effective_display_name()
@@ -6375,9 +7881,9 @@ impl AppState {
             return;
         };
         let old_key = existing.stable_key();
-        self.notify("edytuj połączenie sieciowe");
+        self.set_status(EDIT_NETWORK_CONNECTION_LABEL);
         let Some(updated) =
-            show_network_connection_dialog(self.hwnd, Some(existing.clone()), Some(&self.nvda))
+            show_network_connection_dialog(self.hwnd, EDIT_NETWORK_CONNECTION_LABEL, Some(existing.clone()))
         else {
             self.notify("anulowano");
             return;
@@ -6447,12 +7953,8 @@ impl AppState {
     }
 
     unsafe fn show_network_resource_dialog(&mut self, initial: Option<NetworkResource>) {
-        self.notify(if initial.is_some() {
-            "edytuj połączenie sieciowe"
-        } else {
-            "dodaj połączenie sieciowe"
-        });
-        if let Some(resource) = show_network_connection_dialog(self.hwnd, initial, Some(&self.nvda))
+        self.set_status(ADD_NETWORK_CONNECTION_LABEL);
+        if let Some(resource) = show_network_connection_dialog(self.hwnd, ADD_NETWORK_CONNECTION_LABEL, initial)
         {
             self.add_network_resource(resource);
         } else {
@@ -6603,7 +8105,10 @@ impl AppState {
         path: PathBuf,
         entry_name: String,
     ) {
-        let mut remote = remote;
+        if remote_edit::supports(&remote.resource, &path) {
+            self.open_webdav_edit(remote.resource, path);
+            return;
+        }
         if let Some(stream_target) = remote_media_stream_target(&remote.resource, &path) {
             match open_with_system_target(&stream_target) {
                 Ok(()) => {
@@ -6613,13 +8118,40 @@ impl AppState {
                 Err(_) => {}
             }
         }
+        let Some(copy) = self.prepare_remote_application_copy(remote, &path, None) else {
+            return;
+        };
+        match open_with_system(&copy) {
+            Ok(()) => self.notify_non_interrupting(format!("otwieram {entry_name}")),
+            Err(error) => self.report_error(error),
+        }
+    }
 
+    unsafe fn prepare_remote_application_copy(
+        &mut self,
+        mut remote: RemoteLocation,
+        path: &Path,
+        destination: Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        let entry_name = display_name(path);
+        let target = match destination.map_or_else(
+            || unique_temp_file_path(
+                "AmigaFmNativeRemote",
+                &format!("{}_{}", remote.resource.effective_display_name(), entry_name),
+            ),
+            Ok,
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                self.report_error(error);
+                return None;
+            }
+        };
         loop {
-            let worker_entry_name = entry_name.clone();
-            let shared_path = Arc::new(Mutex::new(None::<PathBuf>));
-            let worker_path = shared_path.clone();
             let remote_for_worker = remote.clone();
-            let path_for_worker = path.clone();
+            let path_for_worker = path.to_path_buf();
+            let target_for_worker = target.clone();
+            let worker_entry_name = entry_name.clone();
             let initial_lines = vec![
                 "Operacja: pobieranie".to_string(),
                 "Przygotowanie pobierania pliku.".to_string(),
@@ -6634,25 +8166,27 @@ impl AppState {
                 ProgressDialogOptions {
                     auto_close_on_success: true,
                     auto_close_on_retryable_error: true,
+                    ..ProgressDialogOptions::default()
                 },
                 move |progress_hwnd, sender, cancel_flag, conflict_receiver| {
                     let mut progress = ProgressReporter::new(
                         sender,
                         progress_hwnd,
-                        cancel_flag,
+                        cancel_flag.clone(),
                         "pobieranie",
                         ItemCounts::default(),
                         conflict_receiver,
                     );
-                    match download_remote_file_to_temp_with_progress(
-                        &remote_for_worker,
-                        &path_for_worker,
-                        &mut progress,
-                    ) {
-                        Ok(local_path) => {
-                            if let Ok(mut shared) = worker_path.lock() {
-                                *shared = Some(local_path);
-                            }
+                    let result = transfer_io::stage_converted_file(
+                        &target_for_worker, false, &cancel_flag, |staged| {
+                            download_remote_application_payload(
+                                &remote_for_worker, &path_for_worker, staged,
+                                &target_for_worker, &cancel_flag, &mut progress,
+                            )
+                        },
+                    );
+                    match result {
+                        Ok(_) => {
                             progress.finish(
                                 "Pobieranie ukończone.",
                                 format!("pobrano {}", worker_entry_name),
@@ -6679,26 +8213,15 @@ impl AppState {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     self.report_error(error);
-                    return;
+                    return None;
                 }
             };
 
             match outcome {
-                WorkerOutcome::Success => {
-                    let local_copy = shared_path.lock().ok().and_then(|path| path.clone());
-                    let Some(local_copy) = local_copy else {
-                        self.report_error("nie udało się przygotować pliku tymczasowego");
-                        return;
-                    };
-                    match open_with_system(&local_copy) {
-                        Ok(()) => self.notify_non_interrupting(format!("otwieram {}", entry_name)),
-                        Err(error) => self.report_error(error),
-                    }
-                    return;
-                }
+                WorkerOutcome::Success => return Some(target),
                 WorkerOutcome::Canceled => {
                     self.notify("anulowano");
-                    return;
+                    return None;
                 }
                 WorkerOutcome::Error(message)
                     if is_sftp_retry_message(&message)
@@ -6709,95 +8232,158 @@ impl AppState {
                         continue;
                     }
                     self.notify("anulowano");
-                    return;
+                    return None;
                 }
                 WorkerOutcome::Error(message) => {
                     self.report_error(message);
-                    return;
+                    return None;
                 }
             }
         }
     }
 
-    unsafe fn open_archive_file_in_background(
+    unsafe fn open_webdav_edit(&mut self, resource: NetworkResource, path: PathBuf) {
+        let name = display_name(&path);
+        if let Some(Err(error)) = self.open_webdav_edit_with(resource, path, open_with_system) {
+            self.report_error(format!("Nie można otworzyć kopii roboczej pliku {name}. {error}"));
+        }
+    }
+
+    unsafe fn open_webdav_edit_with(
         &mut self,
-        archive: ArchiveLocation,
-        inner_path: PathBuf,
-        entry_name: String,
-    ) {
-        let temp_dir = match unique_temp_file_path("AmigaFmNativeArchive", "open") {
-            Ok(path) => path,
+        resource: NetworkResource,
+        path: PathBuf,
+        launch: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Option<io::Result<()>> {
+        let key = match remote_edit::key(&resource, &path) {
+            Ok(key) => key,
             Err(error) => {
                 self.report_error(error);
-                return;
+                return None;
             }
         };
-        let opened_path = temp_dir.join(&inner_path);
-        let worker_archive = archive.archive_path.clone();
-        let worker_inner = inner_path.clone();
-        let worker_temp = temp_dir.clone();
-        let worker_entry_name = entry_name.clone();
-        let outcome = match run_progress_dialog(
+        if let Some(copy) = self.remote_edits.local_copy(&key) {
+            if !transfer_io::LocalPathState::regular_file(copy).is_ok_and(|state| state.is_some()) {
+                self.notify("Kopia robocza dokumentu WebDAV jest niedostępna");
+                return None;
+            }
+            return Some(launch(copy));
+        }
+
+        let result = Arc::new(Mutex::new(None));
+        let worker_result = result.clone();
+        let worker_key = key.clone();
+        let outcome = run_progress_dialog(
             self.hwnd,
-            "Otwieranie pliku z archiwum",
-            vec![
-                "Operacja: wypakowanie tymczasowe".to_string(),
-                format!("Archiwum: {}", worker_archive.display()),
-                format!("Element: {}", archive_inner_to_7z_arg(&worker_inner)),
-            ],
+            "Otwieranie dokumentu WebDAV",
+            vec![format!("Przygotowywanie kopii roboczej pliku {}.", display_name(&path))],
             Some(&self.nvda),
             ProgressDialogOptions {
                 auto_close_on_success: true,
-                auto_close_on_retryable_error: false,
+                ..ProgressDialogOptions::default()
             },
-            move |progress_hwnd, sender, cancel_flag, _conflict_receiver| {
-                if cancel_flag.load(Ordering::Relaxed) {
-                    let _ = sender.send(ProgressEvent::Finished {
-                        lines: vec!["Otwieranie anulowane.".to_string()],
-                        speech: "anulowano".to_string(),
-                        outcome: WorkerOutcome::Canceled,
-                    });
-                    unsafe {
-                        PostMessageW(progress_hwnd, WM_PROGRESS_EVENT, 0, 0);
+            move |hwnd, sender, cancel, conflict| {
+                let mut progress = ProgressReporter::new(
+                    sender, hwnd, cancel, "otwieranie dokumentu WebDAV", ItemCounts::default(), conflict,
+                );
+                let prepared = remote_edit::prepare(resource, &path, &worker_key, &mut progress);
+                if progress.is_canceled() {
+                    progress.finish("Anulowano.", "anulowano".to_owned(), WorkerOutcome::Canceled);
+                } else {
+                    match prepared {
+                        Ok(edit) => {
+                            *worker_result.lock().expect("working copy result") = Some(edit);
+                            progress.finish(
+                                "Kopia robocza jest gotowa.", "kopia robocza jest gotowa".to_owned(),
+                                WorkerOutcome::Success,
+                            );
+                        }
+                        Err(error) => {
+                            let message = error.to_string();
+                            progress.finish(&message, message.clone(), WorkerOutcome::Error(message.clone()));
+                        }
                     }
-                    return;
-                }
-                let result =
-                    extract_archive_items_to_dir(&worker_archive, &[worker_inner], &worker_temp);
-                match result {
-                    Ok(()) => {
-                        let _ = sender.send(ProgressEvent::Finished {
-                            lines: vec!["Plik wypakowany tymczasowo.".to_string()],
-                            speech: format!("otwieram {}", worker_entry_name),
-                            outcome: WorkerOutcome::Success,
-                        });
-                    }
-                    Err(error) => {
-                        let _ = sender.send(ProgressEvent::Finished {
-                            lines: vec![format!("Błąd: {error}")],
-                            speech: format!("otwieranie zakończone błędem: {error}"),
-                            outcome: WorkerOutcome::Error(error.to_string()),
-                        });
-                    }
-                }
-                unsafe {
-                    PostMessageW(progress_hwnd, WM_PROGRESS_EVENT, 0, 0);
                 }
             },
-        ) {
-            Ok(outcome) => outcome,
+        );
+        match outcome {
+            Ok(WorkerOutcome::Success) => {
+                let Some(edit) = result.lock().ok().and_then(|mut slot| slot.take()) else {
+                    self.report_error("Nie można otworzyć kopii roboczej");
+                    return None;
+                };
+                if let Err(error) = launch(&edit.document) {
+                    return Some(Err(error));
+                }
+                let document = edit.document.clone();
+                if let Err(error) = self.remote_edits.start(key, edit, self.hwnd as usize, WM_REMOTE_EDIT_EVENT) {
+                    self.report_error(format!(
+                        "Zmiany pozostaną w kopii roboczej {}. {error}",
+                        document.display()
+                    ));
+                }
+                return Some(Ok(()));
+            }
+            Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
+            Ok(WorkerOutcome::Error(message)) => self.report_error(message),
+            Err(error) => self.report_error(error),
+        }
+        None
+    }
+
+    unsafe fn prepare_archive_copy(
+        &mut self,
+        archive: &Path,
+        item: &Path,
+        size: Option<u64>,
+        destination: Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        let name = archive_entry_name(item);
+        if let Err(message) = file_apps::validate_filename(&name) {
+            self.notify(message);
+            return None;
+        }
+        let (target, temporary_dir) = match destination {
+            Some(target) => (target, None),
+            None => match unique_temp_file_path("AmigaFmNativeArchive", "open") {
+                Ok(folder) => (folder.join(&name), Some(folder)),
+                Err(error) => {
+                    self.report_error(error);
+                    return None;
+                }
+            },
+        };
+        let worker_archive = archive.to_path_buf();
+        let worker_item = item.to_path_buf();
+        let worker_target = target.clone();
+        let result = run_simple_worker_dialog(
+            self.hwnd,
+            "Wypakowywanie kopii z archiwum",
+            vec![format!("Archiwum: {}", archive.display()), format!("Plik: {name}")],
+            Some(&self.nvda),
+            move |cancel| {
+                if let Some(folder) = &temporary_dir {
+                    fs::create_dir(folder)?;
+                }
+                let result = extract_archive_copy(&worker_archive, &worker_item, size, &worker_target, cancel);
+                if result.is_err() && let Some(folder) = temporary_dir {
+                    let _ = fs::remove_dir(folder);
+                }
+                result
+            },
+            None,
+        );
+        match result {
+            Ok(WorkerOutcome::Success) => Some(target),
+            Ok(WorkerOutcome::Canceled) => None,
+            Ok(WorkerOutcome::Error(message)) => {
+                self.report_error(message);
+                None
+            }
             Err(error) => {
                 self.report_error(error);
-                return;
+                None
             }
-        };
-        match outcome {
-            WorkerOutcome::Success => match open_with_system(&opened_path) {
-                Ok(()) => self.notify_non_interrupting(format!("otwieram {}", entry_name)),
-                Err(error) => self.report_error(error),
-            },
-            WorkerOutcome::Canceled => self.notify("anulowano"),
-            WorkerOutcome::Error(message) => self.report_error(message),
         }
     }
 
@@ -6834,17 +8420,23 @@ impl AppState {
                 }
             }
         }
-        let accepted = show_operation_prompt(
-            self.hwnd,
-            "Wypakowywanie",
-            vec![
-                format!("Archiwa: {}", pluralized_elements(jobs.len())),
-                format!("Cel: {}", destination.display()),
-                format!("Obiekty: {}", counts_description(counts)),
-                format!("Rozmiar: {}", format_bytes(counts.bytes)),
-            ],
-            Some(&self.nvda),
-        );
+        let lines = vec![
+            format!("Archiwa: {}", pluralized_elements(jobs.len())),
+            format!("Cel: {}", destination.display()),
+            format!("Obiekty: {}", counts_description(counts)),
+            format!("Rozmiar: {}", format_bytes(counts.bytes)),
+        ];
+        let accepted = if matches!(mode, ExtractMode::OtherPanel) {
+            let targets = jobs.iter().flat_map(|job| job.items.iter().cloned()).collect::<Vec<_>>();
+            show_transfer_prompt(
+                self.hwnd,
+                &transfer_confirmation(false, &targets, &destination.display().to_string()),
+                lines,
+                Some(&self.nvda),
+            )
+        } else {
+            show_operation_prompt(self.hwnd, "Wypakowywanie", lines, Some(&self.nvda))
+        };
         if !accepted {
             self.notify("anulowano");
             return;
@@ -6859,30 +8451,30 @@ impl AppState {
             counts,
             Duration::default(),
         );
+        let (tally_sender, tally_receiver) = mpsc::channel();
         let outcome = match run_progress_dialog(
             self.hwnd,
             "Wypakowywanie",
             initial_lines,
             Some(&self.nvda),
             ProgressDialogOptions::default(),
-            move |progress_hwnd, sender, cancel_flag, _conflict_receiver| {
+            move |progress_hwnd, sender, cancel_flag, conflict_receiver| {
                 let mut progress = ProgressReporter::new(
                     sender,
                     progress_hwnd,
                     cancel_flag,
                     "wypakowywanie",
                     counts,
-                    _conflict_receiver,
+                    conflict_receiver,
                 );
                 let mut processed = ItemCounts::default();
-                for (job, summary) in job_summaries {
+                let mut tally = transfer_io::ExtractionTally::default();
+                let result = job_summaries.into_iter().try_for_each(|(job, summary)| {
                     if progress.is_canceled() {
-                        progress.finish(
-                            "Wypakowywanie anulowane.",
-                            "anulowano".to_string(),
-                            WorkerOutcome::Canceled,
-                        );
-                        return;
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "Anulowano wypakowywanie",
+                        ));
                     }
                     progress.set_processed(
                         processed,
@@ -6890,29 +8482,13 @@ impl AppState {
                         Some(&job.archive_path),
                         Some(&job.destination),
                     );
-                    if let Err(error) = extract_archive_items_to_dir_progress(
-                        &job.archive_path,
-                        &job.items,
-                        &job.destination,
+                    extract_archive_items_to_dir_progress(
+                        &job,
                         processed,
                         summary,
                         &mut progress,
-                    ) {
-                        if is_canceled_io_error(&error) {
-                            progress.finish(
-                                "Wypakowywanie anulowane.",
-                                "anulowano".to_string(),
-                                WorkerOutcome::Canceled,
-                            );
-                        } else {
-                            progress.finish(
-                                &format!("Błąd: {error}"),
-                                format!("wypakowywanie zakończone błędem: {error}"),
-                                WorkerOutcome::Error(error.to_string()),
-                            );
-                        }
-                        return;
-                    }
+                        &mut tally,
+                    )?;
                     processed.add(summary);
                     progress.set_processed(
                         processed,
@@ -6920,13 +8496,27 @@ impl AppState {
                         Some(&job.archive_path),
                         Some(&job.destination),
                     );
-                }
-                progress.set_processed(counts, "Wypakowywanie ukończone.", None, None);
-                progress.finish(
-                    "Wypakowywanie ukończone.",
-                    "wypakowywanie ukończone".to_string(),
-                    WorkerOutcome::Success,
-                );
+                    Ok(())
+                });
+                let _ = tally_sender.send(tally);
+                let (message, outcome) = match result {
+                    Ok(()) => (
+                        archive_extraction_summary("Wypakowywanie ukończone.", tally),
+                        WorkerOutcome::Success,
+                    ),
+                    Err(error) if is_canceled_io_error(&error) => (
+                        archive_extraction_summary("Wypakowywanie anulowane.", tally),
+                        WorkerOutcome::Canceled,
+                    ),
+                    Err(error) => {
+                        let message = archive_extraction_summary(
+                            &format!("Wypakowywanie zakończyło się błędem. {error}."),
+                            tally,
+                        );
+                        (message.clone(), WorkerOutcome::Error(message))
+                    }
+                };
+                progress.finish(&message, message.trim_end_matches('.').to_owned(), outcome);
             },
         ) {
             Ok(outcome) => outcome,
@@ -6935,16 +8525,23 @@ impl AppState {
                 return;
             }
         };
-        match outcome {
-            WorkerOutcome::Success => {
-                self.notify_non_interrupting("wypakowywanie ukończone".to_string());
-                if let Some(index) = (0..2).find(|index| {
-                    self.panels[*index].current_dir() == Some(focus_destination.as_path())
-                }) {
-                    let _ = self.refresh_and_keep(index, None);
+        let tally = tally_receiver.try_recv().unwrap_or_default();
+        if tally.saved > 0 {
+            for index in 0..self.panels.len() {
+                if self.panels[index].current_dir() == Some(focus_destination.as_path()) {
+                    let _ = self.refresh_panel_after_mutation(index, None);
                 }
             }
-            WorkerOutcome::Canceled => self.notify("anulowano"),
+        }
+        match outcome {
+            WorkerOutcome::Success => self.notify_non_interrupting(archive_extraction_summary(
+                "Wypakowywanie ukończone.",
+                tally,
+            )),
+            WorkerOutcome::Canceled => self.notify(archive_extraction_summary(
+                "Wypakowywanie anulowane.",
+                tally,
+            )),
             WorkerOutcome::Error(message) => self.report_error(message),
         }
     }
@@ -7036,8 +8633,13 @@ impl AppState {
             return;
         };
         let default_name = default_archive_name(&targets);
-        let Some(options) = show_archive_create_dialog(self.hwnd, &default_name, Some(&self.nvda))
-        else {
+        let single_file_source = matches!(targets.as_slice(), [path] if path.is_file());
+        let Some(options) = show_archive_create_dialog(
+            self.hwnd,
+            &default_name,
+            single_file_source,
+            Some(&self.nvda),
+        ) else {
             self.notify("anulowano");
             return;
         };
@@ -7181,19 +8783,42 @@ impl AppState {
             self.notify("panel musi wskazywać lokalny katalog");
             return;
         };
-        let default_name = joined_archive_default_name(&targets[0]);
-        let Some(name) = show_input_dialog(
-            self.hwnd,
-            "Połącz podzielone archiwum",
-            "Nazwa pliku wynikowego:",
-            &default_name,
-            Some(&self.nvda),
-        ) else {
-            self.notify("anulowano");
-            return;
+        let mut initial_name = joined_archive_default_name(&targets[0]);
+        let output = loop {
+            let Some(name) = show_input_dialog_with_labels(
+                self.hwnd,
+                InputDialogLabels {
+                    title: JOIN_SPLIT_ARCHIVE_LABEL,
+                    field: "Nazwa pliku wynikowego:",
+                    instructions: Some("Wpisz wolną nazwę dla połączonego archiwum."),
+                    accept: "&Połącz",
+                    cancel: "&Anuluj",
+                },
+                &initial_name,
+                Some(&self.nvda),
+            ) else {
+                self.notify("anulowano");
+                return;
+            };
+            let output = base_dir.join(name.trim());
+            match transfer_io::path_exists(&output) {
+                Ok(false) => break output,
+                Ok(true) => show_info_prompt(
+                    self.hwnd,
+                    "Zajęta nazwa archiwum",
+                    vec![
+                        "Plik wynikowy już istnieje. Wybierz inną nazwę.".to_string(),
+                        output.display().to_string(),
+                    ],
+                    Some(&self.nvda),
+                ),
+                Err(error) => {
+                    self.report_error(error);
+                    return;
+                }
+            }
+            initial_name = name;
         };
-        let output = base_dir.join(name.trim());
-        let worker_targets = targets.clone();
         let worker_output = output.clone();
         let outcome = run_simple_worker_dialog(
             self.hwnd,
@@ -7203,8 +8828,8 @@ impl AppState {
                 format!("Plik wynikowy: {}", output.display()),
             ],
             Some(&self.nvda),
-            move || join_split_files(&worker_targets, &worker_output),
-            "łączenie archiwum ukończone",
+            move |cancel| join_split_files(&targets, &worker_output, cancel),
+            Some("łączenie archiwum ukończone"),
         );
         match outcome {
             Ok(WorkerOutcome::Success) => {
@@ -7215,6 +8840,84 @@ impl AppState {
             Ok(WorkerOutcome::Error(message)) => self.report_error(message),
             Err(error) => self.report_error(error),
         }
+    }
+
+    unsafe fn choose_checksum_output(
+        &self,
+        mut output: PathBuf,
+        targets: &[PathBuf],
+    ) -> io::Result<Option<(PathBuf, Option<transfer_io::LocalPathState>)>> {
+        while transfer_io::path_exists(&output)? {
+            let existing = transfer_io::LocalPathState::regular_file(&output)?;
+            let allow_replace = existing.is_some()
+                && matches!(checksum_output_in_sources(&output, targets), Ok(false));
+            let mut lines = vec!["Plik sum kontrolnych już istnieje.".to_string(), output.display().to_string()];
+            let mut buttons = vec![DialogButton {
+                id: ID_DIALOG_KEEP_BOTH,
+                label: "Zapisz pod &inną nazwą",
+                is_default: false,
+            }];
+            if allow_replace {
+                buttons.push(DialogButton {
+                    id: ID_DIALOG_REPLACE,
+                    label: "&Zastąp",
+                    is_default: false,
+                });
+            } else {
+                lines.push("Wybierz inną nazwę, aby zachować istniejącą pozycję lub dane wejściowe.".to_string());
+            }
+            buttons.push(DialogButton {
+                id: ID_DIALOG_CANCEL,
+                label: "&Anuluj",
+                is_default: true,
+            });
+            match show_choice_prompt(
+                self.hwnd,
+                "Zajęta nazwa pliku sum kontrolnych",
+                lines,
+                buttons,
+                Some(&self.nvda),
+            ) {
+                ID_DIALOG_REPLACE => return Ok(Some((output, existing))),
+                ID_DIALOG_KEEP_BOTH => {}
+                _ => return Ok(None),
+            }
+
+            let mut name = format!("{} (2).sha256", output.file_stem().unwrap_or_default().to_string_lossy());
+            loop {
+                let Some(input) = show_input_dialog_with_labels(
+                    self.hwnd,
+                    InputDialogLabels {
+                        title: CHECKSUM_CREATE_LABEL,
+                        field: "Nazwa pliku sum kontrolnych:",
+                        instructions: Some("Wpisz nazwę pliku w tym samym folderze. Rozszerzenie SHA-256 zostanie dodane w razie potrzeby."),
+                        accept: "&Zapisz",
+                        cancel: "&Anuluj",
+                    },
+                    &name,
+                    Some(&self.nvda),
+                ) else {
+                    return Ok(None);
+                };
+                name = input;
+                match file_apps::validate_filename(&name) {
+                    Ok(()) => {
+                        output.set_file_name(&name);
+                        if !is_sha256_checksum_path(&output) {
+                            output.set_file_name(format!("{name}.sha256"));
+                        }
+                        break;
+                    }
+                    Err(reason) => show_info_prompt(
+                        self.hwnd,
+                        "Sprawdź nazwę pliku sum kontrolnych",
+                        vec![reason.to_string()],
+                        Some(&self.nvda),
+                    ),
+                }
+            }
+        }
+        Ok(Some((output, None)))
     }
 
     unsafe fn create_checksum_for_selection(&mut self, panel_index: usize) {
@@ -7236,8 +8939,18 @@ impl AppState {
             self.notify("panel musi wskazywać lokalny katalog");
             return;
         };
-        let output = checksum_output_path(&base_dir, &targets);
-        let worker_targets = targets.clone();
+        let default_output = checksum_output_path(&base_dir, &targets);
+        let (output, replace) = match self.choose_checksum_output(default_output, &targets) {
+            Ok(Some(choice)) => choice,
+            Ok(None) => {
+                self.notify("anulowano");
+                return;
+            }
+            Err(error) => {
+                self.report_error(error);
+                return;
+            }
+        };
         let worker_output = output.clone();
         let outcome = run_simple_worker_dialog(
             self.hwnd,
@@ -7247,8 +8960,8 @@ impl AppState {
                 format!("Plik: {}", output.display()),
             ],
             Some(&self.nvda),
-            move || create_sha256_file(&worker_targets, &worker_output),
-            "Suma kontrolna została utworzona",
+            move |cancel| create_sha256_file(&targets, &worker_output, replace, cancel),
+            Some("Suma kontrolna została utworzona"),
         );
         match outcome {
             Ok(WorkerOutcome::Success) => {
@@ -7294,14 +9007,14 @@ impl AppState {
                 format!("Plik: {}", checksum_file.display()),
             ],
             Some(&self.nvda),
-            move || {
+            move |_| {
                 let report = verify_sha256_file(&worker_file)?;
                 if let Ok(mut slot) = worker_report.lock() {
                     *slot = Some(report);
                 }
                 Ok(())
             },
-            "Suma kontrolna jest poprawna",
+            Some("Suma kontrolna jest poprawna"),
         );
         match outcome {
             Ok(WorkerOutcome::Success) => {
@@ -7371,7 +9084,6 @@ impl AppState {
                 "Właściciel i grupa są opcjonalne.".to_string(),
                 format!("Elementy: {}", summarize_targets(&targets)),
             ],
-            Some(&self.nvda),
         ) {
             Some(change) => change,
             None => {
@@ -7407,6 +9119,7 @@ impl AppState {
                 ProgressDialogOptions {
                     auto_close_on_success: true,
                     auto_close_on_retryable_error: true,
+                    ..ProgressDialogOptions::default()
                 },
                 move |progress_hwnd, sender, cancel_flag, conflict_receiver| {
                     let mut progress = ProgressReporter::new(
@@ -7491,29 +9204,52 @@ impl AppState {
         }
     }
 
-    unsafe fn show_shell_context_for_selected(&mut self, panel_index: usize) {
-        if self.remote_location_for_panel(panel_index).is_some() {
-            self.notify("menu kontekstowe Windows działa tylko dla lokalnych elementów");
-            return;
-        }
-        match self.current_targets(panel_index) {
-            Ok(targets) => match show_shell_context_menu(
-                self.hwnd,
-                self.panels[panel_index].list_hwnd,
-                &targets,
-            ) {
-                Ok(()) => {
-                    let _ = self.refresh_all();
-                    self.focus_panel(panel_index, false);
-                    self.notify("menu kontekstowe Windows");
+    unsafe fn show_shell_context_for_selected(&mut self, panel_index: usize, mut mode: ShellMenuMode) {
+        if let Some(targets) = self.system_context_targets(panel_index) {
+            loop {
+                match show_shell_context_menu(self.hwnd, self.panels[panel_index].list_hwnd, &targets, mode) {
+                    Ok(ShellMenuSelection::NoLinks(provider)) => {
+                        self.notify_non_interrupting("Otwieram pełne polecenia dostawcy dostępne w klasycznym menu Windows.");
+                        mode = ShellMenuMode::Provider(provider);
+                        continue;
+                    }
+                    Ok(ShellMenuSelection::ProviderMenu(provider)) => {
+                        mode = ShellMenuMode::Provider(provider);
+                        continue;
+                    }
+                    Ok(ShellMenuSelection::Rename) => {
+                        if let [target] = targets.as_slice() {
+                            self.rename_local_path(panel_index, target, &display_name(target));
+                        } else {
+                            self.notify("Wskaż jeden plik lub folder do zmiany nazwy");
+                        }
+                    }
+                    Ok(ShellMenuSelection::Invoked) if matches!(mode, ShellMenuMode::Links(_)) => {
+                        if GetForegroundWindow() == self.hwnd {
+                            self.focus_panel(panel_index, false);
+                        }
+                        return;
+                    }
+                    Ok(ShellMenuSelection::Invoked) => {
+                        let _ = self.refresh_all();
+                    }
+                    Ok(ShellMenuSelection::Canceled) => {}
+                    Err(error) => {
+                        self.report_error(error);
+                        return;
+                    }
                 }
-                Err(error) => self.report_error(error),
-            },
-            Err(message) => self.notify(message),
+                self.focus_panel(panel_index, false);
+                return;
+            }
         }
     }
 
     unsafe fn rename_selected(&mut self, panel_index: usize) {
+        if let PanelLocation::Archive(archive) = self.panels[panel_index].location.clone() {
+            self.rename_in_archive(panel_index, archive);
+            return;
+        }
         if let Some(remote) = self.remote_location_for_panel(panel_index) {
             self.rename_selected_remote(panel_index, &remote);
             return;
@@ -7529,81 +9265,107 @@ impl AppState {
         let Some(target) = entry.path else {
             return;
         };
+        self.rename_local_path(panel_index, &target, &entry.name);
+    }
 
-        let Some(new_name) = ({
-            self.notify("zmień nazwę, pole edycji");
-            show_input_dialog(
-                self.hwnd,
-                "Zmień nazwę",
-                "Nowa nazwa:",
-                &entry.name,
-                Some(&self.nvda),
-            )
-        }) else {
+    unsafe fn rename_local_path(&mut self, panel_index: usize, target: &Path, name: &str) {
+        let Some(destination) = self.rename_path_with_dialog(target, name, None) else { return; };
+        if self.follow_panel_rename(panel_index, target, &destination) {
+            self.notify_non_interrupting(format!("zmieniono nazwę na {}", display_name(&destination)));
+        }
+    }
+
+    unsafe fn follow_panel_rename(&mut self, panel_index: usize, target: &Path, destination: &Path) -> bool {
+        if self.panels[panel_index].marked.remove(target) {
+            self.panels[panel_index].marked.insert(destination.to_path_buf());
+        }
+        if let Err(error) = self.refresh_and_keep(panel_index, Some(destination)) {
+            self.report_error(error);
+            return false;
+        }
+        true
+    }
+
+    unsafe fn rename_path_with_dialog(
+        &mut self, target: &Path, name: &str, expected: Option<&transfer_io::LocalPathState>,
+    ) -> Option<PathBuf> {
+        let Some(new_name) = show_input_dialog_with_labels(
+            self.hwnd, RENAME_DIALOG, name, Some(&self.nvda),
+        ) else {
             self.notify("anulowano");
-            return;
+            return None;
         };
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
             self.notify("nazwa nie może być pusta");
-            return;
+            return None;
+        }
+        if let Err(message) = file_apps::validate_filename(trimmed) {
+            self.report_error(message);
+            return None;
         }
 
         let Some(parent) = target.parent() else {
             self.notify("nie można zmienić nazwy");
-            return;
+            return None;
         };
         let destination = parent.join(trimmed);
-        match fs::rename(&target, &destination) {
-            Ok(()) => {
-                if self.panels[panel_index].marked.remove(&target) {
-                    self.panels[panel_index].marked.insert(destination.clone());
-                }
-                if let Err(error) = self.refresh_and_keep(panel_index, Some(destination.as_path()))
-                {
-                    self.report_error(error);
-                } else {
-                    self.notify_non_interrupting(format!(
-                        "zmieniono nazwę na {}",
-                        display_name(&destination)
-                    ));
-                }
+        if target == destination {
+            self.notify("Nazwa pozostała bez zmian");
+            return None;
+        }
+        let verify = |app: &mut Self| {
+            if expected.is_some_and(|expected| transfer_io::LocalPathState::read(target).as_ref().ok() != Some(expected)) {
+                app.notify("Plik źródłowy został zmieniony lub zniknął. Odśwież wyniki i spróbuj ponownie.");
+                return false;
             }
+            true
+        };
+        if !verify(self) {
+            return None;
+        }
+        let undo_origin = file_undo::Origin::capture(target, ItemCounts::default());
+        let result = match transfer_io::rename_new(target, &destination) {
             Err(error) if is_permission_denied_error(&error) => {
                 if !self.confirm_elevated_operation(
                     "zmiana nazwy",
                     vec![
-                        format!("Element: {}", display_name(&target)),
+                        format!("Element: {}", display_name(target)),
                         format!("Nowa nazwa: {}", display_name(&destination)),
                     ],
                 ) {
                     self.notify("anulowano");
-                    return;
+                    return None;
                 }
-                match run_elevated_local_operation(ElevatedLocalOperation::Rename {
-                    source: target.clone(),
+                if !verify(self) {
+                    return None;
+                }
+                run_elevated_local_operation(ElevatedLocalOperation::Rename {
+                    source: target.to_path_buf(),
                     destination: destination.clone(),
-                }) {
-                    Ok(()) => {
-                        if self.panels[panel_index].marked.remove(&target) {
-                            self.panels[panel_index].marked.insert(destination.clone());
-                        }
-                        if let Err(error) =
-                            self.refresh_and_keep(panel_index, Some(destination.as_path()))
-                        {
-                            self.report_error(error);
-                        } else {
-                            self.notify_non_interrupting(format!(
-                                "zmieniono nazwę na {}",
-                                display_name(&destination)
-                            ));
-                        }
-                    }
-                    Err(error) if is_uac_canceled_error(&error) => self.notify("anulowano"),
-                    Err(error) => self.report_error(error),
-                }
+                })
             }
-            Err(error) => self.report_error(error),
+            result => result,
+        };
+        match result {
+            Ok(()) => {
+                let entry = undo_origin.and_then(|origin| origin.renamed(&destination));
+                let undoable = entry.is_some();
+                self.file_undo.record(file_undo::Kind::Rename, entry.into_iter().map(file_undo::UndoStep::Relocate).collect(), 1);
+                let mut changes = file_undo::Changes::default();
+                changes.record_move(target, &destination);
+                self.retarget_local_panels(&changes);
+                self.update_local_file_references(&[(target.to_owned(), destination.clone())], undoable);
+                Some(destination)
+            }
+            Err(error) => {
+                if is_uac_canceled_error(&error) {
+                    self.notify("anulowano");
+                } else {
+                    self.report_error(error);
+                }
+                None
+            }
         }
     }
 
@@ -7621,16 +9383,9 @@ impl AppState {
             return;
         };
 
-        let Some(new_name) = ({
-            self.notify("zmień nazwę, pole edycji");
-            show_input_dialog(
-                self.hwnd,
-                "Zmień nazwę",
-                "Nowa nazwa:",
-                &entry.name,
-                Some(&self.nvda),
-            )
-        }) else {
+        let Some(new_name) = show_input_dialog_with_labels(
+            self.hwnd, RENAME_DIALOG, &entry.name, Some(&self.nvda),
+        ) else {
             self.notify("anulowano");
             return;
         };
@@ -7639,11 +9394,23 @@ impl AppState {
             self.notify("nazwa nie może być pusta");
             return;
         }
+        if matches!(trimmed, "." | "..") || trimmed.contains(['/', '\\', '\0']) {
+            self.notify("podaj nazwę pozycji bez ścieżki");
+            return;
+        }
         let Some(parent) = target.parent() else {
             self.notify("nie można zmienić nazwy");
             return;
         };
         let destination = parent.join(trimmed);
+        if target == destination {
+            self.notify("Nazwa pozostała bez zmian");
+            return;
+        }
+        if remote.resource.protocol == NetworkProtocol::WebDav && entry.kind == EntryKind::File {
+            self.rename_webdav_file(&remote.resource, &target, &destination);
+            return;
+        }
         let mut remote = Some(remote.clone());
         let result = loop {
             let current = remote.clone().expect("remote location available");
@@ -7663,6 +9430,7 @@ impl AppState {
         };
         match result {
             Ok(()) => {
+                self.file_undo.record(file_undo::Kind::Rename, Vec::new(), 1);
                 if self.panels[panel_index].marked.remove(&target) {
                     self.panels[panel_index].marked.insert(destination.clone());
                 }
@@ -7677,13 +9445,36 @@ impl AppState {
         }
     }
 
+    unsafe fn rename_webdav_file(&mut self, server: &NetworkResource, source: &Path, destination: &Path) {
+        let relocation = Arc::new(Mutex::new(None));
+        let saved = relocation.clone();
+        let (resource, from, to) = (server.clone(), source.to_path_buf(), destination.to_path_buf());
+        let outcome = run_simple_worker_dialog(self.hwnd, "Zmiana nazwy na serwerze", vec![display_name(source)], Some(&self.nvda),
+            move |canceled| {
+                let session = HttpSession::new(resource.clone())?;
+                let receipt = file_undo::WebDavRelocation::apply(&session, &resource, &from, &to, canceled)?;
+                *saved.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = receipt;
+                Ok(())
+            }, None);
+        match outcome {
+            Ok(WorkerOutcome::Success) => {
+                let entry = relocation.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                self.file_undo.record(file_undo::Kind::Rename, entry.into_iter().collect(), 1);
+                self.refresh_webdav_after_rename(server, source, destination);
+                self.notify_non_interrupting(format!("Zmieniono nazwę na {}", display_name(destination)));
+            }
+            Err(error) => self.report_error(error),
+            _ => {}
+        }
+    }
+
     unsafe fn create_folder(&mut self, panel_index: usize) {
         if let Some(remote) = self.remote_location_for_panel(panel_index) {
             self.create_folder_remote(panel_index, &remote);
             return;
         }
-        if matches!(self.panels[panel_index].location, PanelLocation::Archive(_)) {
-            self.notify("tworzenie katalogu wewnątrz archiwum będzie dodane później");
+        if let PanelLocation::Archive(archive) = &self.panels[panel_index].location {
+            self.create_folder_in_archive(panel_index, archive.clone());
             return;
         }
         let Some(base_dir) = self.panels[panel_index].current_dir_owned() else {
@@ -7691,16 +9482,9 @@ impl AppState {
             return;
         };
 
-        let Some(name) = ({
-            self.notify("nowy katalog, pole edycji");
-            show_input_dialog(
-                self.hwnd,
-                "Nowy katalog",
-                "Nazwa katalogu:",
-                "",
-                Some(&self.nvda),
-            )
-        }) else {
+        let Some(name) = show_input_dialog_with_labels(
+            self.hwnd, NEW_FOLDER_DIALOG, "", Some(&self.nvda),
+        ) else {
             self.notify("anulowano");
             return;
         };
@@ -7711,17 +9495,13 @@ impl AppState {
         }
 
         let path = base_dir.join(trimmed);
-        match fs::create_dir(&path) {
-            Ok(()) => {
-                if let Err(error) = self.refresh_and_keep(panel_index, Some(path.as_path())) {
-                    self.report_error(error);
-                } else {
-                    self.notify_non_interrupting(format!(
-                        "utworzono katalog {}",
-                        display_name(&path)
-                    ));
-                }
-            }
+        let creation = if file_apps::validate_filename(trimmed).is_ok() {
+            file_creation::create(&path, file_creation::Item::Folder)
+        } else {
+            fs::create_dir(&path).map(|()| None)
+        };
+        let undo = match creation {
+            Ok(undo) => undo,
             Err(error) if is_permission_denied_error(&error) => {
                 if !self.confirm_elevated_operation(
                     "tworzenie katalogu",
@@ -7733,22 +9513,18 @@ impl AppState {
                 match run_elevated_local_operation(ElevatedLocalOperation::CreateDir {
                     path: path.clone(),
                 }) {
-                    Ok(()) => {
-                        if let Err(error) = self.refresh_and_keep(panel_index, Some(path.as_path()))
-                        {
-                            self.report_error(error);
-                        } else {
-                            self.notify_non_interrupting(format!(
-                                "utworzono katalog {}",
-                                display_name(&path)
-                            ));
-                        }
-                    }
-                    Err(error) if is_uac_canceled_error(&error) => self.notify("anulowano"),
-                    Err(error) => self.report_error(error),
+                    Ok(()) => None,
+                    Err(error) if is_uac_canceled_error(&error) => return self.notify("anulowano"),
+                    Err(error) => return self.report_error(error),
                 }
             }
-            Err(error) => self.report_error(error),
+            Err(error) => return self.report_error(error),
+        };
+        self.file_undo.record(file_undo::Kind::CreateFolder, undo.into_iter().collect(), 1);
+        if let Err(error) = self.refresh_and_keep(panel_index, Some(&path)) {
+            self.report_error(error);
+        } else {
+            self.notify_non_interrupting(format!("utworzono katalog {}", display_name(&path)));
         }
     }
 
@@ -7758,16 +9534,9 @@ impl AppState {
             return;
         };
 
-        let Some(name) = ({
-            self.notify("nowy katalog, pole edycji");
-            show_input_dialog(
-                self.hwnd,
-                "Nowy katalog",
-                "Nazwa katalogu:",
-                "",
-                Some(&self.nvda),
-            )
-        }) else {
+        let Some(name) = show_input_dialog_with_labels(
+            self.hwnd, NEW_FOLDER_DIALOG, "", Some(&self.nvda),
+        ) else {
             self.notify("anulowano");
             return;
         };
@@ -7807,6 +9576,198 @@ impl AppState {
         }
     }
 
+    fn recycle_selection_available(&self, panel_index: usize) -> bool {
+        matches!(
+            &self.panels[panel_index].location,
+            PanelLocation::Filesystem(_)
+        ) && self
+            .current_targets(panel_index)
+            .is_ok_and(|paths| recycle_bin::available(&paths))
+    }
+
+    unsafe fn refresh_after_deletion(
+        &mut self,
+        panel_index: usize,
+        deleted: &HashSet<PathBuf>,
+    ) -> io::Result<()> {
+        let passive = 1 - panel_index;
+        let same_folder = match (&self.panels[panel_index].location, &self.panels[passive].location) {
+            (PanelLocation::Filesystem(left), PanelLocation::Filesystem(right)) => left == right,
+            (PanelLocation::Remote(left), PanelLocation::Remote(right)) => {
+                left.path == right.path && left.resource.stable_key() == right.resource.stable_key()
+            }
+            _ => false,
+        };
+        for index in [panel_index, passive].into_iter().take(if same_folder { 2 } else { 1 }) {
+            let panel = &mut self.panels[index];
+            panel.marked.retain(|path| !deleted.contains(path));
+            let surviving = |entry_index: usize| {
+                let path = panel.entries.get(entry_index)?.path.as_ref()?;
+                (!deleted.contains(path)).then_some(path)
+            };
+            let preferred = panel.filter.indices(panel.entries.len())
+                .filter(|&entry_index| entry_index >= panel.selected)
+                .find_map(surviving)
+                .or_else(|| panel.filter.indices(panel.entries.len())
+                    .take_while(|&entry_index| entry_index < panel.selected)
+                    .filter_map(surviving).last())
+                .cloned();
+            self.refresh_panel_after_mutation(index, preferred)?;
+        }
+        self.focus_panel(panel_index, false);
+        Ok(())
+    }
+
+    unsafe fn apply_permanent_deletion(&mut self, panel_index: usize, result: &PermanentDeletion) -> io::Result<()> {
+        self.file_undo.record_permanent_deletion(result.changed, result.uncertain);
+        if result.changed || result.uncertain || !result.removed.is_empty() {
+            self.refresh_after_deletion(panel_index, &result.removed)?;
+        }
+        Ok(())
+    }
+
+    unsafe fn recycle_selection(&mut self, panel_index: usize) {
+        let paths = match self.current_targets(panel_index) {
+            Ok(paths) => paths,
+            Err(message) => {
+                self.notify(message);
+                return;
+            }
+        };
+        let accepted = !self.view_options.confirm_recycle || show_operation_prompt(
+            self.hwnd,
+            "Przenieś do Kosza Windows",
+            vec![
+                "Operacja: przenoszenie do Kosza Windows".to_string(),
+                format!("Elementy: {}", summarize_targets(&paths)),
+                format!("Liczba pozycji: {}", paths.len()),
+            ],
+            Some(&self.nvda),
+        );
+        if !accepted {
+            self.notify("anulowano");
+            return;
+        }
+        if !recycle_bin::available(&paths) {
+            self.notify("Kosz Windows jest niedostępny dla tego wyboru");
+            return;
+        }
+
+        let mut totals = ItemCounts::default();
+        let entries = paths
+            .into_iter()
+            .map(|path| {
+                let directory = fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir());
+                let counts = ItemCounts {
+                    files: usize::from(!directory),
+                    directories: usize::from(directory),
+                    bytes: 0,
+                };
+                totals.add(counts);
+                (path, counts)
+            })
+            .collect::<Vec<_>>();
+        let settled = Arc::new(Mutex::new(Vec::new()));
+        let recycled = settled.clone();
+        let outcome = run_progress_dialog(
+            self.hwnd,
+            "Przenoszenie do Kosza Windows",
+            build_progress_lines(
+                "przenoszenie do Kosza",
+                "Przygotowanie operacji.",
+                None,
+                None,
+                ItemCounts::default(),
+                totals,
+                Duration::ZERO,
+            ),
+            Some(&self.nvda),
+            ProgressDialogOptions {
+                auto_close_on_success: true,
+                defer_open: !self.view_options.confirm_recycle,
+                ..Default::default()
+            },
+            move |progress_hwnd, sender, cancel_flag, conflict_receiver| {
+                let mut progress = ProgressReporter::new(
+                    sender,
+                    progress_hwnd,
+                    cancel_flag,
+                    "przenoszenie do Kosza",
+                    totals,
+                    conflict_receiver,
+                );
+                let result = (|| {
+                    let recycle = recycle_bin::RecycleBin::open().map_err(|error| {
+                        io::Error::other(format!("Nie udało się otworzyć Kosza Windows. {error}"))
+                    })?;
+                    for (path, counts) in entries {
+                        if progress.is_canceled() {
+                            return Ok(OperationResult::Canceled);
+                        }
+                        progress.update("Przenoszenie do Kosza Windows.", Some(&path), None);
+                        let origin = file_undo::Origin::capture(&path, counts);
+                        let recycled_path = recycle.recycle_with_path(&path).map_err(|error| {
+                            io::Error::other(format!(
+                                "Nie udało się przenieść {} do Kosza Windows. {error}",
+                                display_name(&path)
+                            ))
+                        })?;
+                        let undo = origin.and_then(|origin| origin.recycled(recycled_path?));
+                        progress.add_counts(counts, "Pozycja w Koszu Windows.", Some(&path), None);
+                        recycled
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push((path, undo));
+                    }
+                    Ok::<_, io::Error>(OperationResult::Done)
+                })();
+                match result {
+                    Ok(OperationResult::Canceled | OperationResult::Skipped) => progress.finish(
+                        "Przenoszenie do Kosza anulowane.",
+                        "anulowano".to_string(),
+                        WorkerOutcome::Canceled,
+                    ),
+                    Ok(OperationResult::Done) => progress.finish(
+                        "Przeniesiono do Kosza Windows.",
+                        String::new(),
+                        WorkerOutcome::Success,
+                    ),
+                    Err(error) => {
+                        let error = error.to_string();
+                        let status = format!("Przenoszenie do Kosza przerwane. {error}");
+                        let speech = if progress.processed.files > 0 || progress.processed.directories > 0 {
+                            format!("Część pozycji przeniesiono do Kosza Windows. {error}")
+                        } else {
+                            error.clone()
+                        };
+                        progress.finish(&status, speech, WorkerOutcome::Error(error));
+                    }
+                }
+            },
+        );
+        let completed = std::mem::take(&mut *settled.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let completed_count = completed.len();
+        if completed_count > 0 {
+            let (deleted, undo): (HashSet<_>, Vec<_>) = completed.into_iter().unzip();
+            self.file_undo.record(file_undo::Kind::Recycle, undo.into_iter().flatten().collect(), completed_count);
+            if let Err(error) = self.refresh_after_deletion(panel_index, &deleted) {
+                self.report_error(error);
+            }
+        }
+        match outcome {
+            Ok(WorkerOutcome::Success) => self.notify_extra_action("Przeniesiono do Kosza Windows"),
+            Ok(WorkerOutcome::Canceled) if completed_count > 0 => {
+                self.notify_non_interrupting("Anulowano. Część pozycji przeniesiono do Kosza Windows");
+            }
+            Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
+            Ok(WorkerOutcome::Error(message)) if completed_count > 0 => {
+                self.set_status(format!("Część pozycji przeniesiono do Kosza Windows. {message}"));
+            }
+            Ok(WorkerOutcome::Error(message)) => self.set_status(message),
+            Err(error) => self.report_error(error),
+        }
+    }
+
     unsafe fn delete_selected(&mut self, panel_index: usize) {
         if let Some(remote) = self.remote_location_for_panel(panel_index) {
             self.delete_selected_remote(panel_index, &remote);
@@ -7825,13 +9786,9 @@ impl AppState {
         };
 
         let mut counts = ItemCounts::default();
-        let mut target_summaries = Vec::new();
         for target in &targets {
             match summarize_path(target) {
-                Ok(summary) => {
-                    counts.add(summary);
-                    target_summaries.push((target.clone(), summary));
-                }
+                Ok(summary) => counts.add(summary),
                 Err(error) => {
                     self.report_error(error);
                     return;
@@ -7839,11 +9796,10 @@ impl AppState {
             }
         }
 
-        let accepted = show_operation_prompt(
+        let accepted = !self.view_options.confirm_permanent_delete || confirm_permanent_deletion(
             self.hwnd,
-            "Usuwanie",
+            "Usuń trwale",
             vec![
-                "Operacja: usuwanie".to_string(),
                 format!("Elementy: {}", summarize_targets(&targets)),
                 format!("Obiekty: {}", counts_description(counts)),
                 format!("Rozmiar: {}", format_bytes(counts.bytes)),
@@ -7864,161 +9820,114 @@ impl AppState {
             counts,
             Duration::default(),
         );
-        let progress_targets = target_summaries.clone();
-        let outcome = match run_progress_dialog(
+        let progress_targets = targets.clone();
+        let deletion = Arc::new(Mutex::new(PermanentDeletion::default()));
+        let completed = Arc::clone(&deletion);
+        let outcome = run_progress_dialog(
             self.hwnd,
             "Postęp usuwania",
             initial_lines,
             Some(&self.nvda),
-            ProgressDialogOptions::default(),
+            ProgressDialogOptions { auto_close_on_success: true, ..Default::default() },
             move |progress_hwnd, sender, cancel_flag, conflict_receiver| {
                 let mut progress = ProgressReporter::new(
                     sender,
                     progress_hwnd,
                     cancel_flag,
-                    "usuwanie",
+                    "trwałe usuwanie",
                     counts,
                     conflict_receiver,
                 );
-                for (target, _) in &progress_targets {
-                    match delete_path_with_progress(target, &mut progress) {
-                        Ok(OperationResult::Done | OperationResult::Skipped) => {}
+                let mut deleted = PermanentDeletion::default();
+                let mut outcome = WorkerOutcome::Success;
+                for target in &progress_targets {
+                    match delete_local_path(target, &mut Some(&mut progress), &mut deleted.changed) {
+                        Ok(OperationResult::Done) => { deleted.removed.insert(target.clone()); }
+                        Ok(OperationResult::Skipped) => {}
                         Ok(OperationResult::Canceled) => {
-                            progress.finish(
-                                "Usuwanie anulowane.",
-                                "usuwanie anulowane".to_string(),
-                                WorkerOutcome::Canceled,
-                            );
-                            return;
+                            outcome = WorkerOutcome::Canceled;
+                            break;
                         }
                         Err(error) => {
-                            progress.finish(
-                                &format!("Błąd: {error}"),
-                                format!("operacja zakończona błędem: {error}"),
-                                WorkerOutcome::Error(error.to_string()),
-                            );
-                            return;
+                            outcome = WorkerOutcome::Error(error.to_string());
+                            break;
                         }
                     }
                 }
-                progress.finish(
-                    "Usuwanie ukończone.",
-                    "usuwanie ukończone".to_string(),
-                    WorkerOutcome::Success,
-                );
+                let (status, speech) = match &outcome {
+                    WorkerOutcome::Success => ("Usuwanie ukończone.".to_owned(), String::new()),
+                    WorkerOutcome::Canceled => ("Usuwanie anulowane.".to_owned(), String::new()),
+                    WorkerOutcome::Error(error) if deleted.changed => {
+                        let message = format!("Część pozycji usunięto trwale. {error}");
+                        (message.clone(), message)
+                    }
+                    WorkerOutcome::Error(error) => (format!("Błąd: {error}"), error.clone()),
+                };
+                *completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = deleted;
+                progress.finish(&status, speech, outcome);
             },
-        ) {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                self.report_error(error);
-                return;
+        );
+        let mut deleted = std::mem::take(&mut *deletion.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+
+        let finished = match outcome {
+            Ok(WorkerOutcome::Success) => Some(Ok(true)),
+            Ok(WorkerOutcome::Canceled) => Some(Ok(false)),
+            Ok(WorkerOutcome::Error(message)) if is_permission_denied_message(&message) => {
+                let pending = targets.iter().filter(|target| !deleted.removed.contains(*target)).cloned().collect();
+                Some(self.retry_permanent_local_deletion(pending, &mut deleted))
             }
+            Ok(WorkerOutcome::Error(message)) => {
+                self.set_status(message);
+                None
+            }
+            Err(error) => Some(Err(error)),
         };
-
-        match outcome {
-            WorkerOutcome::Success => {}
-            WorkerOutcome::Canceled => {
-                self.notify("anulowano");
-                return;
-            }
-            WorkerOutcome::Error(message) if is_permission_denied_message(&message) => {
-                if !self.confirm_elevated_operation(
-                    "usuwanie",
-                    vec![
-                        format!("Elementy: {}", summarize_targets(&targets)),
-                        format!("Obiekty: {}", counts_description(counts)),
-                    ],
-                ) {
-                    self.notify("anulowano");
-                    return;
-                }
-                match run_elevated_local_operation(ElevatedLocalOperation::DeleteTargets {
-                    targets: targets.clone(),
-                }) {
-                    Ok(()) => {}
-                    Err(error) if is_uac_canceled_error(&error) => {
-                        self.notify("anulowano");
-                        return;
-                    }
-                    Err(error) => {
-                        self.report_error(error);
-                        return;
-                    }
-                }
-            }
-            WorkerOutcome::Error(message) => {
-                self.report_error(message);
-                return;
-            }
-        }
-
-        for target in &targets {
-            if let Err(error) = validate_path_removed(target) {
-                self.report_error(error);
-                return;
-            }
-        }
-
-        self.panels[panel_index]
-            .marked
-            .retain(|path| !targets.iter().any(|target| path == target));
-        if let Err(error) = self.refresh_and_keep(panel_index, None) {
+        if let Err(error) = self.apply_permanent_deletion(panel_index, &deleted) {
             self.report_error(error);
             return;
         }
-
-        self.notify_non_interrupting(format!(
-            "usuwanie ukończone, {}",
-            counts_description(counts)
-        ));
+        match finished {
+            Some(Ok(true)) => {
+                if let Err(error) = targets.iter().try_for_each(|target| validate_path_removed(target)) {
+                    self.report_error(error);
+                } else {
+                    self.notify_extra_action("Usunięto trwale");
+                }
+            }
+            Some(Ok(false)) if deleted.changed => self.notify("Anulowano. Część pozycji usunięto trwale"),
+            Some(Ok(false)) => self.notify("anulowano"),
+            Some(Err(error)) => self.report_error(error),
+            None => {}
+        }
     }
 
-    unsafe fn delete_selected_archive(&mut self, panel_index: usize, archive: ArchiveLocation) {
-        let targets = match self.current_targets(panel_index) {
-            Ok(targets) => targets,
-            Err(message) => {
-                self.notify(message);
-                return;
-            }
-        };
-        let accepted = show_operation_prompt(
-            self.hwnd,
-            "Usuwanie z archiwum",
-            vec![
-                "Operacja: usuwanie z archiwum".to_string(),
-                format!("Elementy: {}", summarize_targets(&targets)),
-                format!("Archiwum: {}", archive.archive_path.display()),
-            ],
-            Some(&self.nvda),
-        );
-        if !accepted {
-            self.notify("anulowano");
-            return;
+    unsafe fn retry_permanent_local_deletion(
+        &mut self,
+        pending: Vec<PathBuf>,
+        deleted: &mut PermanentDeletion,
+    ) -> io::Result<bool> {
+        if pending.is_empty() || !self.confirm_elevated_operation(
+            "usuwanie",
+            vec![format!("Pozostałe elementy: {}", summarize_targets(&pending))],
+        ) {
+            return Ok(false);
         }
-        let worker_archive = archive.archive_path.clone();
-        let worker_targets = targets.clone();
-        let outcome = run_simple_worker_dialog(
-            self.hwnd,
-            "Usuwanie z archiwum",
-            vec![
-                "Operacja: usuwanie z archiwum".to_string(),
-                format!("Archiwum: {}", archive.archive_path.display()),
-            ],
-            Some(&self.nvda),
-            move || delete_archive_items(&worker_archive, &worker_targets),
-            "usuwanie z archiwum ukończone",
-        );
+        let outcome = run_elevated_local_request(ElevatedLocalOperation::DeleteTargets { targets: pending.clone() });
         match outcome {
-            Ok(WorkerOutcome::Success) => {
-                self.panels[panel_index]
-                    .marked
-                    .retain(|path| !targets.iter().any(|target| path == target));
-                let _ = self.refresh_and_keep(panel_index, None);
-                self.notify_non_interrupting("usuwanie z archiwum ukończone".to_string());
+            Ok(Some(mut response)) => {
+                let completed = std::mem::take(&mut response.deletion);
+                deleted.changed |= completed.changed;
+                deleted.uncertain |= completed.uncertain;
+                deleted.removed.extend(completed.removed);
+                elevated_result(Some(response)).map(|()| true)
             }
-            Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
-            Ok(WorkerOutcome::Error(message)) => self.report_error(message),
-            Err(error) => self.report_error(error),
+            Ok(None) => {
+                deleted.uncertain = true;
+                deleted.removed.extend(pending.into_iter().filter(|path| matches!(transfer_io::path_exists(path), Ok(false))));
+                elevated_result(None).map(|()| true)
+            }
+            Err(error) if is_uac_canceled_error(&error) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 
@@ -8046,11 +9955,10 @@ impl AppState {
             }
         }
 
-        let accepted = show_operation_prompt(
+        let accepted = !self.view_options.confirm_permanent_delete || confirm_permanent_deletion(
             self.hwnd,
-            "Usuwanie",
+            "Usuń trwale z serwera",
             vec![
-                "Operacja: usuwanie".to_string(),
                 format!("Elementy: {}", summarize_targets(&targets)),
                 format!("Obiekty: {}", counts_description(counts)),
             ],
@@ -8062,12 +9970,14 @@ impl AppState {
         }
 
         let mut sftp_fallback: Option<RemoteLocation> = None;
+        let mut deleted = PermanentDeletion::default();
         let result = loop {
             match remote_delete_targets_with_sftp_fallback(
                 remote,
                 sftp_fallback.as_ref(),
                 &targets,
                 &self.panels[panel_index].entries,
+                &mut deleted,
             ) {
                 Ok(()) => break Ok(()),
                 Err(error) if is_sftp_retry_error(&error) => {
@@ -8085,20 +9995,13 @@ impl AppState {
                 Err(error) => break Err(error),
             }
         };
+        if let Err(error) = self.apply_permanent_deletion(panel_index, &deleted) {
+            self.report_error(error);
+            return;
+        }
         match result {
-            Ok(()) => {
-                self.panels[panel_index]
-                    .marked
-                    .retain(|path| !targets.iter().any(|target| path == target));
-                if let Err(error) = self.refresh_and_keep(panel_index, None) {
-                    self.report_error(error);
-                } else {
-                    self.notify_non_interrupting(format!(
-                        "usuwanie ukończone, {}",
-                        counts_description(counts)
-                    ));
-                }
-            }
+            Ok(()) => self.notify_extra_action("Usunięto z serwera"),
+            Err(error) if deleted.changed => self.report_error(format!("Część pozycji usunięto z serwera. {error}")),
             Err(error) => self.report_error(error),
         }
     }
@@ -8106,7 +10009,7 @@ impl AppState {
     unsafe fn copy_or_move_selected(&mut self, panel_index: usize, move_mode: bool) {
         if matches!(self.panels[panel_index].location, PanelLocation::Archive(_)) {
             if move_mode {
-                self.notify("przenoszenie z archiwum nie jest jeszcze obsługiwane");
+                self.move_selected_from_archive(panel_index);
             } else {
                 self.extract_selected_archive_items(panel_index, ExtractMode::OtherPanel);
             }
@@ -8131,9 +10034,8 @@ impl AppState {
         let passive_index = 1 - panel_index;
         self.transfer_targets(
             Some(panel_index),
-            passive_index,
+            transfer_destinations::Destination::Panel(passive_index),
             self.remote_location_for_panel(panel_index),
-            self.panels[panel_index].entries.clone(),
             targets,
             move_mode,
             true,
@@ -8158,12 +10060,17 @@ impl AppState {
             self.notify("źródłem musi być lokalny katalog");
             return;
         };
-        let accepted = show_operation_prompt(
+        let destination = format!(
+            "{}{}",
+            archive.archive_path.display(),
+            archive_internal_display_path(&archive.inside_path),
+        );
+        let accepted = show_transfer_prompt(
             self.hwnd,
-            "Dodawanie do archiwum",
+            &transfer_confirmation(move_mode, &targets, &destination),
             vec![
                 format!("Elementy: {}", summarize_targets(&targets)),
-                format!("Archiwum: {}", archive.archive_path.display()),
+                format!("Archiwum: {destination}"),
             ],
             Some(&self.nvda),
         );
@@ -8171,38 +10078,51 @@ impl AppState {
             self.notify("anulowano");
             return;
         }
-        let worker_targets = targets.clone();
-        let worker_archive = archive.archive_path.clone();
-        let worker_base = base_dir.clone();
-        let outcome = run_simple_worker_dialog(
+        let report = Arc::new(Mutex::new(archive_incoming::Outcome::default()));
+        let worker_report = report.clone();
+        let outcome = run_progress_dialog(
             self.hwnd,
             "Dodawanie do archiwum",
-            vec![
-                "Operacja: dodawanie do archiwum".to_string(),
-                format!("Archiwum: {}", archive.archive_path.display()),
-            ],
+            vec![format!("Archiwum: {destination}")],
             Some(&self.nvda),
-            move || {
-                add_files_to_archive(&worker_archive, &worker_targets, &worker_base)?;
-                if move_mode {
-                    for target in &worker_targets {
-                        delete_path_after_move(target)?;
+            ProgressDialogOptions::file_transfer(),
+            move |window, sender, canceled, conflicts| {
+                let mut progress = ProgressReporter::new(sender, window, canceled, "dodawanie do archiwum",
+                    ItemCounts::default(), conflicts);
+                match archive_incoming::add_to_existing(&archive, &targets, &base_dir, move_mode, &progress.cancel_flag) {
+                    Ok(result) => {
+                        *worker_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = result;
+                        progress.finish("Archiwum zapisano", String::new(), WorkerOutcome::Success);
+                    }
+                    Err(error) if is_canceled_io_error(&error) => {
+                        progress.finish("Anulowano dodawanie do archiwum", String::new(), WorkerOutcome::Canceled);
+                    }
+                    Err(error) => {
+                        let message = format!("Nie zapisano archiwum. {error}");
+                        progress.finish(&message, message.clone(), WorkerOutcome::Error(message.clone()));
                     }
                 }
-                Ok(())
             },
-            "dodawanie do archiwum ukończone",
         );
         match outcome {
             Ok(WorkerOutcome::Success) => {
-                let _ = self.refresh_and_keep(archive_panel_index, None);
-                if move_mode {
-                    let _ = self.refresh_and_keep(source_panel_index, None);
+                for panel in std::iter::once(archive_panel_index).chain(move_mode.then_some(source_panel_index)) {
+                    if let Err(error) = self.refresh_panel_after_mutation(panel, None) {
+                        self.report_error(error);
+                    }
                 }
-                self.notify_non_interrupting("dodawanie do archiwum ukończone".to_string());
+                self.focus_panel(if move_mode { source_panel_index } else { archive_panel_index }, false);
+                let result = std::mem::take(&mut *report.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                let count = result.history.len();
+                let kind = if count > 1 { file_undo::Kind::MoveIntoArchive } else { file_undo::Kind::CopyIntoArchive };
+                self.file_undo.record(kind, result.history, count);
+                if !result.kept.is_empty() {
+                    let mut lines = vec!["Archiwum zapisano. Zachowano poniższe źródła.".to_string()];
+                    lines.extend(result.kept);
+                    show_info_prompt(self.hwnd, "Wynik przenoszenia do archiwum", lines, Some(&self.nvda));
+                }
             }
-            Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
-            Ok(WorkerOutcome::Error(message)) => self.report_error(message),
+            Ok(_) => {}
             Err(error) => self.report_error(error),
         }
     }
@@ -8252,17 +10172,26 @@ impl AppState {
         let id = loword(wparam as u32) as i32;
 
         if lparam != 0 {
+            if id == IDC_FILTER_LEFT || id == IDC_FILTER_RIGHT {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{EN_CHANGE, EN_SETFOCUS};
+                let panel_index = (id - IDC_FILTER_LEFT) as usize;
+                if code == EN_CHANGE as u16 { self.update_panel_filter_text(panel_index); }
+                if code == EN_SETFOCUS as u16 { self.begin_filter_session(panel_index); }
+                return;
+            }
             if id == IDC_LEFT_LIST || id == IDC_RIGHT_LIST {
                 let panel_index = if id == IDC_LEFT_LIST { 0 } else { 1 };
                 match code {
                     x if x == LBN_SETFOCUS as u16 => {
+                        self.panels[panel_index].name_jump.reset();
                         self.activate_panel(panel_index, true);
                         self.update_media_preview_for_focus();
                     }
                     x if x == LBN_SELCHANGE as u16 => {
+                        self.panels[panel_index].name_jump.reset();
                         self.sync_selection_from_control(panel_index);
                         self.activate_panel(panel_index, false);
-                        self.announce_selection();
+                        self.announce_navigation_selection(panel_index);
                     }
                     x if x == LBN_DBLCLK as u16 => {
                         self.sync_selection_from_control(panel_index);
@@ -8274,6 +10203,20 @@ impl AppState {
             return;
         }
 
+        if let Some(action) = panel_commands::action_for_menu_id(id as u16) {
+            self.handle_panel_action(self.active_panel, action);
+            return;
+        }
+        self.commit_name_jump(self.active_panel, false);
+        if !self.menu_command_available(self.active_panel, id as u16) {
+            self.notify("Polecenie nie jest dostępne w tym widoku");
+            return;
+        }
+        if let Some((by, descending)) = SortBy::from_direction_menu_id(id as u16) {
+            self.apply_panel_sort(PanelSort { by, descending, ..self.view_options.sort });
+            return;
+        }
+
         match id as u16 {
             IDM_TERMINAL => {
                 if let Some(mut cmd) = self.terminal_command(self.active_panel) {
@@ -8282,15 +10225,6 @@ impl AppState {
                     }
                 }
             }
-            IDM_RENAME => self.handle_panel_action(self.active_panel, PanelAction::Rename),
-            IDM_COPY => self.handle_panel_action(self.active_panel, PanelAction::Copy),
-            IDM_MOVE => self.handle_panel_action(self.active_panel, PanelAction::Move),
-            IDM_NEW_FOLDER => self.handle_panel_action(self.active_panel, PanelAction::NewFolder),
-            IDM_MEDIA_PREVIEW => {
-                self.handle_panel_action(self.active_panel, PanelAction::MediaPreview)
-            }
-            IDM_DELETE => self.handle_panel_action(self.active_panel, PanelAction::Delete),
-            IDM_MARK_ALL => self.handle_panel_action(self.active_panel, PanelAction::MarkAll),
             IDM_UNMARK_ALL => self.handle_panel_action(self.active_panel, PanelAction::UnmarkAll),
             IDM_INVERT_MARKS => {
                 self.handle_panel_action(self.active_panel, PanelAction::InvertMarks)
@@ -8299,16 +10233,20 @@ impl AppState {
                 self.handle_panel_action(self.active_panel, PanelAction::MarkByExtension)
             }
             IDM_MARK_NAME => self.handle_panel_action(self.active_panel, PanelAction::MarkByName),
-            IDM_ADD_TO_FAVORITES => self.add_to_favorites(self.active_panel),
+            IDM_SAVED_SEARCHES => {
+                self.show_saved_searches(self.active_panel);
+            }
+            IDM_WEBDAV_COPIES => self.show_webdav_copies(self.active_panel),
+            IDM_ADD_TO_FAVORITES => self.add_panel_selection_to_favorites(self.active_panel),
+            IDM_ADD_CURRENT_FOLDER => self.add_current_folder_to_favorites(self.active_panel),
+            IDM_FAVORITE_OPEN_DIRECTLY => self.toggle_numbered_file_open(),
             IDM_ADD_NETWORK_CONNECTION => self.show_network_resource_dialog(None),
             IDM_DISCOVER_NETWORK_SERVERS => self.discover_network_servers(),
             IDM_EDIT_NETWORK_CONNECTION => self.edit_selected_network_resource(self.active_panel),
             IDM_REMOVE_NETWORK_CONNECTION => {
                 self.remove_selected_network_resource(self.active_panel)
             }
-            IDM_PROPERTIES => self.show_properties_for_selected(self.active_panel),
             IDM_PERMISSIONS => self.show_permissions_for_selected(self.active_panel),
-            IDM_SYSTEM_CONTEXT => self.show_shell_context_for_selected(self.active_panel),
             IDM_EXTRACT_HERE => {
                 self.extract_selected_archive_items(self.active_panel, ExtractMode::Here)
             }
@@ -8322,46 +10260,35 @@ impl AppState {
             IDM_JOIN_SPLIT_ARCHIVE => self.join_split_archive_from_selection(self.active_panel),
             IDM_CHECKSUM_CREATE => self.create_checksum_for_selection(self.active_panel),
             IDM_CHECKSUM_VERIFY => self.verify_checksum_for_selection(self.active_panel),
-            IDM_SEARCH => self.handle_panel_action(self.active_panel, PanelAction::Search),
-            IDM_REFRESH => self.handle_panel_action(self.active_panel, PanelAction::Refresh),
-            IDM_SORT_FIRST..=IDM_SORT_LAST | IDM_FOLDERS_FIRST => {
-                if id as u16 == IDM_FOLDERS_FIRST {
-                    self.view_options.sort.folders_first = !self.view_options.sort.folders_first;
-                } else {
-                    let index = usize::from(id as u16 - IDM_SORT_FIRST);
-                    self.view_options.sort.by = SortBy::MENU[index / 2].0;
-                    self.view_options.sort.descending = index % 2 == 1;
-                }
-                self.save_settings_or_report();
-                if let Err(error) = self.refresh_view_options() {
-                    self.report_error(error);
-                }
-            }
+            IDM_FOLDERS_FIRST => self.apply_panel_sort(PanelSort {
+                folders_first: !self.view_options.sort.folders_first,
+                ..self.view_options.sort
+            }),
             IDM_VIEW_SIZE => {
                 self.view_options.show_size = !self.view_options.show_size;
                 self.save_settings_or_report();
-                if let Err(error) = self.refresh_view_options() {
+                if let Err(error) = self.refresh_view_options(false) {
                     self.report_error(error);
                 }
             }
             IDM_VIEW_TYPE => {
                 self.view_options.show_type = !self.view_options.show_type;
                 self.save_settings_or_report();
-                if let Err(error) = self.refresh_view_options() {
+                if let Err(error) = self.refresh_view_options(false) {
                     self.report_error(error);
                 }
             }
             IDM_VIEW_CREATED => {
                 self.view_options.show_created = !self.view_options.show_created;
                 self.save_settings_or_report();
-                if let Err(error) = self.refresh_view_options() {
+                if let Err(error) = self.refresh_view_options(false) {
                     self.report_error(error);
                 }
             }
             IDM_VIEW_MODIFIED => {
                 self.view_options.show_modified = !self.view_options.show_modified;
                 self.save_settings_or_report();
-                if let Err(error) = self.refresh_view_options() {
+                if let Err(error) = self.refresh_view_options(false) {
                     self.report_error(error);
                 }
             }
@@ -8371,21 +10298,13 @@ impl AppState {
                     DestroyWindow(self.hwnd);
                 }
             }
-            IDM_OPTIONS => {
-                show_info_prompt(
-                    self.hwnd,
-                    "Opcje",
-                    vec!["Opcje będą dodane w kolejnym kroku.".to_string()],
-                    Some(&self.nvda),
-                );
-                self.notify("opcje będą dodane później");
-            }
             IDM_ABOUT => {
                 show_info_prompt(
                     self.hwnd,
                     "O programie",
                     vec![
-                        "Amiga FM".to_string(),
+                        APP_DISPLAY_NAME.to_string(),
+                        format!("Wersja {}", env!("CARGO_PKG_VERSION")),
                         "Lekki menadżer plików Win32 z obsługą NVDA napisany w rust.".to_string(),
                     ],
                     Some(&self.nvda),
@@ -8404,6 +10323,7 @@ impl AppState {
             preview.shutdown();
         }
         self.media_preview = None;
+        self.windows_share = None;
         let _ = self.save_settings();
         if !self.font.is_null() {
             DeleteObject(self.font as _);
@@ -8417,6 +10337,9 @@ impl AppState {
 }
 
 fn main() {
+    if let Some(code) = pdf_import::worker_entry() {
+        std::process::exit(code);
+    }
     if let Some(code) = maybe_handle_elevated_local_request() {
         std::process::exit(code);
     }
@@ -8449,6 +10372,11 @@ fn run() -> Result<(), String> {
         InitCommonControlsEx(&mut common_controls);
 
         register_class(MAIN_CLASS, Some(main_window_proc))?;
+        command_picker::register()?;
+        document_window::register()?;
+        document_conversion::register()?;
+        media_window::register()?;
+        preferences::register()?;
         register_class(INPUT_DIALOG_CLASS, Some(input_dialog_proc))?;
         register_class(SEARCH_DIALOG_CLASS, Some(search_dialog_proc))?;
         register_class(NETWORK_DIALOG_CLASS, Some(network_dialog_proc))?;
@@ -8474,7 +10402,7 @@ fn run() -> Result<(), String> {
         let hwnd = CreateWindowExW(
             0,
             wide(MAIN_CLASS).as_ptr(),
-            wide("Amiga FM").as_ptr(),
+            wide(APP_DISPLAY_NAME).as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -8491,37 +10419,69 @@ fn run() -> Result<(), String> {
             return Err(last_error_message("nie udało się utworzyć okna"));
         }
 
-        SetWindowTextW(hwnd, wide("Amiga FM").as_ptr());
+        SetWindowTextW(hwnd, wide(APP_DISPLAY_NAME).as_ptr());
         ShowWindow(hwnd, SW_MAXIMIZE);
         UpdateWindow(hwnd);
+        if let Some(app) = app_state_mut(hwnd) && app.settings.check_updates_on_start {
+            app.start_update_check(false);
+        }
 
         let mut message: MSG = std::mem::zeroed();
-        let mut context_f10 = false;
+        let mut pending_menu_key: Option<(u16, usize, PanelAction)> = None;
+        let mut help_menu_key = None;
+        let mut handled_alt = false;
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
             };
-            if message.wParam == 0x79 {
-                if matches!(message.message, WM_SYSKEYDOWN | WM_KEYDOWN)
-                    && (shift_pressed() || context_f10)
-                {
-                    context_f10 = true;
-                    continue;
-                }
-                if matches!(message.message, WM_SYSKEYUP | WM_KEYUP)
-                    && std::mem::take(&mut context_f10)
-                {
-                    if let Some(app) = app_state_mut(hwnd) {
-                        if let Some(panel) =
-                            app.panels.iter().position(|p| p.list_hwnd == GetFocus())
-                        {
-                            app.handle_panel_action(panel, PanelAction::ContextMenu);
-                        }
-                    }
+            if message.wParam == WPARAM::from(VK_MENU) {
+                if matches!(message.message, WM_SYSKEYDOWN | WM_KEYDOWN) {
+                    handled_alt = false;
+                } else if matches!(message.message, WM_SYSKEYUP | WM_KEYUP) && std::mem::take(&mut handled_alt) {
                     continue;
                 }
             }
-            if handle_main_clipboard_shortcut(hwnd, &message) {
+            let key = message.wParam as u16;
+            if matches!(message.message, WM_KEYUP | WM_SYSKEYUP)
+                && help_menu_key == Some(key)
+            {
+                help_menu_key = None;
+                continue;
+            }
+            if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+                && let Some(app) = app_state_mut(hwnd)
+                && app.panels.iter().any(|panel| panel.list_hwnd == message.hwnd && GetFocus() == panel.list_hwnd)
+                && app.handle_keyboard_help_key(message.wParam as u16, panel_key_modifiers(), message.lParam & (1 << 30) != 0)
+            {
+                if matches!(key, VK_F10 | VK_APPS) {
+                    help_menu_key = Some(key);
+                    pending_menu_key = None;
+                }
+                continue;
+            }
+            if matches!(message.message, WM_SYSKEYUP | WM_KEYUP)
+                && let Some((pending_key, panel, action)) = pending_menu_key
+                && key == pending_key
+            {
+                pending_menu_key = None;
+                if let Some(app) = app_state_mut(hwnd)
+                    && app.shortcut_panel(GetFocus()) == Some(panel)
+                {
+                    app.handle_panel_action(panel, action);
+                }
+                continue;
+            }
+            if pending_menu_key.is_some_and(|(pending_key, _, _)| key == pending_key)
+                && matches!(message.message, WM_SYSKEYDOWN | WM_KEYDOWN)
+            {
+                continue;
+            }
+            if handle_panel_list_input(hwnd, &message) {
+                continue;
+            }
+            let with_alt = matches!(message.message, WM_SYSKEYDOWN | WM_KEYDOWN) && panel_key_modifiers().alt;
+            if handle_main_panel_shortcut(hwnd, &message, &mut pending_menu_key) {
+                handled_alt |= with_alt;
                 continue;
             }
             TranslateMessage(&message);
@@ -8532,35 +10492,101 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-unsafe fn handle_main_clipboard_shortcut(main_hwnd: HWND, message: &MSG) -> bool {
-    let action = match message.message {
-        WM_KEYDOWN if ctrl_pressed() => match message.wParam as u32 {
-            0x43 => Some(PanelAction::ClipboardCopy),
-            0x58 => Some(PanelAction::ClipboardCut),
-            0x56 => Some(PanelAction::ClipboardPaste),
-            0x4D if message.lParam & (1 << 30) == 0 => Some(PanelAction::ContextMenu),
-            _ => None,
-        },
-        WM_COPY_MSG => Some(PanelAction::ClipboardCopy),
-        WM_CUT_MSG => Some(PanelAction::ClipboardCut),
-        WM_PASTE_MSG => Some(PanelAction::ClipboardPaste),
-        _ => None,
-    };
-    let Some(action) = action else {
+unsafe fn handle_panel_list_input(main_hwnd: HWND, message: &MSG) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_RBUTTONDOWN};
+    if !matches!(message.message, WM_CHAR | WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
+        return false;
+    }
+    let Some(app) = app_state_mut(main_hwnd) else { return false; };
+    let Some(panel_index) = app.panels.iter().position(|panel| panel.list_hwnd == message.hwnd) else {
         return false;
     };
+    if matches!(message.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
+        app.panels[panel_index].name_jump.reset();
+        return false;
+    }
+    let Some(ch) = char::from_u32(message.wParam as u32).filter(|ch| ch.is_alphanumeric()) else {
+        return false;
+    };
+    if GetFocus() == message.hwnd && !app.keyboard_help {
+        app.jump_by_name(panel_index, ch);
+    }
+    true
+}
 
+unsafe fn handle_main_panel_shortcut(
+    main_hwnd: HWND,
+    message: &MSG,
+    pending_menu_key: &mut Option<(u16, usize, PanelAction)>,
+) -> bool {
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::{VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_UP},
+        WindowsAndMessaging::WM_SYSKEYDOWN,
+    };
+    if !matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_COPY_MSG | WM_CUT_MSG | WM_PASTE_MSG) {
+        return false;
+    }
     let Some(app) = app_state_mut(main_hwnd) else {
         return false;
     };
     let focused = GetFocus();
-    let panel_index = (0..2)
-        .find(|index| {
-            focused == app.panels[*index].list_hwnd || message.hwnd == app.panels[*index].list_hwnd
-        })
-        .unwrap_or(app.active_panel);
-
-    app.handle_panel_action(panel_index, action);
+    if message.hwnd != main_hwnd && message.hwnd != focused {
+        return false;
+    }
+    let modifiers = panel_key_modifiers();
+    let key = message.wParam as u16;
+    let binding = match message.message {
+        WM_COPY_MSG => Some(PanelAction::ClipboardCopy),
+        WM_CUT_MSG => Some(PanelAction::ClipboardCut),
+        WM_PASTE_MSG => Some(PanelAction::ClipboardPaste),
+        _ => app.shortcut_action(key, modifiers),
+    };
+    let panel_index = app.shortcut_panel(focused).or_else(|| {
+        matches!(binding, Some(PanelAction::Preferences | PanelAction::RecentFiles | PanelAction::ChangedFiles | PanelAction::Search
+            | PanelAction::FavoriteSlot(_) | PanelAction::AssignFavoriteSlot(_) | PanelAction::QuickFilters
+            | PanelAction::QuickFilterSlot(_) | PanelAction::ClearPanelFilter | PanelAction::GoToCloud(_)))
+            .then(|| app.panels.iter().position(|panel| panel.filter_hwnd == focused))
+            .flatten()
+    });
+    let Some(panel_index) = panel_index else { return false; };
+    let action = if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        if focused == app.panels[panel_index].list_hwnd && (binding.is_some()
+            || matches!(key, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_PRIOR | VK_NEXT))
+        {
+            app.commit_name_jump(panel_index, false);
+        }
+        if matches!(key, VK_LEFT | VK_RIGHT) && modifiers == Modifiers::NONE {
+            app.sync_selection_from_control(panel_index);
+        }
+        app.contextual_binding(
+            panel_index,
+            shortcut_bindings::KeyChord::new(key, modifiers),
+            binding,
+        )
+    } else {
+        binding
+    };
+    let Some(action) = action else { return false; };
+    if matches!(action, PanelAction::AssignFavoriteSlot(_) | PanelAction::QuickFilters | PanelAction::QuickFilterSlot(_))
+        && focused == app.panels[panel_index].filter_hwnd
+    {
+        app.apply_pending_filter_text(panel_index);
+    }
+    if action == PanelAction::ExitSearch && app.action_unavailable(panel_index, action).is_some() {
+        return false;
+    }
+    if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) && matches!(key, VK_F10 | VK_APPS) {
+        if pending_menu_key.is_none() && message.lParam & (1 << 30) == 0 {
+            *pending_menu_key = Some((key, panel_index, action));
+        }
+        return true;
+    }
+    let repeatable = matches!(action, PanelAction::SelectFirst | PanelAction::SelectLast
+        | PanelAction::ExtendSelection(_)
+        | PanelAction::PreviousSameExtension | PanelAction::NextSameExtension | PanelAction::SwitchPanel);
+    if repeatable || message.lParam & (1 << 30) == 0 {
+        app.handle_panel_action(panel_index, action);
+    }
     true
 }
 
@@ -8571,12 +10597,26 @@ unsafe extern "system" fn main_window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU if lparam as u32 == u32::MAX => {
+            if let Some(app) = app_state_mut(hwnd)
+                && let Some(panel) = app.shortcut_panel(GetFocus())
+                && app.shortcut_panel(wparam as HWND) == Some(panel)
+            {
+                if !app.handle_keyboard_help_key(VK_APPS, Modifiers::NONE, false)
+                    && let Some(action) = app.shortcut_action(VK_APPS, Modifiers::NONE)
+                {
+                    app.handle_panel_action(panel, action);
+                }
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_NCCREATE => {
             let create =
                 lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
             let ptr = (*create).lpCreateParams as *mut AppState;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-            1
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CREATE => {
             if let Some(app) = app_state_mut(hwnd) {
@@ -8614,6 +10654,14 @@ unsafe extern "system" fn main_window_proc(
             }
             0
         }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_INITMENUPOPUP
+            if hiword(lparam as u32) == 0 && !windows_actions::tracking_shell_menu() => {
+            if let Some(app) = app_state_mut(hwnd) {
+                app.refresh_cloud_folders_for_menu(wparam as HMENU);
+                app.refresh_command_menu(wparam as HMENU);
+            }
+            0
+        }
         WM_PANEL_ACTION => {
             if let Some(action) = PanelAction::from_wparam(wparam) {
                 if let Some(app) = app_state_mut(hwnd) {
@@ -8634,11 +10682,74 @@ unsafe extern "system" fn main_window_proc(
             }
             0
         }
-        WM_PANEL_SEARCH => {
+        WM_UPDATE_EVENT => {
             if let Some(app) = app_state_mut(hwnd) {
-                if let Some(ch) = char::from_u32(wparam as u32) {
-                    app.search_next(lparam as usize, ch);
+                app.process_update_result();
+            }
+            0
+        }
+        WM_SHARE_PREPARED => {
+            if let Some(app) = app_state_mut(hwnd) {
+                app.process_share_preparation();
+            }
+            0
+        }
+        WM_OPEN_WITH_FINISHED => {
+            if let Some(app) = app_state_mut(hwnd) {
+                app.finish_windows_open_with();
+            }
+            0
+        }
+        WM_REMOTE_EDIT_EVENT => {
+            if let Some(app) = app_state_mut(hwnd) {
+                for message in app.remote_edits.messages() {
+                    app.notify_non_interrupting(message);
                 }
+            }
+            0
+        }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam == application_update::RESULT_TIMER => {
+            if let Some(app) = app_state_mut(hwnd) {
+                app.process_update_result();
+            }
+            0
+        }
+        WM_PANEL_NAME_JUMP => {
+            let panel_index = lparam as usize;
+            if let Some(app) = app_state_mut(hwnd)
+                && let Some(panel) = app.panels.get(panel_index)
+                && GetFocus() == panel.list_hwnd
+                && !app.keyboard_help
+                && let Some(ch) = char::from_u32(wparam as u32)
+            {
+                app.jump_by_name(panel_index, ch);
+            }
+            0
+        }
+        WM_FINISH_PANEL_FILTER => {
+            let panel_index = lparam as usize;
+            if let Some(app) = app_state_mut(hwnd) && panel_index < app.panels.len() {
+                app.finish_panel_filter(panel_index, wparam != 0);
+            }
+            0
+        }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER
+            if (panel_filter::FILTER_TIMER_START..panel_filter::FILTER_TIMER_START + 2).contains(&wparam) => {
+            if let Some(app) = app_state_mut(hwnd) {
+                app.announce_filter_after_typing(wparam - panel_filter::FILTER_TIMER_START);
+            }
+            0
+        }
+        WM_UPDATE_PANEL_FILTER => {
+            if let Some(app) = app_state_mut(hwnd) && wparam < app.panels.len() {
+                app.update_filter_after_typing(wparam);
+            }
+            0
+        }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER
+            if (name_jump::TIMER_START..name_jump::TIMER_START + 2).contains(&wparam) => {
+            if let Some(app) = app_state_mut(hwnd) {
+                app.finish_name_jump(wparam - name_jump::TIMER_START);
             }
             0
         }
@@ -8696,46 +10807,6 @@ unsafe extern "system" fn listbox_subclass_proc(
             let base = DefSubclassProc(hwnd, msg, wparam, lparam);
             return base | 0x0001 | 0x0002 | 0x0004 | 0x0080;
         }
-        WM_KEYDOWN => {
-            let handled = match wparam as u32 {
-                0x09 => Some(PanelAction::SwitchPanel),
-                0x0D => Some(PanelAction::Open),
-                0x08 => Some(PanelAction::Up),
-                0x1B if app_state_mut(parent)
-                    .map(|app| app.panels[panel_index].is_search_active())
-                    .unwrap_or(false) =>
-                {
-                    Some(PanelAction::ExitSearch)
-                }
-                0x20 => Some(PanelAction::ToggleMark),
-                0x43 if ctrl_pressed() => Some(PanelAction::ClipboardCopy),
-                0x58 if ctrl_pressed() => Some(PanelAction::ClipboardCut),
-                0x56 if ctrl_pressed() => Some(PanelAction::ClipboardPaste),
-                0x72 => Some(PanelAction::MediaPreview),
-                0x71 => Some(PanelAction::Rename),
-                0x74 => Some(PanelAction::Copy),
-                0x75 => Some(PanelAction::Move),
-                0x76 => Some(PanelAction::NewFolder),
-                0x2E => Some(PanelAction::Delete),
-                0x24 | 0x21 => Some(PanelAction::SelectFirst),
-                0x23 | 0x22 => Some(PanelAction::SelectLast),
-                0x7B => Some(PanelAction::Refresh),
-                0x41 if ctrl_pressed() => Some(PanelAction::MarkAll),
-                0x46 if ctrl_pressed() => Some(PanelAction::Search),
-                0x25 | 0x27 => Some(PanelAction::SwitchPanel),
-                _ => None,
-            };
-
-            if let Some(action) = handled {
-                PostMessageW(
-                    parent,
-                    WM_PANEL_ACTION,
-                    action.as_wparam(),
-                    panel_index as LPARAM,
-                );
-                return 0;
-            }
-        }
         WM_COPY_MSG | WM_CUT_MSG | WM_PASTE_MSG => {
             let action = match msg {
                 WM_COPY_MSG => PanelAction::ClipboardCopy,
@@ -8751,32 +10822,15 @@ unsafe extern "system" fn listbox_subclass_proc(
             );
             return 0;
         }
-        0x0102 => {
-            let clipboard_action = match wparam as u32 {
-                0x03 => Some(PanelAction::ClipboardCopy),
-                0x18 => Some(PanelAction::ClipboardCut),
-                0x16 => Some(PanelAction::ClipboardPaste),
-                _ => None,
-            };
-            if let Some(action) = clipboard_action {
-                PostMessageW(
-                    parent,
-                    WM_PANEL_ACTION,
-                    action.as_wparam(),
-                    panel_index as LPARAM,
-                );
+        WM_CHAR => {
+            if matches!(wparam, 0x03 | 0x18 | 0x16 | 0x20) {
                 return 0;
             }
-            if wparam as u32 == 0x20 {
+            if let Some(ch) = char::from_u32(wparam as u32)
+                && ch.is_alphanumeric()
+            {
+                PostMessageW(parent, WM_PANEL_NAME_JUMP, ch as WPARAM, panel_index as LPARAM);
                 return 0;
-            }
-            if !ctrl_pressed() {
-                if let Some(ch) = char::from_u32(wparam as u32) {
-                    if ch.is_ascii_alphanumeric() {
-                        PostMessageW(parent, WM_PANEL_SEARCH, ch as WPARAM, panel_index as LPARAM);
-                        return 0;
-                    }
-                }
             }
         }
         WM_NCDESTROY => {
@@ -8800,7 +10854,7 @@ unsafe extern "system" fn input_dialog_proc(
                 lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
             let ptr = (*create).lpCreateParams as *mut InputDialogState;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-            1
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CREATE => {
             let Some(state) = input_dialog_state_mut(hwnd) else {
@@ -8808,11 +10862,7 @@ unsafe extern "system" fn input_dialog_proc(
             };
 
             let font = GetStockObject(17) as HFONT;
-            let prompt_lines = vec![format!(
-                "Uzupełnij pole {}.",
-                state.prompt.trim().trim_end_matches(':')
-            )];
-            let prompt_height = dialog_list_height(prompt_lines.len());
+            let prompt_height = dialog_list_height(state.prompt_lines.len());
             let prompt_hwnd = CreateWindowExW(
                 WS_EX_CLIENTEDGE,
                 wide("LISTBOX").as_ptr(),
@@ -8845,7 +10895,7 @@ unsafe extern "system" fn input_dialog_proc(
                 WS_EX_CLIENTEDGE,
                 wide("EDIT").as_ptr(),
                 wide(&state.initial).as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
+                SINGLE_LINE_DIALOG_EDIT_STYLE,
                 158,
                 18 + prompt_height,
                 214,
@@ -8855,14 +10905,15 @@ unsafe extern "system" fn input_dialog_proc(
                 GetModuleHandleW(null()),
                 null_mut(),
             );
+            let accept_width = (state.accept_label.chars().count() as i32 * 8 + 24).max(84);
             let ok_hwnd = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
-                wide("OK").as_ptr(),
+                wide(state.accept_label).as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-                196,
+                280 - accept_width,
                 58 + prompt_height,
-                84,
+                accept_width,
                 28,
                 hwnd,
                 ID_DIALOG_OK as HMENU,
@@ -8872,7 +10923,7 @@ unsafe extern "system" fn input_dialog_proc(
             let cancel_hwnd = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
-                wide("Anuluj").as_ptr(),
+                wide(state.cancel_label).as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
                 288,
                 58 + prompt_height,
@@ -8898,13 +10949,12 @@ unsafe extern "system" fn input_dialog_proc(
                 2,
                 pack_dialog_button_ids(ID_DIALOG_OK, ID_DIALOG_CANCEL),
             );
-            populate_listbox_lines(prompt_hwnd, &prompt_lines);
+            populate_listbox_lines(prompt_hwnd, &state.prompt_lines);
 
             state.prompt_hwnd = prompt_hwnd;
             state.edit_hwnd = edit_hwnd;
             state.ok_hwnd = ok_hwnd;
             state.cancel_hwnd = cancel_hwnd;
-            state.prompt_lines = prompt_lines;
             SetFocus(edit_hwnd);
             0
         }
@@ -8989,7 +11039,7 @@ unsafe extern "system" fn search_dialog_proc(
                 lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
             let ptr = (*create).lpCreateParams as *mut SearchDialogState;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-            1
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CREATE => {
             let Some(state) = search_dialog_state_mut(hwnd) else {
@@ -9005,7 +11055,7 @@ unsafe extern "system" fn search_dialog_proc(
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32,
                 12,
                 14,
-                420,
+                492,
                 prompt_height,
                 hwnd,
                 ID_DIALOG_INFO as HMENU,
@@ -9029,11 +11079,11 @@ unsafe extern "system" fn search_dialog_proc(
             let edit_hwnd = CreateWindowExW(
                 WS_EX_CLIENTEDGE,
                 wide("EDIT").as_ptr(),
-                wide("").as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
+                wide(&state.initial).as_ptr(),
+                SINGLE_LINE_DIALOG_EDIT_STYLE,
                 136,
                 18 + prompt_height,
-                296,
+                368,
                 26,
                 hwnd,
                 ID_DIALOG_EDIT as HMENU,
@@ -9043,11 +11093,11 @@ unsafe extern "system" fn search_dialog_proc(
             let local_hwnd = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
-                wide("Szukaj w katalogu").as_ptr(),
+                wide("Szukaj").as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-                72,
+                12,
                 58 + prompt_height,
-                132,
+                152,
                 28,
                 hwnd,
                 ID_DIALOG_SEARCH_LOCAL as HMENU,
@@ -9057,9 +11107,9 @@ unsafe extern "system" fn search_dialog_proc(
             let recursive_hwnd = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
-                wide("Szukaj rekurencyjnie").as_ptr(),
+                wide("Tylko wybrane foldery").as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
-                212,
+                172,
                 58 + prompt_height,
                 148,
                 28,
@@ -9068,12 +11118,26 @@ unsafe extern "system" fn search_dialog_proc(
                 GetModuleHandleW(null()),
                 null_mut(),
             );
+            let scope_hwnd = CreateWindowExW(
+                0,
+                wide("BUTTON").as_ptr(),
+                wide("&Zakres…").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+                328,
+                58 + prompt_height,
+                88,
+                28,
+                hwnd,
+                ID_DIALOG_SEARCH_SCOPE as HMENU,
+                GetModuleHandleW(null()),
+                null_mut(),
+            );
             let cancel_hwnd = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
                 wide("Anuluj").as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
-                368,
+                424,
                 58 + prompt_height,
                 84,
                 28,
@@ -9082,16 +11146,40 @@ unsafe extern "system" fn search_dialog_proc(
                 GetModuleHandleW(null()),
                 null_mut(),
             );
+            let [history_hwnd, saved_hwnd] = [
+                (ID_DIALOG_SEARCH_HISTORY, "&Historia fraz…", 12, 118),
+                (ID_DIALOG_SAVED_SEARCHES, "Zapisane &wyszukiwania…", 138, 200),
+            ].map(|(id, label, left, width)| {
+                let control = CreateWindowExW(
+                    0,
+                    wide("BUTTON").as_ptr(),
+                    wide(label).as_ptr(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+                    left,
+                    94 + prompt_height,
+                    width,
+                    28,
+                    hwnd,
+                    id as HMENU,
+                    GetModuleHandleW(null()),
+                    null_mut(),
+                );
+                SendMessageW(control, 0x0030, font as WPARAM, 1);
+                SetWindowSubclass(control, Some(dialog_button_subclass_proc), id as usize, 0);
+                control
+            });
 
             SendMessageW(prompt_hwnd, 0x0030, font as WPARAM, 1);
             SendMessageW(label_hwnd, 0x0030, font as WPARAM, 1);
             SendMessageW(edit_hwnd, 0x0030, font as WPARAM, 1);
             SendMessageW(local_hwnd, 0x0030, font as WPARAM, 1);
             SendMessageW(recursive_hwnd, 0x0030, font as WPARAM, 1);
+            SendMessageW(scope_hwnd, 0x0030, font as WPARAM, 1);
             SendMessageW(cancel_hwnd, 0x0030, font as WPARAM, 1);
             SetWindowSubclass(edit_hwnd, Some(search_edit_subclass_proc), 6, 0);
             SetWindowSubclass(local_hwnd, Some(dialog_button_subclass_proc), 7, 0);
             SetWindowSubclass(recursive_hwnd, Some(dialog_button_subclass_proc), 8, 0);
+            SetWindowSubclass(scope_hwnd, Some(dialog_button_subclass_proc), 11, 0);
             SetWindowSubclass(cancel_hwnd, Some(dialog_button_subclass_proc), 9, 0);
             SetWindowSubclass(
                 prompt_hwnd,
@@ -9105,6 +11193,9 @@ unsafe extern "system" fn search_dialog_proc(
             state.edit_hwnd = edit_hwnd;
             state.local_hwnd = local_hwnd;
             state.recursive_hwnd = recursive_hwnd;
+            state.scope_hwnd = scope_hwnd;
+            state.history_hwnd = history_hwnd;
+            state.saved_hwnd = saved_hwnd;
             state.cancel_hwnd = cancel_hwnd;
             SetFocus(edit_hwnd);
             SendMessageW(edit_hwnd, EM_SETSEL, 0, -1isize as LPARAM);
@@ -9114,14 +11205,7 @@ unsafe extern "system" fn search_dialog_proc(
             let Some(state) = search_dialog_state_mut(hwnd) else {
                 return 0;
             };
-            let order = [
-                state.prompt_hwnd,
-                state.edit_hwnd,
-                state.local_hwnd,
-                state.recursive_hwnd,
-                state.cancel_hwnd,
-            ];
-            focus_in_order(&order, lparam as HWND, wparam != 0);
+            state.move_focus(lparam as HWND, wparam != 0);
             0
         }
         WM_COMMAND => {
@@ -9134,31 +11218,31 @@ unsafe extern "system" fn search_dialog_proc(
                 }
             }
             match id {
-                ID_DIALOG_SEARCH_LOCAL | ID_DIALOG_SEARCH_RECURSIVE => {
+                ID_DIALOG_SEARCH_LOCAL | ID_DIALOG_SEARCH_RECURSIVE | ID_DIALOG_SEARCH_SCOPE
+                | ID_DIALOG_SEARCH_HISTORY | ID_DIALOG_SAVED_SEARCHES => {
                     if let Some(state) = search_dialog_state_mut(hwnd) {
                         let query = read_window_text(state.edit_hwnd);
-                        state.result = Some((query, id == ID_DIALOG_SEARCH_RECURSIVE));
-                        state.accepted = true;
+                        state.result = Some(match id {
+                            ID_DIALOG_SEARCH_SCOPE => SearchDialogResult::ChangeScope(query),
+                            ID_DIALOG_SEARCH_HISTORY => SearchDialogResult::ShowHistory(query),
+                            ID_DIALOG_SAVED_SEARCHES => SearchDialogResult::ShowSavedSearches(query),
+                            _ => SearchDialogResult::Search {
+                                pattern: query,
+                                recursive: id == ID_DIALOG_SEARCH_LOCAL,
+                            },
+                        });
                         DestroyWindow(hwnd);
                     }
                     0
                 }
                 ID_DIALOG_CANCEL => {
-                    if let Some(state) = search_dialog_state_mut(hwnd) {
-                        state.result = None;
-                        state.accepted = false;
-                        DestroyWindow(hwnd);
-                    }
+                    DestroyWindow(hwnd);
                     0
                 }
                 _ => DefWindowProcW(hwnd, msg, wparam, lparam),
             }
         }
         WM_CLOSE => {
-            if let Some(state) = search_dialog_state_mut(hwnd) {
-                state.result = None;
-                state.accepted = false;
-            }
             DestroyWindow(hwnd);
             0
         }
@@ -9193,7 +11277,7 @@ unsafe extern "system" fn network_dialog_proc(
                 lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
             let ptr = (*create).lpCreateParams as *mut NetworkDialogState;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-            1
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CREATE => {
             let Some(state) = network_dialog_state_mut(hwnd) else {
@@ -9297,7 +11381,7 @@ unsafe extern "system" fn network_dialog_proc(
                 WS_EX_CLIENTEDGE,
                 wide("EDIT").as_ptr(),
                 wide(&state.initial.host).as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
+                SINGLE_LINE_DIALOG_EDIT_STYLE,
                 edit_left,
                 row,
                 edit_width,
@@ -9327,7 +11411,7 @@ unsafe extern "system" fn network_dialog_proc(
                 WS_EX_CLIENTEDGE,
                 wide("EDIT").as_ptr(),
                 wide(&state.initial.username).as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
+                SINGLE_LINE_DIALOG_EDIT_STYLE,
                 edit_left,
                 row,
                 edit_width,
@@ -9357,7 +11441,7 @@ unsafe extern "system" fn network_dialog_proc(
                 WS_EX_CLIENTEDGE,
                 wide("EDIT").as_ptr(),
                 wide(&state.initial.password).as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_PASSWORD,
+                SINGLE_LINE_DIALOG_EDIT_STYLE | ES_PASSWORD,
                 edit_left,
                 row,
                 edit_width,
@@ -9403,7 +11487,7 @@ unsafe extern "system" fn network_dialog_proc(
                 WS_EX_CLIENTEDGE,
                 wide("EDIT").as_ptr(),
                 wide(&state.initial.ssh_key).as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
+                SINGLE_LINE_DIALOG_EDIT_STYLE,
                 edit_left,
                 row,
                 246,
@@ -9447,7 +11531,7 @@ unsafe extern "system" fn network_dialog_proc(
                 WS_EX_CLIENTEDGE,
                 wide("EDIT").as_ptr(),
                 wide(&state.initial.default_directory).as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
+                SINGLE_LINE_DIALOG_EDIT_STYLE,
                 edit_left,
                 row,
                 edit_width,
@@ -9477,7 +11561,7 @@ unsafe extern "system" fn network_dialog_proc(
                 WS_EX_CLIENTEDGE,
                 wide("EDIT").as_ptr(),
                 wide(&state.initial.display_name).as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
+                SINGLE_LINE_DIALOG_EDIT_STYLE,
                 edit_left,
                 row,
                 edit_width,
@@ -9638,6 +11722,7 @@ unsafe extern "system" fn network_dialog_proc(
                             String::new()
                         };
                         let resource = NetworkResource {
+                            profile_id: state.initial.profile_id.clone(),
                             protocol,
                             host: host.trim().to_string(),
                             username: read_window_text(state.username_hwnd).trim().to_string(),
@@ -9701,7 +11786,7 @@ unsafe extern "system" fn sftp_permissions_dialog_proc(
                 lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
             let ptr = (*create).lpCreateParams as *mut SftpPermissionsDialogState;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-            1
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CREATE => {
             let Some(state) = sftp_permissions_dialog_state_mut(hwnd) else {
@@ -9754,7 +11839,7 @@ unsafe extern "system" fn sftp_permissions_dialog_proc(
                 WS_EX_CLIENTEDGE,
                 wide("EDIT").as_ptr(),
                 wide("").as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
+                SINGLE_LINE_DIALOG_EDIT_STYLE,
                 edit_left,
                 row,
                 edit_width,
@@ -9817,7 +11902,7 @@ unsafe extern "system" fn sftp_permissions_dialog_proc(
                 WS_EX_CLIENTEDGE,
                 wide("EDIT").as_ptr(),
                 wide("").as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
+                SINGLE_LINE_DIALOG_EDIT_STYLE,
                 edit_left,
                 row,
                 360,
@@ -10013,7 +12098,7 @@ unsafe extern "system" fn archive_create_dialog_proc(
                 lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
             let ptr = (*create).lpCreateParams as *mut ArchiveCreateDialogState;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-            1
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CREATE => {
             let Some(state) = archive_create_dialog_state_mut(hwnd) else {
@@ -10053,7 +12138,7 @@ unsafe extern "system" fn archive_create_dialog_proc(
             let format_label = CreateWindowExW(
                 0,
                 wide("STATIC").as_ptr(),
-                wide(&make_access_label("Rodzaj archiwum lub obrazu:")).as_ptr(),
+                wide("&Rodzaj archiwum lub obrazu:").as_ptr(),
                 WS_CHILD | WS_VISIBLE,
                 field_left,
                 row + 4,
@@ -10092,7 +12177,7 @@ unsafe extern "system" fn archive_create_dialog_proc(
             let name_label = CreateWindowExW(
                 0,
                 wide("STATIC").as_ptr(),
-                wide(&make_access_label("Nazwa pliku:")).as_ptr(),
+                wide("&Nazwa pliku:").as_ptr(),
                 WS_CHILD | WS_VISIBLE,
                 field_left,
                 row + 4,
@@ -10107,7 +12192,7 @@ unsafe extern "system" fn archive_create_dialog_proc(
                 WS_EX_CLIENTEDGE,
                 wide("EDIT").as_ptr(),
                 wide(&state.initial_name).as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
+                SINGLE_LINE_DIALOG_EDIT_STYLE,
                 edit_left,
                 row,
                 edit_width,
@@ -10122,7 +12207,7 @@ unsafe extern "system" fn archive_create_dialog_proc(
             let level_label = CreateWindowExW(
                 0,
                 wide("STATIC").as_ptr(),
-                wide(&make_access_label("Stopień kompresji:")).as_ptr(),
+                wide("Stopień &kompresji:").as_ptr(),
                 WS_CHILD | WS_VISIBLE,
                 field_left,
                 row + 4,
@@ -10156,7 +12241,7 @@ unsafe extern "system" fn archive_create_dialog_proc(
             let encrypted_hwnd = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
-                wide("Szyfruj archiwum").as_ptr(),
+                wide("&Szyfruj archiwum").as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
                 edit_left,
                 row,
@@ -10172,7 +12257,7 @@ unsafe extern "system" fn archive_create_dialog_proc(
             let encryption_label = CreateWindowExW(
                 0,
                 wide("STATIC").as_ptr(),
-                wide(&make_access_label("Rodzaj szyfrowania:")).as_ptr(),
+                wide("&Metoda szyfrowania:").as_ptr(),
                 WS_CHILD | WS_VISIBLE,
                 field_left,
                 row + 4,
@@ -10211,7 +12296,7 @@ unsafe extern "system" fn archive_create_dialog_proc(
             let password_label = CreateWindowExW(
                 0,
                 wide("STATIC").as_ptr(),
-                wide(&make_access_label("Hasło:")).as_ptr(),
+                wide("&Hasło:").as_ptr(),
                 WS_CHILD | WS_VISIBLE,
                 field_left,
                 row + 4,
@@ -10226,7 +12311,7 @@ unsafe extern "system" fn archive_create_dialog_proc(
                 WS_EX_CLIENTEDGE,
                 wide("EDIT").as_ptr(),
                 wide("").as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_PASSWORD,
+                SINGLE_LINE_DIALOG_EDIT_STYLE | ES_PASSWORD,
                 edit_left,
                 row,
                 edit_width,
@@ -10241,7 +12326,7 @@ unsafe extern "system" fn archive_create_dialog_proc(
             let volume_label = CreateWindowExW(
                 0,
                 wide("STATIC").as_ptr(),
-                wide(&make_access_label("Rozmiar części:")).as_ptr(),
+                wide("Rozm&iar części:").as_ptr(),
                 WS_CHILD | WS_VISIBLE,
                 field_left,
                 row + 4,
@@ -10256,7 +12341,7 @@ unsafe extern "system" fn archive_create_dialog_proc(
                 WS_EX_CLIENTEDGE,
                 wide("EDIT").as_ptr(),
                 wide("").as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
+                SINGLE_LINE_DIALOG_EDIT_STYLE,
                 edit_left,
                 row,
                 edit_width,
@@ -10271,7 +12356,7 @@ unsafe extern "system" fn archive_create_dialog_proc(
             let ok_hwnd = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
-                wide("Utwórz").as_ptr(),
+                wide("&Utwórz").as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
                 350,
                 row,
@@ -10285,7 +12370,7 @@ unsafe extern "system" fn archive_create_dialog_proc(
             let cancel_hwnd = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
-                wide("Anuluj").as_ptr(),
+                wide("&Anuluj").as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
                 448,
                 row,
@@ -10377,6 +12462,20 @@ unsafe extern "system" fn archive_create_dialog_proc(
                         }
                         let format_index =
                             SendMessageW(state.format_hwnd, CB_GETCURSEL, 0, 0).max(0) as usize;
+                        let format = ArchiveFormat::from_index(format_index);
+                        let encrypted = is_button_checked(state.encrypted_hwnd);
+                        if let Some(reason) =
+                            archive_create_option_error(format, state.single_file_source, encrypted)
+                        {
+                            let mut lines = state.prompt_lines.clone();
+                            lines[0] = reason.to_string();
+                            populate_listbox_lines(state.info_hwnd, &lines);
+                            SetFocus(state.format_hwnd);
+                            if let Some(app) = app_state_mut(state.owner) {
+                                app.nvda.speak(reason);
+                            }
+                            return 0;
+                        }
                         let level_index =
                             SendMessageW(state.level_hwnd, CB_GETCURSEL, 0, 0).max(0) as usize;
                         let level = [0u8, 1, 5, 9].get(level_index).copied().unwrap_or(5);
@@ -10388,10 +12487,10 @@ unsafe extern "system" fn archive_create_dialog_proc(
                             "AES-256"
                         };
                         state.result = Some(ArchiveCreateOptions {
-                            format: ArchiveFormat::from_index(format_index),
+                            format,
                             name: name.trim().to_string(),
                             compression_level: level,
-                            encrypted: is_button_checked(state.encrypted_hwnd),
+                            encrypted,
                             encryption: encryption.to_string(),
                             password: read_window_text(state.password_hwnd),
                             volume_size: read_window_text(state.volume_hwnd).trim().to_string(),
@@ -10403,6 +12502,28 @@ unsafe extern "system" fn archive_create_dialog_proc(
                 }
                 ID_DIALOG_CANCEL => {
                     DestroyWindow(hwnd);
+                    0
+                }
+                ID_ARCHIVE_TYPE | ID_ARCHIVE_LEVEL | ID_ARCHIVE_ENCRYPTION
+                    if hiword(wparam as u32) == CBN_DROPDOWN as u16 =>
+                {
+                    if let Some(state) = archive_create_dialog_state_mut(hwnd) {
+                        let combo = lparam as HWND;
+                        let index = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+                        state.dropdown_selection = usize::try_from(index).ok().map(|index| (combo, index));
+                    }
+                    0
+                }
+                ID_ARCHIVE_TYPE if hiword(wparam as u32) == CBN_SELCHANGE as u16 => {
+                    if let Some(state) = archive_create_dialog_state_mut(hwnd) {
+                        populate_listbox_lines(state.info_hwnd, &state.prompt_lines);
+                    }
+                    0
+                }
+                ID_ARCHIVE_ENCRYPTED if hiword(wparam as u32) == 0 => {
+                    if let Some(state) = archive_create_dialog_state_mut(hwnd) {
+                        populate_listbox_lines(state.info_hwnd, &state.prompt_lines);
+                    }
                     0
                 }
                 _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -10443,7 +12564,7 @@ unsafe extern "system" fn discovery_dialog_proc(
                 lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
             let ptr = (*create).lpCreateParams as *mut DiscoveryDialogState;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-            1
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CREATE => {
             let Some(state) = discovery_dialog_state_mut(hwnd) else {
@@ -10720,12 +12841,15 @@ unsafe extern "system" fn dialog_listbox_subclass_proc(
 ) -> LRESULT {
     let default_id = (ref_data >> 16) as i32;
     let cancel_id = (ref_data & 0xffff) as i32;
+    let parent = windows_sys::Win32::UI::WindowsAndMessaging::GetParent(hwnd);
+    if matches!(msg, WM_KEYDOWN | WM_CHAR) && select_operation_number(parent, msg, wparam, lparam) {
+        return 0;
+    }
     match msg {
         WM_GETDLGCODE => {
             return DefSubclassProc(hwnd, msg, wparam, lparam) | 0x0002;
         }
         WM_KEYDOWN if wparam as u32 == 0x09 => {
-            let parent = windows_sys::Win32::UI::WindowsAndMessaging::GetParent(hwnd);
             SendMessageW(
                 parent,
                 WM_DIALOG_NAVIGATE,
@@ -10735,12 +12859,13 @@ unsafe extern "system" fn dialog_listbox_subclass_proc(
             return 0;
         }
         WM_KEYDOWN if wparam as u32 == 0x0D => {
-            let parent = windows_sys::Win32::UI::WindowsAndMessaging::GetParent(hwnd);
-            SendMessageW(parent, WM_COMMAND, default_id as WPARAM, 0);
+            let selected_id = operation_prompt_state_mut(parent)
+                .and_then(|state| state.chosen_number.and_then(|index| state.buttons.get(index)))
+                .map_or(default_id, |button| button.id);
+            SendMessageW(parent, WM_COMMAND, selected_id as WPARAM, 0);
             return 0;
         }
         WM_KEYDOWN if wparam as u32 == 0x1B && cancel_id != 0 => {
-            let parent = windows_sys::Win32::UI::WindowsAndMessaging::GetParent(hwnd);
             SendMessageW(parent, WM_COMMAND, cancel_id as WPARAM, 0);
             return 0;
         }
@@ -10760,14 +12885,19 @@ unsafe extern "system" fn dialog_button_subclass_proc(
     subclass_id: usize,
     _ref_data: usize,
 ) -> LRESULT {
+    let parent = windows_sys::Win32::UI::WindowsAndMessaging::GetParent(hwnd);
+    if matches!(msg, WM_KEYDOWN | WM_CHAR) && select_operation_number(parent, msg, wparam, lparam) {
+        return 0;
+    }
     match msg {
         WM_GETDLGCODE => {
             return DefSubclassProc(hwnd, msg, wparam, lparam) | 0x0002;
         }
         WM_SETFOCUS => {
-            let parent = windows_sys::Win32::UI::WindowsAndMessaging::GetParent(hwnd);
             if let Some(state) = operation_prompt_state_mut(parent) {
-                speak_control_text(state.owner, hwnd);
+                if state.ready && (state.details || GetForegroundWindow() != parent) {
+                    speak_control_text(state.owner, hwnd);
+                }
             } else if let Some(state) = input_dialog_state_mut(parent) {
                 speak_control_text(state.owner, hwnd);
             } else if let Some(state) = search_dialog_state_mut(parent) {
@@ -10779,7 +12909,6 @@ unsafe extern "system" fn dialog_button_subclass_proc(
             }
         }
         WM_KEYDOWN if wparam as u32 == 0x09 => {
-            let parent = windows_sys::Win32::UI::WindowsAndMessaging::GetParent(hwnd);
             SendMessageW(
                 parent,
                 WM_DIALOG_NAVIGATE,
@@ -10789,13 +12918,11 @@ unsafe extern "system" fn dialog_button_subclass_proc(
             return 0;
         }
         WM_KEYDOWN if wparam as u32 == 0x0D => {
-            let parent = windows_sys::Win32::UI::WindowsAndMessaging::GetParent(hwnd);
             let id = GetDlgCtrlID(hwnd);
             SendMessageW(parent, WM_COMMAND, id as WPARAM, hwnd as LPARAM);
             return 0;
         }
         WM_KEYDOWN if wparam as u32 == 0x1B => {
-            let parent = windows_sys::Win32::UI::WindowsAndMessaging::GetParent(hwnd);
             SendMessageW(
                 parent,
                 WM_COMMAND,
@@ -10876,7 +13003,7 @@ unsafe extern "system" fn progress_button_subclass_proc(
 
 unsafe fn speak_progress_line(owner: HWND, lines: &[String], index: usize) {
     if let Some(line) = lines.get(index) {
-        if let Some(app) = app_state_mut(owner) {
+        if let Some(app) = numbered_choices::owner_app(owner) {
             app.nvda.speak(line);
         }
     }
@@ -10886,7 +13013,7 @@ unsafe fn speak_dialog_list_selection(owner: HWND, list_hwnd: HWND, lines: &[Str
     let index = SendMessageW(list_hwnd, LB_GETCURSEL, 0, 0);
     if index >= 0 {
         if let Some(line) = lines.get(index as usize) {
-            if let Some(app) = app_state_mut(owner) {
+            if let Some(app) = app_state_mut(GetAncestor(owner, GA_ROOTOWNER)) {
                 app.nvda.speak(line);
             }
         }
@@ -10894,11 +13021,11 @@ unsafe fn speak_dialog_list_selection(owner: HWND, list_hwnd: HWND, lines: &[Str
 }
 
 unsafe fn speak_control_text(owner: HWND, control_hwnd: HWND) {
-    let text = read_window_text(control_hwnd);
+    let text = command_context::clean_caption(&read_window_text(control_hwnd));
     if text.is_empty() {
         return;
     }
-    if let Some(app) = app_state_mut(owner) {
+    if let Some(app) = numbered_choices::owner_app(owner) {
         app.nvda.speak(&text);
     }
 }
@@ -11061,7 +13188,7 @@ unsafe extern "system" fn progress_dialog_proc(
                 lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
             let ptr = (*create).lpCreateParams as *mut ProgressDialogState;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-            1
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CREATE => {
             let Some(state) = progress_dialog_state_mut(hwnd) else {
@@ -11099,12 +13226,26 @@ unsafe extern "system" fn progress_dialog_proc(
             );
             SendMessageW(info_hwnd, 0x0030, font as WPARAM, 1);
             SendMessageW(action_hwnd, 0x0030, font as WPARAM, 1);
-            set_progress_text(info_hwnd, &state.lines, state.current_line);
+            if state.options.details_on_request {
+                SetWindowTextW(info_hwnd, wide("Strzałki góra i dół odczytują szczegóły.").as_ptr());
+            } else {
+                set_progress_text(info_hwnd, &state.lines, state.current_line);
+            }
             SetWindowSubclass(action_hwnd, Some(progress_button_subclass_proc), 1, 0);
             state.info_hwnd = info_hwnd;
             state.action_hwnd = action_hwnd;
-            SetFocus(action_hwnd);
-            speak_control_text(state.owner, action_hwnd);
+            if !state.options.defer_open {
+                SetFocus(action_hwnd);
+                speak_control_text(state.owner, action_hwnd);
+            }
+            0
+        }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam == PROGRESS_SHOW_TIMER => {
+            KillTimer(hwnd, PROGRESS_SHOW_TIMER);
+            if let Some(state) = progress_dialog_state_mut(hwnd) && state.running {
+                ShowWindow(hwnd, SW_SHOW);
+                SetFocus(state.action_hwnd);
+            }
             0
         }
         WM_DIALOG_NAVIGATE => {
@@ -11131,29 +13272,17 @@ unsafe extern "system" fn progress_dialog_proc(
                     (state.current_line + 1).min(state.lines.len().saturating_sub(1));
             }
             if !state.info_hwnd.is_null() {
-                set_progress_text(state.info_hwnd, &state.lines, state.current_line);
+                if state.options.details_on_request {
+                    SetWindowTextW(state.info_hwnd, wide(&state.lines[state.current_line]).as_ptr());
+                } else {
+                    set_progress_text(state.info_hwnd, &state.lines, state.current_line);
+                }
             }
             speak_progress_line(state.owner, &state.lines, state.current_line);
             0
         }
         WM_KEYDOWN if matches!(wparam as u32, 0x26 | 0x28) => {
-            let Some(state) = progress_dialog_state_mut(hwnd) else {
-                return 0;
-            };
-            if state.lines.is_empty() {
-                return 0;
-            }
-            if wparam as u32 == 0x26 {
-                state.current_line = state.current_line.saturating_sub(1);
-            } else {
-                state.current_line =
-                    (state.current_line + 1).min(state.lines.len().saturating_sub(1));
-            }
-            if !state.info_hwnd.is_null() {
-                set_progress_text(state.info_hwnd, &state.lines, state.current_line);
-            }
-            speak_progress_line(state.owner, &state.lines, state.current_line);
-            0
+            SendMessageW(hwnd, WM_PROGRESS_NAVIGATE, usize::from(wparam == 0x28), 0)
         }
         WM_COMMAND => {
             let id = loword(wparam as u32) as i32;
@@ -11195,72 +13324,71 @@ unsafe extern "system" fn progress_dialog_proc(
                             ProgressEvent::Update(lines) => (lines, None),
                             _ => unreachable!(),
                         };
-                        if let Some(value) = value {
-                            let next = value.min(99);
-                            if next > state.spoken_percent {
-                                let message = (state.spoken_percent + 1..=next)
-                                    .map(|p| format!("{p} procent"))
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                state.spoken_percent = next;
-                                if let Some(app) = app_state_mut(state.owner) {
-                                    app.nvda.speak_non_interrupting(&message);
-                                }
-                            }
+                        if let Some(percent) = value.and_then(|percent| {
+                            state.spoken_progress.observe(percent, Instant::now())
+                        }) && let Some(app) = app_state_mut(state.owner)
+                        {
+                            app.nvda
+                                .speak_non_interrupting(&format!("{percent} procent"));
                         }
                         state.lines = lines;
                         state.current_line =
                             state.current_line.min(state.lines.len().saturating_sub(1));
-                        if !state.info_hwnd.is_null() {
+                        // Win32 exposes static dialog text to screen readers when focus enters.
+                        if !state.options.details_on_request && !state.info_hwnd.is_null() {
                             set_progress_text(state.info_hwnd, &state.lines, state.current_line);
                         }
                     }
-                    ProgressEvent::Conflict { destination } => {
+                    ProgressEvent::Conflict { destination, can_keep_both, backup } => {
+                        let hidden = state.options.defer_open && IsWindowVisible(hwnd) == 0;
+                        if hidden {
+                            KillTimer(hwnd, PROGRESS_SHOW_TIMER);
+                        }
                         let nvda = app_state_mut(state.owner).map(|app| &app.nvda);
+                        let choices = if can_keep_both {
+                            "Zachowaj obie wersje, zastąp, pomiń albo anuluj operację."
+                        } else {
+                            "Zastąp, pomiń albo anuluj operację."
+                        };
+                        let mut lines = vec!["Element docelowy już istnieje.".to_string(), destination.display().to_string()];
+                        if let Some(description) = backup.description() {
+                            lines.push(description.to_owned());
+                        }
+                        lines.push(choices.to_string());
                         let result = show_choice_prompt(
                             hwnd,
                             "Konflikt nazw",
-                            vec![
-                                "Element docelowy już istnieje.".to_string(),
-                                destination.display().to_string(),
-                                "Wybierz zastąp, pomiń albo anuluj operację.".to_string(),
-                            ],
-                            vec![
-                                DialogButton {
-                                    id: ID_DIALOG_REPLACE,
-                                    label: "Zastąp",
-                                    is_default: true,
-                                },
-                                DialogButton {
-                                    id: ID_DIALOG_SKIP,
-                                    label: "Pomiń",
-                                    is_default: false,
-                                },
-                                DialogButton {
-                                    id: ID_DIALOG_CANCEL,
-                                    label: "Anuluj",
-                                    is_default: false,
-                                },
-                            ],
+                            lines,
+                            conflict_buttons(can_keep_both),
                             nvda,
                         );
                         let choice = match result {
+                            ID_DIALOG_KEEP_BOTH => ConflictChoice::KeepBoth,
                             ID_DIALOG_REPLACE => ConflictChoice::Replace,
                             ID_DIALOG_SKIP => ConflictChoice::Skip,
                             _ => ConflictChoice::Cancel,
                         };
                         let _ = state.conflict_response_sender.send(choice);
-                        SetFocus(state.action_hwnd);
+                        if !hidden {
+                            SetFocus(state.action_hwnd);
+                        } else if !matches!(choice, ConflictChoice::Cancel)
+                            && SetTimer(hwnd, PROGRESS_SHOW_TIMER, PROGRESS_OPEN_DELAY_MS, None) == 0
+                        {
+                            ShowWindow(hwnd, SW_SHOW);
+                            SetFocus(state.action_hwnd);
+                        }
                     }
                     ProgressEvent::Finished {
                         lines,
                         speech,
                         outcome,
                     } => {
-                        let should_auto_close = state.auto_close_on_success
-                            && matches!(outcome, WorkerOutcome::Success);
-                        let should_auto_close_retryable = state.auto_close_on_retryable_error
-                            && matches!(&outcome, WorkerOutcome::Error(message) if is_sftp_retry_message(message));
+                        if state.options.defer_open {
+                            KillTimer(hwnd, PROGRESS_SHOW_TIMER);
+                        }
+                        let should_auto_close = (state.options.auto_close_on_success && outcome == WorkerOutcome::Success)
+                            || (state.options.auto_close_on_cancel && outcome == WorkerOutcome::Canceled);
+                        let should_auto_close_retryable = state.options.closes_for_sftp_retry(&outcome);
                         state.lines = lines;
                         state.running = false;
                         state.current_line =
@@ -11268,24 +13396,31 @@ unsafe extern "system" fn progress_dialog_proc(
                         if let Ok(mut shared_outcome) = state.shared_outcome.lock() {
                             *shared_outcome = outcome;
                         }
-                        if !state.info_hwnd.is_null() {
-                            set_progress_text(state.info_hwnd, &state.lines, state.current_line);
-                        }
                         if should_auto_close || should_auto_close_retryable {
                             let owner = state.owner;
                             state.done = true;
                             DestroyWindow(hwnd);
                             if !should_auto_close_retryable && !speech.is_empty() {
-                                if let Some(app) = app_state_mut(owner) {
+                                if let Some(app) = numbered_choices::owner_app(owner) {
                                     app.nvda.speak(&speech);
                                 }
                             }
                             return 0;
                         }
+                        if !state.info_hwnd.is_null() {
+                            if state.options.details_on_request {
+                                SetWindowTextW(state.info_hwnd, wide(&speech).as_ptr());
+                            } else {
+                                set_progress_text(state.info_hwnd, &state.lines, state.current_line);
+                            }
+                        }
                         SetWindowTextW(state.action_hwnd, wide("Zamknij").as_ptr());
                         EnableWindow(state.action_hwnd, 1);
+                        if state.options.defer_open {
+                            ShowWindow(hwnd, SW_SHOW);
+                        }
                         SetFocus(state.action_hwnd);
-                        if let Some(app) = app_state_mut(state.owner) {
+                        if let Some(app) = numbered_choices::owner_app(state.owner) {
                             app.nvda.speak(&format!("{speech}. Zamknij, przycisk"));
                         }
                     }
@@ -11332,7 +13467,7 @@ unsafe extern "system" fn operation_prompt_dialog_proc(
                 lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
             let ptr = (*create).lpCreateParams as *mut OperationPromptState;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-            1
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CREATE => {
             let Some(state) = operation_prompt_state_mut(hwnd) else {
@@ -11340,52 +13475,53 @@ unsafe extern "system" fn operation_prompt_dialog_proc(
             };
 
             let font = GetStockObject(17) as HFONT;
-            let list_height = dialog_list_height(state.lines.len());
-            let list_hwnd = CreateWindowExW(
-                WS_EX_CLIENTEDGE,
-                wide("LISTBOX").as_ptr(),
-                wide("").as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32,
-                12,
-                12,
-                420,
-                list_height,
-                hwnd,
-                ID_DIALOG_INFO as HMENU,
-                GetModuleHandleW(null()),
-                null_mut(),
-            );
-            SendMessageW(list_hwnd, 0x0030, font as WPARAM, 1);
-            populate_listbox_lines(list_hwnd, &state.lines);
-            let default_id = state
-                .buttons
-                .iter()
-                .find(|button| button.is_default)
-                .map(|button| button.id)
-                .unwrap_or(ID_DIALOG_OK);
-            let cancel_id = state
-                .buttons
-                .iter()
-                .find(|button| button.id == ID_DIALOG_CANCEL)
-                .map(|button| button.id)
-                .unwrap_or(default_id);
-            SetWindowSubclass(
-                list_hwnd,
-                Some(dialog_listbox_subclass_proc),
-                3,
-                pack_dialog_button_ids(default_id, cancel_id),
-            );
+            let content_width = operation_prompt_content_width(&state.buttons);
+            if state.details {
+                let info = CreateWindowExW(
+                    WS_EX_CLIENTEDGE,
+                    wide("LISTBOX").as_ptr(),
+                    wide("").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32,
+                    12, 12, content_width, state.content_height,
+                    hwnd, ID_DIALOG_INFO as HMENU, GetModuleHandleW(null()), null_mut(),
+                );
+                if info.is_null() {
+                    return -1;
+                }
+                SendMessageW(info, 0x0030, font as WPARAM, 1);
+                populate_listbox_lines(info, &state.lines);
+                SetWindowSubclass(
+                    info,
+                    Some(dialog_listbox_subclass_proc),
+                    3,
+                    pack_dialog_button_ids(ID_DIALOG_OK, ID_DIALOG_OK),
+                );
+                state.info_hwnd = info;
+            } else {
+                const SS_NOPREFIX: u32 = 0x0080;
+                let question = wide(&state.lines.join("\r\n"));
+                let info = CreateWindowExW(
+                    0, wide("STATIC").as_ptr(), question.as_ptr(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+                    12, 12, content_width, state.content_height,
+                    hwnd, ID_DIALOG_INFO as HMENU, GetModuleHandleW(null()), null_mut(),
+                );
+                if info.is_null() {
+                    return -1;
+                }
+                SendMessageW(info, 0x0030, font as WPARAM, 1);
+            }
 
-            let button_width = 96;
-            let button_gap = 12;
-            let button_count = state.buttons.len() as i32;
-            let total_width =
-                button_count * button_width + (button_count.saturating_sub(1) * button_gap);
-            let button_left = 12 + (420 - total_width).max(0);
-            let button_top = 24 + list_height;
+            let mut button_left = 12 + content_width - operation_prompt_buttons_width(&state.buttons);
+            let button_top = 24 + state.content_height;
             let mut button_hwnds = Vec::with_capacity(state.buttons.len());
 
             for (index, button) in state.buttons.iter().enumerate() {
+                let button_width = operation_prompt_button_width(button);
+                let label = if state.buttons.len() > 1 && index < 9 {
+                    format!("{}, {}", button.label, index + 1)
+                } else {
+                    button.label.to_owned()
+                };
                 let style = if button.is_default {
                     BS_DEFPUSHBUTTON as u32
                 } else {
@@ -11394,9 +13530,9 @@ unsafe extern "system" fn operation_prompt_dialog_proc(
                 let control = CreateWindowExW(
                     0,
                     wide("BUTTON").as_ptr(),
-                    wide(button.label).as_ptr(),
+                    wide(&label).as_ptr(),
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
-                    button_left + (index as i32 * (button_width + button_gap)),
+                    button_left,
                     button_top,
                     button_width,
                     28,
@@ -11406,23 +13542,22 @@ unsafe extern "system" fn operation_prompt_dialog_proc(
                     null_mut(),
                 );
                 SendMessageW(control, 0x0030, font as WPARAM, 1);
+                if control.is_null() {
+                    return -1;
+                }
                 SetWindowSubclass(control, Some(dialog_button_subclass_proc), 6 + index, 0);
                 button_hwnds.push(control);
+                button_left += button_width + 12;
             }
-            state.info_hwnd = list_hwnd;
             state.button_hwnds = button_hwnds;
-            SetFocus(list_hwnd);
-            speak_dialog_list_selection(state.owner, list_hwnd, &state.lines);
             0
         }
         WM_DIALOG_NAVIGATE => {
             let Some(state) = operation_prompt_state_mut(hwnd) else {
                 return 0;
             };
-            let mut order = Vec::with_capacity(1 + state.button_hwnds.len());
-            order.push(state.info_hwnd);
-            order.extend(state.button_hwnds.iter().copied());
-            focus_in_order(&order, lparam as HWND, wparam != 0);
+            state.chosen_number = None;
+            state.navigate(lparam as HWND, wparam != 0);
             0
         }
         WM_COMMAND => {
@@ -11430,6 +13565,7 @@ unsafe extern "system" fn operation_prompt_dialog_proc(
             let code = hiword(wparam as u32);
             if id == ID_DIALOG_INFO && code == LBN_SELCHANGE as u16 {
                 if let Some(state) = operation_prompt_state_mut(hwnd) {
+                    state.chosen_number = None;
                     speak_dialog_list_selection(state.owner, lparam as HWND, &state.lines);
                     return 0;
                 }
@@ -11476,10 +13612,60 @@ unsafe fn show_input_dialog(
     initial: &str,
     nvda: Option<&NvdaController>,
 ) -> Option<String> {
+    show_input_dialog_with_labels(
+        owner,
+        InputDialogLabels {
+            title,
+            field: prompt,
+            instructions: None,
+            accept: "OK",
+            cancel: "Anuluj",
+        },
+        initial,
+        nvda,
+    )
+}
+
+struct InputDialogLabels<'a> {
+    title: &'a str,
+    field: &'a str,
+    instructions: Option<&'a str>,
+    accept: &'static str,
+    cancel: &'static str,
+}
+
+const RENAME_DIALOG: InputDialogLabels<'static> = InputDialogLabels {
+    title: "Zmiana nazwy",
+    field: "Nowa nazwa",
+    instructions: None,
+    accept: "&Zmień nazwę",
+    cancel: "&Anuluj",
+};
+
+const NEW_FOLDER_DIALOG: InputDialogLabels<'static> = InputDialogLabels {
+    title: "Nowy folder",
+    field: "Nazwa folderu",
+    instructions: None,
+    accept: "&Utwórz folder",
+    cancel: "&Anuluj",
+};
+
+unsafe fn show_input_dialog_with_labels(
+    owner: HWND,
+    labels: InputDialogLabels<'_>,
+    initial: &str,
+    nvda: Option<&NvdaController>,
+) -> Option<String> {
+    let prompt_lines = match labels.instructions {
+        Some(text) => dialog_lines(text),
+        None => vec![format!("Uzupełnij pole {}.", labels.field.trim().trim_end_matches(':'))],
+    };
     let mut state = Box::new(InputDialogState {
         owner,
-        prompt: prompt.to_string(),
-        prompt_lines: dialog_lines(prompt),
+        prompt: labels.field.to_string(),
+        prompt_lines,
+        accept_label: labels.accept,
+        cancel_label: labels.cancel,
         initial: initial.to_string(),
         result: None,
         done: false,
@@ -11493,13 +13679,14 @@ unsafe fn show_input_dialog(
     let ptr = &mut *state as *mut InputDialogState;
     EnableWindow(owner, 0);
     if let Some(nvda) = nvda {
-        nvda.speak_non_interrupting(&format!("{title}, {prompt}"));
+        let guidance = labels.instructions.unwrap_or(labels.field);
+        nvda.speak_non_interrupting(&format!("{}, {guidance}", labels.title));
     }
     let prompt_height = dialog_list_height(state.prompt_lines.len());
     let hwnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
         wide(INPUT_DIALOG_CLASS).as_ptr(),
-        wide(title).as_ptr(),
+        wide(labels.title).as_ptr(),
         WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -11516,6 +13703,7 @@ unsafe fn show_input_dialog(
         return None;
     }
 
+    SetFocus(state.edit_hwnd);
     let mut message: MSG = std::mem::zeroed();
     while !state.done && GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
         if message.message == WM_KEYDOWN {
@@ -11588,38 +13776,57 @@ unsafe fn show_input_dialog(
     }
 }
 
-unsafe fn show_search_dialog(owner: HWND, nvda: Option<&NvdaController>) -> Option<(String, bool)> {
+unsafe fn show_search_dialog(
+    owner: HWND,
+    nvda: Option<&NvdaController>,
+    roots: &[PathBuf],
+    initial: &str,
+) -> Option<SearchDialogResult> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_DOWN;
+
+    let title = "Wyszukiwanie";
     let mut state = Box::new(SearchDialogState {
         owner,
+        initial: initial.to_owned(),
         result: None,
         done: false,
-        accepted: false,
         prompt_lines: vec![
-            "Wpisz nazwę lub wyrażenie regularne do wyszukania.".to_string(),
-            "Użyj przycisków Szukaj w katalogu albo Szukaj rekurencyjnie.".to_string(),
+            search_pattern::HINT.to_owned(),
+            "Enter szuka także w podfolderach. Strzałka w dół w polu wyszukiwania pokazuje ostatnie frazy.".to_owned(),
+            "Alt+H otwiera historię fraz. Alt+W otwiera zapisane wyszukiwania.".to_owned(),
+            "Alt+Z zmienia zakres wyszukiwania.".to_owned(),
         ],
         prompt_hwnd: null_mut(),
         edit_hwnd: null_mut(),
         local_hwnd: null_mut(),
         recursive_hwnd: null_mut(),
+        scope_hwnd: null_mut(),
+        history_hwnd: null_mut(),
+        saved_hwnd: null_mut(),
         cancel_hwnd: null_mut(),
     });
+    if roots.is_empty() {
+        state.prompt_lines.push("Wybierz Zakres, aby dodać folder lub dysk.".to_owned());
+    }
+    state.prompt_lines.extend(
+        roots.iter().map(|root| format!("Szukaj w folderze {}", root.display())),
+    );
 
     let ptr = &mut *state as *mut SearchDialogState;
     EnableWindow(owner, 0);
     if let Some(nvda) = nvda {
-        nvda.speak_non_interrupting("Wyszukiwanie, pole edycji");
+        nvda.speak_non_interrupting(&format!("{title}, pole edycji. Strzałka w dół pokazuje historię fraz."));
     }
     let prompt_height = dialog_list_height(state.prompt_lines.len());
     let hwnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
         wide(SEARCH_DIALOG_CLASS).as_ptr(),
-        wide("Wyszukiwanie").as_ptr(),
+        wide(title).as_ptr(),
         WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        480,
-        128 + prompt_height,
+        552,
+        164 + prompt_height,
         owner,
         null_mut(),
         GetModuleHandleW(null()),
@@ -11633,17 +13840,32 @@ unsafe fn show_search_dialog(owner: HWND, nvda: Option<&NvdaController>) -> Opti
 
     let mut message: MSG = std::mem::zeroed();
     while !state.done && GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+        if message.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_SYSKEYDOWN
+            && GetKeyState(i32::from(VK_LMENU)) < 0
+            && !ctrl_pressed()
+        {
+            let command = match message.wParam as u8 {
+                b'Z' => Some(ID_DIALOG_SEARCH_SCOPE),
+                b'H' => Some(ID_DIALOG_SEARCH_HISTORY),
+                b'W' => Some(ID_DIALOG_SAVED_SEARCHES),
+                _ => None,
+            };
+            if let Some(command) = command {
+                SendMessageW(hwnd, WM_COMMAND, command as WPARAM, 0);
+                continue;
+            }
+        }
         if message.message == WM_KEYDOWN {
             let focused = GetFocus();
             if message.wParam as u32 == 0x09 {
-                let order = [
-                    state.prompt_hwnd,
-                    state.edit_hwnd,
-                    state.local_hwnd,
-                    state.recursive_hwnd,
-                    state.cancel_hwnd,
-                ];
-                focus_in_order(&order, focused, shift_pressed());
+                state.move_focus(focused, shift_pressed());
+                continue;
+            }
+            if message.wParam as u16 == VK_DOWN
+                && focused == state.edit_hwnd
+                && panel_key_modifiers() == Modifiers::NONE
+            {
+                SendMessageW(hwnd, WM_COMMAND, ID_DIALOG_SEARCH_HISTORY as WPARAM, 0);
                 continue;
             }
             if message.wParam as u32 == 0x0D {
@@ -11663,6 +13885,16 @@ unsafe fn show_search_dialog(owner: HWND, nvda: Option<&NvdaController>) -> Opti
                         ID_DIALOG_SEARCH_RECURSIVE as WPARAM,
                         state.recursive_hwnd as LPARAM,
                     );
+                    continue;
+                }
+                if let Some(command) = [
+                    (state.scope_hwnd, ID_DIALOG_SEARCH_SCOPE),
+                    (state.history_hwnd, ID_DIALOG_SEARCH_HISTORY),
+                    (state.saved_hwnd, ID_DIALOG_SAVED_SEARCHES),
+                ].into_iter().find_map(|(button, command)| {
+                    (!button.is_null() && button == focused).then_some(command)
+                }) {
+                    SendMessageW(hwnd, WM_COMMAND, command as WPARAM, 0);
                     continue;
                 }
                 if focused == state.cancel_hwnd {
@@ -11697,17 +13929,13 @@ unsafe fn show_search_dialog(owner: HWND, nvda: Option<&NvdaController>) -> Opti
     } else {
         SetFocus(owner);
     }
-    if state.accepted {
-        state.result.take()
-    } else {
-        None
-    }
+    state.result.take()
 }
 
 unsafe fn show_network_connection_dialog(
     owner: HWND,
+    title: &str,
     initial: Option<NetworkResource>,
-    nvda: Option<&NvdaController>,
 ) -> Option<NetworkResource> {
     let initial = initial.unwrap_or_default();
     let mut state = Box::new(NetworkDialogState {
@@ -11738,13 +13966,10 @@ unsafe fn show_network_connection_dialog(
 
     let ptr = &mut *state as *mut NetworkDialogState;
     EnableWindow(owner, 0);
-    if let Some(nvda) = nvda {
-        nvda.speak_non_interrupting("Dodaj połączenie sieciowe");
-    }
     let hwnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
         wide(NETWORK_DIALOG_CLASS).as_ptr(),
-        wide("Dodaj połączenie sieciowe").as_ptr(),
+        wide(title).as_ptr(),
         WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -11802,7 +14027,6 @@ unsafe fn show_network_connection_dialog(
 unsafe fn show_sftp_permissions_dialog(
     owner: HWND,
     prompt_lines: Vec<String>,
-    nvda: Option<&NvdaController>,
 ) -> Option<SftpPermissionChange> {
     let mut state = Box::new(SftpPermissionsDialogState {
         owner,
@@ -11821,9 +14045,6 @@ unsafe fn show_sftp_permissions_dialog(
 
     let ptr = &mut *state as *mut SftpPermissionsDialogState;
     EnableWindow(owner, 0);
-    if let Some(nvda) = nvda {
-        nvda.speak_non_interrupting("Uprawnienia SFTP");
-    }
     let hwnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
         wide(SFTP_PERMISSIONS_DIALOG_CLASS).as_ptr(),
@@ -11920,11 +14141,14 @@ unsafe fn show_sftp_permissions_dialog(
 unsafe fn show_archive_create_dialog(
     owner: HWND,
     initial_name: &str,
+    single_file_source: bool,
     nvda: Option<&NvdaController>,
 ) -> Option<ArchiveCreateOptions> {
     let mut state = Box::new(ArchiveCreateDialogState {
         owner,
         initial_name: initial_name.to_string(),
+        single_file_source,
+        dropdown_selection: None,
         result: None,
         done: false,
         accepted: false,
@@ -11972,8 +14196,27 @@ unsafe fn show_archive_create_dialog(
 
     let mut message: MSG = std::mem::zeroed();
     while !state.done && GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+        if message.message == WM_KEYDOWN && is_repeated_dialog_action(&message) {
+            continue;
+        }
         if message.message == WM_KEYDOWN {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+
             let focused = GetFocus();
+            if matches!(message.wParam as u16, VK_RETURN | VK_ESCAPE)
+                && [state.format_hwnd, state.level_hwnd, state.encryption_hwnd].contains(&focused)
+                && SendMessageW(focused, CB_GETDROPPEDSTATE, 0, 0) != 0
+            {
+                let selection = state.dropdown_selection.take();
+                SendMessageW(focused, WM_KEYDOWN, message.wParam, message.lParam);
+                if message.wParam as u16 == VK_ESCAPE
+                    && let Some((combo, index)) = selection
+                    && combo == focused
+                {
+                    SendMessageW(combo, CB_SETCURSEL, index, 0);
+                }
+                continue;
+            }
             if message.wParam as u32 == 0x09 {
                 let order = [
                     state.info_hwnd,
@@ -12137,12 +14380,74 @@ unsafe fn show_discovery_dialog(
     state.result.take()
 }
 
+fn is_repeated_dialog_action(message: &MSG) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+
+    // Bit 30 of WM_KEYDOWN records whether the key was already down.
+    message.lParam & (1 << 30) != 0
+        && matches!(message.wParam as u16, VK_RETURN | VK_ESCAPE)
+}
+
 unsafe fn show_operation_prompt(
     owner: HWND,
     title: &str,
     lines: Vec<String>,
     nvda: Option<&NvdaController>,
 ) -> bool {
+    show_default_operation_prompt(owner, title, lines, nvda, PromptKind::Choice)
+}
+
+unsafe fn show_transfer_prompt(
+    owner: HWND,
+    title: &str,
+    lines: Vec<String>,
+    nvda: Option<&NvdaController>,
+) -> bool {
+    show_default_operation_prompt(owner, title, lines, nvda, PromptKind::Transfer)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptKind {
+    Choice,
+    Transfer,
+    Details,
+}
+
+unsafe fn show_default_operation_prompt(
+    owner: HWND,
+    title: &str,
+    lines: Vec<String>,
+    nvda: Option<&NvdaController>,
+    kind: PromptKind,
+) -> bool {
+    show_prompt_window(
+        owner,
+        title,
+        lines,
+        vec![
+            DialogButton {
+                id: ID_DIALOG_OK,
+                label: "&Wykonaj",
+                is_default: true,
+            },
+            DialogButton {
+                id: ID_DIALOG_CANCEL,
+                label: "&Anuluj",
+                is_default: false,
+            },
+        ],
+        nvda,
+        kind,
+    ) == ID_DIALOG_OK
+}
+
+unsafe fn confirm_permanent_deletion(
+    owner: HWND,
+    title: &str,
+    mut lines: Vec<String>,
+    nvda: Option<&NvdaController>,
+) -> bool {
+    lines.insert(0, "Czy chcesz usunąć trwale? Trwałe usunięcie pomija Kosz Windows.".to_string());
     show_choice_prompt(
         owner,
         title,
@@ -12150,12 +14455,12 @@ unsafe fn show_operation_prompt(
         vec![
             DialogButton {
                 id: ID_DIALOG_OK,
-                label: "Wykonaj",
+                label: "&Usuń trwale",
                 is_default: true,
             },
             DialogButton {
                 id: ID_DIALOG_CANCEL,
-                label: "Anuluj",
+                label: "&Anuluj",
                 is_default: false,
             },
         ],
@@ -12169,7 +14474,7 @@ unsafe fn show_info_prompt(
     lines: Vec<String>,
     nvda: Option<&NvdaController>,
 ) {
-    let _ = show_choice_prompt(
+    let _ = show_prompt_window(
         owner,
         title,
         lines,
@@ -12179,7 +14484,80 @@ unsafe fn show_info_prompt(
             is_default: true,
         }],
         nvda,
+        PromptKind::Details,
     );
+}
+
+unsafe fn confirm_yes_no(
+    owner: HWND,
+    title: &str,
+    question: String,
+    nvda: &NvdaController,
+) -> bool {
+    show_choice_prompt(
+        owner,
+        title,
+        vec![question],
+        vec![
+            DialogButton {
+                id: ID_DIALOG_OK,
+                label: "&Tak",
+                is_default: false,
+            },
+            DialogButton {
+                id: ID_DIALOG_CANCEL,
+                label: "&Nie",
+                is_default: true,
+            },
+        ],
+        Some(nvda),
+    ) == ID_DIALOG_OK
+}
+
+unsafe fn select_operation_number(hwnd: HWND, message: u32, key: WPARAM, flags: LPARAM) -> bool {
+    let Some(index) = numbered_choices::index_for_dialog_message(message, key, panel_key_modifiers()) else {
+        return false;
+    };
+    let Some(state) = operation_prompt_state_mut(hwnd).filter(|state| state.buttons.len() > 1) else {
+        return false;
+    };
+    let Some(&button) = state.button_hwnds.get(index) else {
+        return false;
+    };
+    if flags & (1 << 30) != 0 {
+        return true;
+    }
+    if !state.require_enter {
+        let id = state.buttons[index].id;
+        let owner = state.owner;
+        speak_control_text(owner, button);
+        SendMessageW(hwnd, WM_COMMAND, id as WPARAM, button as LPARAM);
+        return true;
+    }
+    state.chosen_number = Some(index);
+    let owner = state.owner;
+    if GetFocus() == button {
+        speak_control_text(owner, button);
+    } else {
+        SetFocus(button);
+        if GetFocus() != button {
+            speak_control_text(owner, button);
+        }
+    }
+    true
+}
+
+impl OperationPromptState {
+    unsafe fn navigate(&self, current: HWND, previous: bool) {
+        if self.details {
+            let order: Vec<_> = std::iter::once(self.info_hwnd)
+                .chain(self.button_hwnds.iter().copied())
+                .collect();
+            focus_in_order(&order, current, previous);
+        } else {
+            focus_in_order(&self.button_hwnds, current, previous);
+        }
+    }
 }
 
 unsafe fn show_choice_prompt(
@@ -12189,27 +14567,49 @@ unsafe fn show_choice_prompt(
     buttons: Vec<DialogButton>,
     nvda: Option<&NvdaController>,
 ) -> i32 {
+    show_prompt_window(owner, title, lines, buttons, nvda, PromptKind::Choice)
+}
+
+unsafe fn show_prompt_window(
+    owner: HWND,
+    title: &str,
+    mut lines: Vec<String>,
+    buttons: Vec<DialogButton>,
+    nvda: Option<&NvdaController>,
+    kind: PromptKind,
+) -> i32 {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_LEFT, VK_RIGHT, VK_UP};
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsChild;
+
+    let details = kind == PromptKind::Details;
+    let require_enter = numbered_choices::requires_enter(owner);
+    if buttons.len() > 1 {
+        lines.push(numbered_choices::instruction(buttons.len(), require_enter));
+    }
+    let content_width = operation_prompt_content_width(&buttons);
+    let content_height = if details {
+        dialog_list_height(lines.len())
+    } else {
+        operation_prompt_text_height(owner, &lines, content_width)
+    };
     let mut state = Box::new(OperationPromptState {
         owner,
         lines,
         done: false,
         result: ID_DIALOG_CANCEL,
         buttons,
+        details,
+        content_height,
+        ready: false,
         info_hwnd: null_mut(),
         button_hwnds: Vec::new(),
+        chosen_number: None,
+        require_enter,
     });
 
     let ptr = &mut *state as *mut OperationPromptState;
+    let previous_focus = GetFocus();
     EnableWindow(owner, 0);
-    if let Some(nvda) = nvda {
-        let spoken = if state.lines.is_empty() {
-            title.to_string()
-        } else {
-            format!("{title}, {}", state.lines.join(", "))
-        };
-        nvda.speak_non_interrupting(&spoken);
-    }
-    let height = 92 + dialog_list_height(state.lines.len());
     let hwnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
         wide(OPERATION_PROMPT_DIALOG_CLASS).as_ptr(),
@@ -12217,42 +14617,91 @@ unsafe fn show_choice_prompt(
         WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        460,
-        height,
+        content_width + 40,
+        92 + content_height,
         owner,
         null_mut(),
         GetModuleHandleW(null()),
         ptr as _,
     );
 
-    if hwnd.is_null() {
-        EnableWindow(owner, 1);
-        return ID_DIALOG_CANCEL;
+    if !hwnd.is_null() {
+        let default = state.buttons.iter().position(|button| button.is_default).unwrap_or(0);
+        let initial_focus = if details {
+            state.info_hwnd
+        } else {
+            state.button_hwnds.get(default).copied().unwrap_or(hwnd)
+        };
+        SetFocus(initial_focus);
+        state.ready = true;
+        let background = GetForegroundWindow() != hwnd;
+        if let Some(nvda) = nvda && (kind != PromptKind::Transfer || background) {
+            let mut spoken = if kind == PromptKind::Transfer {
+                title.to_owned()
+            } else {
+                std::iter::once(title)
+                    .chain(state.lines.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            if !details && background && initial_focus != hwnd {
+                spoken.push_str(", ");
+                spoken.push_str(&command_context::clean_caption(&read_window_text(initial_focus)));
+            }
+            nvda.speak_non_interrupting(&spoken);
+        }
     }
 
     let mut message: MSG = std::mem::zeroed();
-    while !state.done && GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-        if message.message == WM_KEYDOWN {
+    while !hwnd.is_null() && !state.done && GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+        if (message.hwnd == hwnd || IsChild(hwnd, message.hwnd) != 0)
+            && matches!(message.message, WM_KEYDOWN | WM_CHAR)
+            && select_operation_number(hwnd, message.message, message.wParam, message.lParam)
+        {
+            continue;
+        }
+        if message.message == WM_KEYDOWN
+            && (message.hwnd == hwnd || IsChild(hwnd, message.hwnd) != 0)
+        {
+            if is_repeated_dialog_action(&message) {
+                continue;
+            }
             let focused = GetFocus();
+            let modifiers = panel_key_modifiers();
+            let key = message.wParam as u16;
+            if modifiers == Modifiers::NONE
+                && matches!(key, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN)
+                && state.button_hwnds.contains(&focused)
+            {
+                state.chosen_number = None;
+                focus_in_order(&state.button_hwnds, focused, matches!(key, VK_LEFT | VK_UP));
+                continue;
+            }
             if message.wParam as u32 == 0x09 {
-                let mut order = Vec::with_capacity(1 + state.button_hwnds.len());
-                order.push(state.info_hwnd);
-                order.extend(state.button_hwnds.iter().copied());
-                focus_in_order(&order, focused, shift_pressed());
+                state.chosen_number = None;
+                state.navigate(focused, shift_pressed());
                 continue;
             }
             if message.wParam as u32 == 0x0D {
-                if let Some((index, _button_hwnd)) = state
-                    .button_hwnds
-                    .iter()
-                    .enumerate()
-                    .find(|(_, button_hwnd)| **button_hwnd == focused)
-                {
-                    if let Some(button) = state.buttons.get(index) {
-                        SendMessageW(hwnd, WM_COMMAND, button.id as WPARAM, focused as LPARAM);
-                        continue;
-                    }
+                let button = if focused == state.info_hwnd {
+                    state.chosen_number.and_then(|index| state.buttons.get(index))
+                        .or_else(|| state.buttons.iter().find(|button| button.is_default))
+                } else if focused == hwnd {
+                    state.chosen_number.and_then(|index| state.buttons.get(index))
+                } else {
+                    state.button_hwnds.iter().position(|&button| button == focused)
+                        .and_then(|index| state.buttons.get(index))
+                };
+                if let Some(button) = button {
+                    SendMessageW(hwnd, WM_COMMAND, button.id as WPARAM, focused as LPARAM);
+                    continue;
                 }
+            }
+            if message.wParam as u32 == 0x1B
+                && (focused == state.info_hwnd || state.button_hwnds.contains(&focused))
+            {
+                SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                continue;
             }
         }
         if IsDialogMessageW(hwnd, &mut message) == 0 {
@@ -12264,10 +14713,75 @@ unsafe fn show_choice_prompt(
     EnableWindow(owner, 1);
     if let Some(app) = app_state_mut(owner) {
         SetFocus(app.panels[app.active_panel].list_hwnd);
+    } else if IsChild(owner, previous_focus) != 0
+        && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(previous_focus) != 0
+    {
+        SetFocus(previous_focus);
     } else {
         SetFocus(owner);
     }
     state.result
+}
+
+unsafe fn operation_prompt_text_height(owner: HWND, lines: &[String], width: i32) -> i32 {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_WORDBREAK, DrawTextW, GetDC, ReleaseDC,
+        SelectObject,
+    };
+
+    let dc = GetDC(owner);
+    if dc.is_null() {
+        return dialog_list_height(lines.len());
+    }
+    let previous_font = SelectObject(dc, GetStockObject(17));
+    let text = wide(&lines.join("\r\n"));
+    let mut rect = RECT { left: 0, top: 0, right: width, bottom: 0 };
+    DrawTextW(dc, text.as_ptr(), -1, &mut rect, DT_CALCRECT | DT_EDITCONTROL | DT_NOPREFIX | DT_WORDBREAK);
+    SelectObject(dc, previous_font);
+    ReleaseDC(owner, dc);
+    (rect.bottom + 8).max(40)
+}
+
+fn operation_prompt_button_width(button: &DialogButton) -> i32 {
+    (7 * button.label.chars().count() as i32 + 32).max(108)
+}
+
+fn operation_prompt_buttons_width(buttons: &[DialogButton]) -> i32 {
+    (buttons.iter().map(|button| operation_prompt_button_width(button) + 12).sum::<i32>() - 12).max(0)
+}
+
+fn operation_prompt_content_width(buttons: &[DialogButton]) -> i32 {
+    420.max(operation_prompt_buttons_width(buttons))
+}
+
+fn conflict_buttons(can_keep_both: bool) -> Vec<DialogButton> {
+    let mut buttons = Vec::new();
+    if can_keep_both {
+        buttons.push(DialogButton {
+            id: ID_DIALOG_KEEP_BOTH,
+            label: "Zachowaj &obie wersje",
+            is_default: true,
+        });
+    }
+    buttons.extend([
+        DialogButton {
+            id: ID_DIALOG_REPLACE,
+            label: "&Zastąp",
+            is_default: !can_keep_both,
+        },
+        DialogButton {
+            id: ID_DIALOG_SKIP,
+            label: "&Pomiń",
+            is_default: false,
+        },
+        DialogButton {
+            id: ID_DIALOG_CANCEL,
+            label: "&Anuluj",
+            is_default: false,
+        },
+    ]);
+    buttons
 }
 
 impl ProgressReporter {
@@ -12287,6 +14801,21 @@ impl ProgressReporter {
         result
     }
 
+    fn publish_copy(
+        &mut self,
+        action: impl FnOnce(&mut Self) -> io::Result<OperationResult>,
+    ) -> io::Result<OperationResult> {
+        let before = self.processed;
+        let parent = self.publication.pending;
+        self.publication.pending = parent.or(Some(before));
+        let result = action(self);
+        self.publication.pending = parent;
+        if !matches!(result, Ok(OperationResult::Done)) {
+            self.processed = before;
+        }
+        result
+    }
+
     fn new(
         sender: Sender<ProgressEvent>,
         notify_hwnd: HWND,
@@ -12303,6 +14832,8 @@ impl ProgressReporter {
             total,
             processed: ItemCounts::default(),
             phase: progress_io::Phase::Direct,
+            publication: progress_io::PublicationProgress::default(),
+            report_saved_counts: false,
             last_percent: None,
             started_at: Instant::now(),
             last_sent: Instant::now() - Duration::from_secs(1),
@@ -12310,6 +14841,10 @@ impl ProgressReporter {
             status: "Przygotowanie operacji.".to_string(),
             current: None,
             destination: None,
+            numbered_copies: Vec::new(),
+            remote_staging_paths: Vec::new(),
+            partial_move_destination: None,
+            replacement_requires_bin: false,
             conflict_response_receiver,
         }
     }
@@ -12358,9 +14893,19 @@ impl ProgressReporter {
         self.cancel_flag.load(Ordering::Relaxed)
     }
 
-    fn ask_conflict(&mut self, destination: &Path) -> io::Result<ConflictChoice> {
+    fn ask_conflict(&mut self, destination: &Path, can_keep_both: bool) -> io::Result<ConflictChoice> {
+        self.request_conflict(destination, can_keep_both, ConflictBackup::None)
+    }
+
+    fn ask_local_conflict(&mut self, destination: &Path, backup: ConflictBackup) -> io::Result<ConflictChoice> {
+        self.request_conflict(destination, true, backup)
+    }
+
+    fn request_conflict(&mut self, destination: &Path, can_keep_both: bool, backup: ConflictBackup) -> io::Result<ConflictChoice> {
         let _ = self.sender.send(ProgressEvent::Conflict {
             destination: destination.to_path_buf(),
+            can_keep_both,
+            backup,
         });
         unsafe {
             PostMessageW(self.notify_hwnd, WM_PROGRESS_EVENT, 0, 0);
@@ -12380,18 +14925,52 @@ impl ProgressReporter {
         }
     }
 
-    fn finish(&mut self, status: &str, speech: String, outcome: WorkerOutcome) {
-        let speech = if outcome == WorkerOutcome::Success
-            && progress_io::percent(self.phase.visible(self.processed), self.total) == Some(100)
-        {
-            format!("100 procent. {speech}")
-        } else {
-            speech
-        };
+    fn record_numbered_copy(&mut self, destination: &Path) {
+        self.numbered_copies.push(destination.to_path_buf());
+    }
+
+    fn copied_destination(&self, destination: &Path, previous_numbered_copies: usize) -> PathBuf {
+        self.numbered_copies
+            .get(previous_numbered_copies)
+            .map_or_else(|| destination.to_path_buf(), PathBuf::clone)
+    }
+
+    fn record_remote_staging_path(&mut self, path: &Path) {
+        self.remote_staging_paths.push(remote_shell_path(path));
+    }
+
+    fn finish(&mut self, status: &str, mut speech: String, outcome: WorkerOutcome) {
+        let mut measured = self.measurements();
+        if self.report_saved_counts {
+            measured.transferred = measured.saved;
+            measured.percent = progress_io::percent(measured.saved, self.total);
+        }
         self.status = status.to_string();
         self.current = None;
         self.destination = None;
-        let lines = self.current_lines();
+        let mut lines = self.current_lines(measured);
+        let mut announce = |message: &str| {
+            if !speech.is_empty() {
+                speech.push_str(". ");
+            }
+            speech.push_str(message);
+        };
+        if self.report_saved_counts {
+            let skipped = self.publication.skipped;
+            if skipped.files > 0 || skipped.directories > 0 {
+                lines.push(format!("Pominięto: {}", counts_description(skipped)));
+            }
+        }
+        match self.numbered_copies.as_slice() {
+            [] => {}
+            [path] => announce(&format!("Zapisano jako {}", display_name(path))),
+            copies => announce(&format!("Liczba pozycji zapisanych pod nową nazwą: {}", copies.len())),
+        }
+        lines.extend(self.numbered_copies.iter().map(|path| format!("Zapisano jako: {}", display_name(path))));
+        if !self.remote_staging_paths.is_empty() {
+            announce("Wynik zawiera ścieżki robocze, które mogą nadal istnieć na serwerze");
+            lines.extend(self.remote_staging_paths.iter().map(|path| format!("Możliwa pozostałość na serwerze: {path}")));
+        }
         let _ = self.sender.send(ProgressEvent::Finished {
             lines,
             speech,
@@ -12403,14 +14982,15 @@ impl ProgressReporter {
     }
 
     fn send_update_if_due(&mut self, force: bool) {
-        let value = progress_io::percent(self.phase.visible(self.processed), self.total);
+        let measured = self.measurements();
+        let value = measured.percent;
         if !force
             && value == self.last_percent
             && self.last_sent.elapsed() < Duration::from_millis(250)
         {
             return;
         }
-        let lines = self.current_lines();
+        let lines = self.current_lines(measured);
         if !force && lines == self.last_lines {
             return;
         }
@@ -12427,16 +15007,19 @@ impl ProgressReporter {
         }
     }
 
-    fn current_lines(&self) -> Vec<String> {
-        build_progress_lines(
+    fn current_lines(&self, measured: progress_io::Measurements) -> Vec<String> {
+        build_measured_progress_lines(
             self.action,
             &self.status,
             self.current.as_deref(),
             self.destination.as_deref(),
-            self.phase.visible(self.processed),
-            self.total,
+            measured,
             self.started_at.elapsed(),
         )
+    }
+
+    fn measurements(&self) -> progress_io::Measurements {
+        self.publication.measure(self.phase.visible(self.processed), self.total)
     }
 }
 
@@ -12453,18 +15036,25 @@ where
         + Send
         + 'static,
 {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsChild;
+
     let (sender, receiver) = mpsc::channel();
     let (conflict_response_sender, conflict_response_receiver) = mpsc::channel();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let shared_outcome = Arc::new(Mutex::new(WorkerOutcome::Canceled));
+    let speech_mode = if options.defer_open {
+        progress_io::ProgressSpeech::ResultOnly
+    } else {
+        app_state_mut(owner).map(|app| app.settings.progress_speech).unwrap_or_default()
+    };
     let state = Box::new(ProgressDialogState {
-        spoken_percent: 0,
+        spoken_progress: progress_io::SpokenProgress::new(speech_mode, Instant::now()),
         owner,
         lines: initial_lines,
         done: false,
         running: true,
-        auto_close_on_success: options.auto_close_on_success,
-        auto_close_on_retryable_error: options.auto_close_on_retryable_error,
+        options,
         cancel_flag: cancel_flag.clone(),
         receiver,
         conflict_response_sender,
@@ -12477,7 +15067,7 @@ where
     let first_line = state.lines.first().cloned();
     let ptr = Box::into_raw(state);
     EnableWindow(owner, 0);
-    if let Some(nvda) = nvda {
+    if let Some(nvda) = nvda.filter(|_| !options.defer_open) {
         let spoken = if let Some(first_line) = first_line {
             format!("{title}, {first_line}")
         } else {
@@ -12485,11 +15075,12 @@ where
         };
         nvda.speak_non_interrupting(&spoken);
     }
+    let dialog_visibility = if options.defer_open { 0 } else { WS_VISIBLE };
     let hwnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
         wide(PROGRESS_DIALOG_CLASS).as_ptr(),
         wide(title).as_ptr(),
-        WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+        WS_CAPTION | WS_SYSMENU | dialog_visibility | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         540,
@@ -12503,6 +15094,13 @@ where
         EnableWindow(owner, 1);
         let _ = Box::from_raw(ptr);
         return Err(io::Error::other("nie udało się utworzyć okna postępu"));
+    }
+
+    if options.defer_open && SetTimer(hwnd, PROGRESS_SHOW_TIMER, PROGRESS_OPEN_DELAY_MS, None) == 0
+        && let Some(state) = progress_dialog_state_mut(hwnd)
+    {
+        ShowWindow(hwnd, SW_SHOW);
+        SetFocus(state.action_hwnd);
     }
 
     let worker_hwnd = hwnd as usize;
@@ -12521,8 +15119,17 @@ where
         .unwrap_or(false)
         && GetMessageW(&mut message, null_mut(), 0, 0) > 0
     {
-        if message.message == WM_KEYDOWN {
+        if message.message == WM_KEYDOWN
+            && (message.hwnd == hwnd || IsChild(hwnd, message.hwnd) != 0)
+        {
+            if is_repeated_dialog_action(&message) {
+                continue;
+            }
             let focused = GetFocus();
+            if message.wParam == WPARAM::from(VK_ESCAPE) {
+                SendMessageW(hwnd, WM_COMMAND, ID_DIALOG_CANCEL as WPARAM, focused as LPARAM);
+                continue;
+            }
             if message.wParam as u32 == 0x09 {
                 if let Some(state) = progress_dialog_state_mut(hwnd) {
                     let order = [state.action_hwnd];
@@ -12566,42 +15173,125 @@ where
     Ok(outcome)
 }
 
+fn wait_for_read_only_work<T>(receiver: Receiver<T>, canceled: &AtomicBool) -> io::Result<Option<T>> {
+    loop {
+        let result = receiver.recv_timeout(Duration::from_millis(100));
+        if canceled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        match result {
+            Ok(value) => return Ok(Some(value)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("Nie udało się dokończyć sprawdzania"));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+unsafe fn run_read_only_worker<T: Send + 'static>(
+    owner: HWND,
+    title: &str,
+    lines: Vec<String>,
+    nvda: &NvdaController,
+    action: impl FnOnce(&Arc<AtomicBool>) -> T + Send + 'static,
+) -> io::Result<Option<T>> {
+    let (sender, receiver) = mpsc::channel();
+    let canceled = Arc::new(AtomicBool::new(false));
+    let worker_canceled = canceled.clone();
+    // The operation may be blocked in a read on another device. Only the wait for
+    // its result belongs to the dialog, so cancellation can always close it.
+    thread::Builder::new().spawn(move || {
+        let _ = sender.send(action(&worker_canceled));
+    })?;
+    match receiver.recv_timeout(Duration::from_millis(50)) {
+        Ok(value) => return Ok(Some(value)),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(io::Error::other("Nie udało się dokończyć sprawdzania"));
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {}
+    }
+
+    let result = Arc::new(Mutex::new(None));
+    let finished = result.clone();
+    let dialog = run_progress_dialog(
+        owner,
+        title,
+        lines,
+        Some(nvda),
+        ProgressDialogOptions {
+            auto_close_on_success: true,
+            auto_close_on_cancel: true,
+            defer_open: true,
+            ..ProgressDialogOptions::default()
+        },
+        move |hwnd, sender, stop_waiting, _| {
+            let (outcome, speech) = match wait_for_read_only_work(receiver, &stop_waiting) {
+                Ok(Some(value)) => {
+                    *finished.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+                    (WorkerOutcome::Success, String::new())
+                }
+                Ok(None) => (WorkerOutcome::Canceled, "Anulowano sprawdzanie".into()),
+                Err(error) => {
+                    let message = error.to_string();
+                    (WorkerOutcome::Error(message.clone()), message)
+                }
+            };
+            let _ = sender.send(ProgressEvent::Finished {
+                lines: vec![speech.clone()],
+                speech,
+                outcome,
+            });
+            PostMessageW(hwnd, WM_PROGRESS_EVENT, 0, 0);
+        },
+    );
+    if !matches!(dialog, Ok(WorkerOutcome::Success)) {
+        canceled.store(true, Ordering::Relaxed);
+    }
+    match dialog? {
+        WorkerOutcome::Success => Ok(result.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()),
+        WorkerOutcome::Canceled => Ok(None),
+        WorkerOutcome::Error(message) => Err(io::Error::other(message)),
+    }
+}
+
 unsafe fn run_simple_worker_dialog<F>(
     owner: HWND,
     title: &str,
     initial_lines: Vec<String>,
     nvda: Option<&NvdaController>,
     action: F,
-    success_speech: &str,
+    success_speech: Option<&str>,
 ) -> io::Result<WorkerOutcome>
 where
-    F: FnOnce() -> io::Result<()> + Send + 'static,
+    F: FnOnce(&AtomicBool) -> io::Result<()> + Send + 'static,
 {
-    let speech = success_speech.to_string();
+    let speech = success_speech.unwrap_or_default().to_string();
     run_progress_dialog(
         owner,
         title,
         initial_lines,
         nvda,
-        ProgressDialogOptions::default(),
+        ProgressDialogOptions { auto_close_on_success: success_speech.is_none(), ..Default::default() },
         move |progress_hwnd, sender, cancel_flag, _conflict_receiver| {
-            if cancel_flag.load(Ordering::Relaxed) {
-                let _ = sender.send(ProgressEvent::Finished {
-                    lines: vec!["Operacja anulowana.".to_string()],
-                    speech: "anulowano".to_string(),
-                    outcome: WorkerOutcome::Canceled,
-                });
-                unsafe {
-                    PostMessageW(progress_hwnd, WM_PROGRESS_EVENT, 0, 0);
-                }
-                return;
-            }
-            match action() {
+            let result = if cancel_flag.load(Ordering::Relaxed) {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                action(&cancel_flag)
+            };
+            match result {
                 Ok(()) => {
                     let _ = sender.send(ProgressEvent::Finished {
                         lines: vec![speech.clone()],
                         speech,
                         outcome: WorkerOutcome::Success,
+                    });
+                }
+                Err(error) if cancel_flag.load(Ordering::Relaxed) && is_canceled_io_error(&error) => {
+                    let _ = sender.send(ProgressEvent::Finished {
+                        lines: vec!["Operacja anulowana.".to_string()],
+                        speech: "anulowano".to_string(),
+                        outcome: WorkerOutcome::Canceled,
                     });
                 }
                 Err(error) => {
@@ -12663,8 +15353,59 @@ unsafe fn create_listbox(parent: HWND, id: i32) -> Result<HWND, String> {
     }
 }
 
-unsafe fn create_context_popup_menu(terminal: bool) -> HMENU {
+unsafe fn append_panel_command(menu: HMENU, command: &PanelCommand, shortcuts: &shortcut_bindings::Bindings) {
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        usize::from(command.menu_id),
+        wide(&command.menu_caption(shortcuts)).as_ptr(),
+    );
+}
+
+unsafe fn create_context_popup_menu(
+    terminal: bool,
+    shortcuts: &shortcut_bindings::Bindings,
+    cloud_copy_commands: impl Iterator<Item = &'static PanelCommand>,
+    cloud_move_commands: impl Iterator<Item = &'static PanelCommand>,
+    cloud_windows_command: Option<&'static PanelCommand>,
+    cloud_links: bool,
+    add_marked_favorites: bool,
+) -> HMENU {
     let menu = CreatePopupMenu();
+    append_panel_command(menu, &panel_commands::OPEN_SELECTED, shortcuts);
+    append_panel_command(menu, &panel_commands::RENAME, shortcuts);
+    append_panel_command(menu, &panel_commands::COPY, shortcuts);
+    append_panel_command(menu, &panel_commands::MOVE, shortcuts);
+    append_panel_command(menu, &panel_commands::NEW_FOLDER, shortcuts);
+    append_panel_command(menu, &panel_commands::NEW_TEXT_FILE, shortcuts);
+    append_panel_command(menu, &panel_commands::DELETE, shortcuts);
+    append_panel_command(menu, &panel_commands::DELETE_PERMANENTLY, shortcuts);
+    append_panel_command(menu, &panel_commands::UNDO_FILE_OPERATION, shortcuts);
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    append_panel_command(menu, &panel_commands::FILE_PREVIEW, shortcuts);
+    append_panel_command(menu, &panel_commands::EDIT_FILE, shortcuts);
+    append_panel_command(menu, &panel_commands::FILE_APPS, shortcuts);
+    append_panel_command(menu, &panel_commands::QUICK_FILE_APP, shortcuts);
+    append_panel_command(menu, &panel_commands::WINDOWS_OPEN_WITH, shortcuts);
+    append_panel_command(menu, &panel_commands::CONVERT_DOCUMENT, shortcuts);
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    append_panel_command(menu, &panel_commands::FAVORITES, shortcuts);
+    append_panel_command(menu, &panel_commands::TOGGLE_FAVORITE, shortcuts);
+    if add_marked_favorites {
+        AppendMenuW(menu, MF_STRING, IDM_ADD_TO_FAVORITES as usize, wide("Dodaj zaznaczone do ulubionych").as_ptr());
+    }
+    append_panel_command(menu, &panel_commands::DEFER_FILES, shortcuts);
+    append_panel_command(menu, &panel_commands::DEFERRED_FILES, shortcuts);
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    append_panel_command(menu, &panel_commands::WINDOWS_SHARE, shortcuts);
+    if cloud_links {
+        append_panel_command(menu, &panel_commands::CLOUD_LINKS, shortcuts);
+    }
+    if let Some(command) = cloud_windows_command {
+        append_panel_command(menu, command, shortcuts);
+    }
+    append_cloud_transfer_menu(menu, "Kopiuj do chmury", cloud_copy_commands, shortcuts);
+    append_cloud_transfer_menu(menu, "Przenieś do chmury", cloud_move_commands, shortcuts);
     if terminal {
         AppendMenuW(
             menu,
@@ -12676,20 +15417,8 @@ unsafe fn create_context_popup_menu(terminal: bool) -> HMENU {
     AppendMenuW(
         menu,
         MF_STRING,
-        IDM_SYSTEM_CONTEXT as usize,
-        wide("Menu kontekstowe Windows").as_ptr(),
-    );
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        IDM_ADD_TO_FAVORITES as usize,
-        wide("Dodaj do ulubionych").as_ptr(),
-    );
-    AppendMenuW(
-        menu,
-        MF_STRING,
         IDM_EDIT_NETWORK_CONNECTION as usize,
-        wide("Edytuj połączenie sieciowe").as_ptr(),
+        wide(EDIT_NETWORK_CONNECTION_LABEL).as_ptr(),
     );
     AppendMenuW(
         menu,
@@ -12698,93 +15427,39 @@ unsafe fn create_context_popup_menu(terminal: bool) -> HMENU {
         wide("Usuń połączenie sieciowe").as_ptr(),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        IDM_RENAME as usize,
-        wide("Zmień nazwę\tF2").as_ptr(),
-    );
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        IDM_COPY as usize,
-        wide("Kopiuj\tF5").as_ptr(),
-    );
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        IDM_MOVE as usize,
-        wide("Przenieś\tF6").as_ptr(),
-    );
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        IDM_NEW_FOLDER as usize,
-        wide("Nowy katalog\tF7").as_ptr(),
-    );
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        IDM_MEDIA_PREVIEW as usize,
-        wide("Podgląd multimediów\tF3").as_ptr(),
-    );
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        IDM_DELETE as usize,
-        wide("Usuń\tDelete").as_ptr(),
-    );
+    append_panel_command(menu, &panel_commands::FILE_DATES, shortcuts);
+    append_panel_command(menu, &panel_commands::READ_CONTAINING_FOLDER, shortcuts);
+    append_panel_command(menu, &panel_commands::PREVIEW, shortcuts);
+    append_panel_command(menu, &panel_commands::COPY_PATH, shortcuts);
+    append_panel_command(menu, &panel_commands::PASTE_TO_FOLDER, shortcuts);
+    append_panel_command(menu, &panel_commands::COPY_TO_FOLDER, shortcuts);
+    append_panel_command(menu, &panel_commands::MOVE_TO_FOLDER, shortcuts);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        IDM_EXTRACT_HERE as usize,
-        wide("Wypakuj tutaj").as_ptr(),
-    );
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        IDM_EXTRACT_TO_FOLDER as usize,
-        wide("Wypakuj do katalogu z nazwą archiwum").as_ptr(),
-    );
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        IDM_EXTRACT_TO_OTHER_PANEL as usize,
-        wide("Wypakuj do drugiego panelu").as_ptr(),
-    );
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        IDM_CREATE_ARCHIVE as usize,
-        wide("Utwórz archiwum lub obraz dysku").as_ptr(),
-    );
+    for &(id, name, _) in command_context::ARCHIVE_MENU_COMMANDS {
+        AppendMenuW(menu, MF_STRING, usize::from(id), wide(name).as_ptr());
+    }
     AppendMenuW(
         menu,
         MF_STRING,
         IDM_JOIN_SPLIT_ARCHIVE as usize,
-        wide("Połącz podzielone archiwum").as_ptr(),
+        wide(JOIN_SPLIT_ARCHIVE_LABEL).as_ptr(),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(
         menu,
         MF_STRING,
         IDM_CHECKSUM_CREATE as usize,
-        wide("Utwórz sumę kontrolną SHA-256").as_ptr(),
+        wide(CHECKSUM_CREATE_LABEL).as_ptr(),
     );
     AppendMenuW(
         menu,
         MF_STRING,
         IDM_CHECKSUM_VERIFY as usize,
-        wide("Sprawdź sumę kontrolną SHA-256").as_ptr(),
+        wide(CHECKSUM_VERIFY_LABEL).as_ptr(),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        IDM_PROPERTIES as usize,
-        wide("Właściwości").as_ptr(),
-    );
+    append_panel_command(menu, &panel_commands::PROPERTIES, shortcuts);
+    append_panel_command(menu, &panel_commands::FILE_DETAILS, shortcuts);
     AppendMenuW(
         menu,
         MF_STRING,
@@ -12792,13 +15467,43 @@ unsafe fn create_context_popup_menu(terminal: bool) -> HMENU {
         wide("Uprawnienia").as_ptr(),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        IDM_REFRESH as usize,
-        wide("Odśwież\tF12").as_ptr(),
-    );
+    append_panel_command(menu, &panel_commands::REFRESH, shortcuts);
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    append_panel_command(menu, &panel_commands::REVEAL_IN_EXPLORER, shortcuts);
+    append_panel_command(menu, &panel_commands::SYSTEM_CONTEXT, shortcuts);
     menu
+}
+
+unsafe fn append_cloud_transfer_menu(
+    parent: HMENU,
+    title: &str,
+    commands: impl Iterator<Item = &'static PanelCommand>,
+    shortcuts: &shortcut_bindings::Bindings,
+) {
+    let mut commands = commands.peekable();
+    if commands.peek().is_none() {
+        return;
+    }
+    let submenu = CreatePopupMenu();
+    if submenu.is_null() {
+        return;
+    }
+    for command in commands {
+        let provider = match command.action {
+            PanelAction::CopyToCloud(provider) | PanelAction::MoveToCloud(provider) => provider,
+            _ => continue,
+        };
+        let binding = shortcuts.labels(command.action);
+        let caption = if binding.is_empty() {
+            provider.name().to_owned()
+        } else {
+            format!("{}\t{binding}", provider.name())
+        };
+        AppendMenuW(submenu, MF_STRING, usize::from(command.menu_id), wide(&caption).as_ptr());
+    }
+    if AppendMenuW(parent, MF_POPUP | MF_STRING, submenu as usize, wide(title).as_ptr()) == 0 {
+        DestroyMenu(submenu);
+    }
 }
 
 #[repr(C)]
@@ -13159,7 +15864,7 @@ fn remote_client_path_is_directory(client: &mut RemoteClient, path: &Path) -> io
 
 fn remote_path_is_directory(remote: &RemoteLocation, path: &Path) -> io::Result<bool> {
     if is_sftp_sudo_location(remote) {
-        return stat_sftp_path_via_sudo(remote, path).map(|(is_dir, _)| is_dir);
+        return stat_sftp_path_via_sudo(remote, path).map(|(kind, _)| kind.is_navigable_directory());
     }
     let mut client = connect_remote_client(&remote.resource)?;
     let result = remote_client_path_is_directory(&mut client, path);
@@ -13172,10 +15877,13 @@ fn resolve_remote_link_target(
     initial_target: &Path,
 ) -> io::Result<(PathBuf, EntryKind)> {
     if is_sftp_sudo_location(remote) {
-        let (is_dir, _) = stat_sftp_path_via_sudo(remote, initial_target)?;
+        let (kind, _) = stat_sftp_path_via_sudo(remote, initial_target)?;
+        if kind == SudoItemKind::DanglingLink {
+            return Err(broken_sudo_link(initial_target));
+        }
         return Ok((
             initial_target.to_path_buf(),
-            if is_dir {
+            if kind.is_navigable_directory() {
                 EntryKind::Directory
             } else {
                 EntryKind::File
@@ -13210,26 +15918,6 @@ fn resolve_remote_link_target(
     })();
     client.disconnect();
     result
-}
-
-fn compile_search_regex(pattern: &str) -> io::Result<Regex> {
-    if let Ok(regex) = RegexBuilder::new(pattern).case_insensitive(true).build() {
-        return Ok(regex);
-    }
-
-    let mut translated = String::new();
-    for ch in pattern.chars() {
-        match ch {
-            '*' => translated.push_str(".*"),
-            '?' => translated.push('.'),
-            _ => translated.push_str(&regex::escape(&ch.to_string())),
-        }
-    }
-
-    RegexBuilder::new(&translated)
-        .case_insensitive(true)
-        .build()
-        .map_err(|error| io::Error::other(format!("nieprawidłowe wyrażenie lub wzorzec: {error}")))
 }
 
 fn polish_month(month: u16) -> &'static str {
@@ -13342,55 +16030,49 @@ unsafe fn open_properties_sheet(
     }
 }
 
+#[derive(Clone, Copy)]
+enum ShellMenuMode {
+    Windows,
+    Provider(cloud_folders::Provider),
+    Links(cloud_folders::Provider),
+}
+
+enum ShellMenuSelection {
+    Canceled,
+    Invoked,
+    Rename,
+    NoLinks(cloud_folders::Provider),
+    ProviderMenu(cloud_folders::Provider),
+}
+
 unsafe fn show_shell_context_menu(
     owner: HWND,
     anchor_hwnd: HWND,
     targets: &[PathBuf],
-) -> io::Result<()> {
+    mode: ShellMenuMode,
+) -> io::Result<ShellMenuSelection> {
     if targets.is_empty() {
         return Err(io::Error::other("brak elementów"));
     }
 
     let _com = ComApartment::new()?;
     let mut parent_folder: *mut c_void = null_mut();
-    let mut absolute_pidls = Vec::<*mut ITEMIDLIST>::with_capacity(targets.len());
+    let absolute_pidls = targets.iter().map(|target| windows_actions::ShellItemId::parse(target))
+        .collect::<io::Result<Vec<_>>>()?;
     let mut child_pidls = Vec::<*const ITEMIDLIST>::with_capacity(targets.len());
 
-    for target in targets {
-        let wide_target = path_wide(target);
-        let mut absolute_pidl: *mut ITEMIDLIST = null_mut();
-        let parse_result = SHParseDisplayName(
-            wide_target.as_ptr(),
-            null_mut(),
-            &mut absolute_pidl,
-            0,
-            null_mut(),
-        );
-        if parse_result < 0 || absolute_pidl.is_null() {
-            for pidl in absolute_pidls {
-                ILFree(pidl);
-            }
-            if !parent_folder.is_null() {
-                release_com(parent_folder);
-            }
-            return Err(io::Error::other(format!(
-                "system nie rozpoznał ścieżki {}",
-                target.display()
-            )));
-        }
-
+    for (target, item) in targets.iter().zip(&absolute_pidls) {
         let mut current_parent: *mut c_void = null_mut();
         let mut child_pidl: *mut ITEMIDLIST = null_mut();
         let bind_result = SHBindToParent(
-            absolute_pidl,
+            item.as_ptr(),
             &IID_ISHELLFOLDER,
             &mut current_parent,
             &mut child_pidl,
         );
         if bind_result < 0 || current_parent.is_null() || child_pidl.is_null() {
-            ILFree(absolute_pidl);
-            for pidl in absolute_pidls {
-                ILFree(pidl);
+            if !current_parent.is_null() {
+                release_com(current_parent);
             }
             if !parent_folder.is_null() {
                 release_com(parent_folder);
@@ -13407,7 +16089,6 @@ unsafe fn show_shell_context_menu(
             release_com(current_parent);
         }
 
-        absolute_pidls.push(absolute_pidl);
         child_pidls.push(child_pidl as *const ITEMIDLIST);
     }
 
@@ -13424,9 +16105,6 @@ unsafe fn show_shell_context_menu(
     );
 
     if ui_result < 0 || context_menu_ptr.is_null() {
-        for pidl in absolute_pidls {
-            ILFree(pidl);
-        }
         release_com(parent_folder);
         return Err(io::Error::other(
             "nie udało się otworzyć menu kontekstowego Windows",
@@ -13434,42 +16112,67 @@ unsafe fn show_shell_context_menu(
     }
 
     let menu = CreatePopupMenu();
+    if menu.is_null() {
+        release_com(context_menu_ptr);
+        release_com(parent_folder);
+        return Err(io::Error::last_os_error());
+    }
     let context_vtable = *(context_menu_ptr as *mut *const IContextMenuVtbl);
+    let rename_flag = if targets.len() == 1 { CMF_CANRENAME } else { 0 };
     let query_result = ((*context_vtable).query_context_menu)(
         context_menu_ptr,
         menu,
         0,
-        1,
-        0x7FFF,
-        CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME,
+        windows_actions::SHELL_FIRST_COMMAND,
+        windows_actions::SHELL_LAST_COMMAND,
+        CMF_NORMAL | CMF_EXPLORE | rename_flag,
     );
     if query_result < 0 {
         DestroyMenu(menu);
         release_com(context_menu_ptr);
         release_com(parent_folder);
-        for pidl in absolute_pidls {
-            ILFree(pidl);
-        }
         return Err(io::Error::other("system nie zbudował menu kontekstowego"));
     }
 
     let mut rect: RECT = std::mem::zeroed();
     GetWindowRect(anchor_hwnd, &mut rect);
-    let command = TrackPopupMenuEx(
-        menu,
-        TPM_RETURNCMD | TPM_TOPALIGN | TPM_LEFTALIGN | TPM_RIGHTBUTTON,
-        rect.left + 24,
-        rect.top + 24,
-        owner,
-        null(),
-    ) as u32;
+    let point = (rect.left + 24, rect.top + 24);
+    let selection = (|| {
+        let select_first = !matches!(mode, ShellMenuMode::Windows);
+        let command = match mode {
+            ShellMenuMode::Links(provider) => {
+                let Some(popup) = windows_actions::cloud_link_popup(menu, provider, context_menu_ptr) else {
+                    return Ok(ShellMenuSelection::NoLinks(provider));
+                };
+                let command = windows_actions::track_shell_menu(owner, point, popup, null_mut(), select_first);
+                DestroyMenu(popup);
+                if command == windows_actions::PROVIDER_MENU_ID {
+                    return Ok(ShellMenuSelection::ProviderMenu(provider));
+                }
+                command
+            }
+            ShellMenuMode::Provider(provider) => {
+                let popup = windows_actions::cloud_shell_submenu(menu, provider, context_menu_ptr).unwrap_or(menu);
+                windows_actions::track_shell_menu(owner, point, popup, context_menu_ptr, select_first)
+            }
+            ShellMenuMode::Windows => windows_actions::track_shell_menu(owner, point, menu, context_menu_ptr, select_first),
+        };
 
-    if command != 0 {
+        if command == 0 {
+            return Ok(ShellMenuSelection::Canceled);
+        }
+        if !(windows_actions::SHELL_FIRST_COMMAND..=windows_actions::SHELL_LAST_COMMAND).contains(&command) {
+            return Err(io::Error::other("Windows zwrócił nieznane polecenie menu"));
+        }
+        let offset = command - windows_actions::SHELL_FIRST_COMMAND;
+        if !matches!(mode, ShellMenuMode::Links(_)) && windows_actions::shell_command_is_rename(context_menu_ptr, offset) {
+            return Ok(ShellMenuSelection::Rename);
+        }
         let invoke = CMINVOKECOMMANDINFO {
             cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
             fMask: 0,
             hwnd: owner,
-            lpVerb: (command - 1) as usize as *const u8,
+            lpVerb: offset as usize as *const u8,
             lpParameters: null(),
             lpDirectory: null(),
             nShow: SW_SHOW,
@@ -13478,25 +16181,18 @@ unsafe fn show_shell_context_menu(
         };
         let invoke_result = ((*context_vtable).invoke_command)(context_menu_ptr, &invoke);
         if invoke_result < 0 {
-            DestroyMenu(menu);
-            release_com(context_menu_ptr);
-            release_com(parent_folder);
-            for pidl in absolute_pidls {
-                ILFree(pidl);
-            }
-            return Err(io::Error::other(
+            Err(io::Error::other(
                 "nie udało się wykonać polecenia systemowego menu",
-            ));
+            ))
+        } else {
+            Ok(ShellMenuSelection::Invoked)
         }
-    }
+    })();
 
     DestroyMenu(menu);
     release_com(context_menu_ptr);
     release_com(parent_folder);
-    for pidl in absolute_pidls {
-        ILFree(pidl);
-    }
-    Ok(())
+    selection
 }
 
 const fn pack_dialog_button_ids(default_id: i32, cancel_id: i32) -> usize {
@@ -13601,9 +16297,29 @@ fn build_progress_lines(
     total: ItemCounts,
     elapsed: Duration,
 ) -> Vec<String> {
-    let percent = progress_io::percent(processed, total)
+    build_measured_progress_lines(
+        action,
+        status,
+        current,
+        destination,
+        progress_io::PublicationProgress::default().measure(processed, total),
+        elapsed,
+    )
+}
+
+fn build_measured_progress_lines(
+    action: &str,
+    status: &str,
+    current: Option<&Path>,
+    destination: Option<&Path>,
+    measured: progress_io::Measurements,
+    elapsed: Duration,
+) -> Vec<String> {
+    let percent = measured.percent
         .map(|v| format!("{v}%"))
         .unwrap_or_else(|| "nieznany".to_string());
+    let processed = measured.transferred;
+    let total = measured.total;
     let elapsed_seconds = elapsed.as_secs_f64();
     let speed = if elapsed_seconds > 0.0 {
         processed.bytes as f64 / elapsed_seconds
@@ -13632,10 +16348,10 @@ fn build_progress_lines(
             eta.map(format_duration)
                 .unwrap_or_else(|| "nieznane".to_string())
         ),
-        format!("Pliki: {} z {}", processed.files, total.files),
+        format!("Pliki: {} z {}", measured.saved.files, total.files),
         format!(
             "Katalogi: {} z {}",
-            processed.directories, total.directories
+            measured.saved.directories, total.directories
         ),
     ];
     if let Some(path) = current {
@@ -13808,25 +16524,58 @@ fn load_settings() -> AppSettings {
     let path = settings_file_path();
     match fs::read_to_string(path) {
         Ok(contents) => serde_json::from_str::<PersistedAppSettings>(&contents)
-            .map(|persisted| AppSettings {
-                view_options: persisted.view_options,
-                favorite_directories: persisted.favorite_directories,
-                favorite_files: persisted.favorite_files,
-                network_resources: persisted
-                    .network_resources
-                    .into_iter()
-                    .map(PersistedNetworkResource::into_runtime)
-                    .collect(),
-                discovery_cache: DiscoveryCache::from_persisted(persisted.discovery_cache),
-                left_panel_location: persisted
-                    .left_panel_location
-                    .map(PersistedPanelLocation::into_runtime),
-                right_panel_location: persisted
-                    .right_panel_location
-                    .map(PersistedPanelLocation::into_runtime),
-            })
+            .map(PersistedAppSettings::into_runtime)
             .unwrap_or_default(),
         Err(_) => AppSettings::default(),
+    }
+}
+
+impl PersistedAppSettings {
+    fn into_runtime(self) -> AppSettings {
+        let decode_webdav = !self.webdav_paths_decoded;
+        let mut network_resources: Vec<_> = self.network_resources.into_iter()
+            .map(PersistedNetworkResource::into_runtime).collect();
+        let mut favorite_options = self.favorite_options;
+        if decode_webdav {
+            for resource in &mut network_resources {
+                if resource.protocol == NetworkProtocol::WebDav {
+                    decode_webdav_default_directory(resource);
+                }
+            }
+            favorite_options.map_webdav_paths(&network_resources, legacy_webdav_path);
+        }
+        AppSettings {
+            view_options: self.view_options,
+            favorites: favorites::Favorites {
+                directories: self.favorite_directories,
+                files: self.favorite_files,
+                options: favorite_options,
+            },
+            file_applications: self.file_applications,
+            file_application_groups: self.file_application_groups.validated(),
+            keyboard_shortcuts: self.keyboard_shortcuts.from_saved_layout(self.keyboard_shortcuts_version),
+            check_updates_on_start: self.check_updates_on_start,
+            progress_speech: self.progress_speech,
+            recent_transfer_destinations: self.recent_transfer_destinations.unwrap_or_else(|| {
+                self.recent_transfer_folders.into_iter().map(|path| {
+                    transfer_destinations::SavedTransferUse {
+                        folder: transfer_destinations::SavedTransferFolder::Local { path },
+                        successful_transfers: 0,
+                    }
+                }).collect()
+            }),
+            recent_files: self.recent_files.validated(),
+            deferred_files: self.deferred_files.validated(),
+            excluded_recent_folders: self.excluded_recent_folders.validated(),
+            audio_positions: self.audio_positions.into_iter().take(128).collect(),
+            quick_filters: self.quick_filters.validated(),
+            search_library: self.search_library.validated(),
+            assigned_cloud_folders: self.assigned_cloud_folders,
+            network_resources,
+            discovery_cache: DiscoveryCache::from_persisted(self.discovery_cache),
+            left_panel_location: self.left_panel_location.map(|location| location.into_runtime(!decode_webdav)),
+            right_panel_location: self.right_panel_location.map(|location| location.into_runtime(!decode_webdav)),
+        }
     }
 }
 
@@ -13835,15 +16584,46 @@ fn save_settings_file(settings: &AppSettings) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let persisted = PersistedAppSettings {
+    let persisted = persist_app_settings(settings)?;
+    let contents = serde_json::to_string_pretty(&persisted)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    settings_io::write_settings(&path, contents.as_bytes())
+}
+
+fn persist_app_settings(settings: &AppSettings) -> io::Result<PersistedAppSettings> {
+    let mut favorite_options = settings.favorites.options.clone();
+    favorite_options.map_webdav_paths(&settings.network_resources, |_, path| encoded_webdav_path(path));
+    Ok(PersistedAppSettings {
         view_options: settings.view_options,
-        favorite_directories: settings.favorite_directories.clone(),
-        favorite_files: settings.favorite_files.clone(),
+        favorite_directories: settings.favorites.directories.clone(),
+        favorite_files: settings.favorites.files.clone(),
+        favorite_options,
+        file_applications: settings.file_applications.clone(),
+        file_application_groups: settings.file_application_groups.clone(),
+        keyboard_shortcuts: settings.keyboard_shortcuts.clone(),
+        keyboard_shortcuts_version: shortcut_bindings::LAYOUT_VERSION,
+        check_updates_on_start: settings.check_updates_on_start,
+        progress_speech: settings.progress_speech,
+        recent_transfer_folders: settings.recent_transfer_destinations.iter()
+            .filter_map(|entry| entry.folder.local_path())
+            .map(Path::to_path_buf)
+            .collect(),
+        recent_transfer_destinations: settings.recent_transfer_destinations.iter()
+            .any(|entry| entry.folder.local_path().is_none() || entry.successful_transfers != 0)
+            .then(|| settings.recent_transfer_destinations.clone()),
+        recent_files: settings.recent_files.clone(),
+        deferred_files: settings.deferred_files.clone(),
+        excluded_recent_folders: settings.excluded_recent_folders.clone(),
+        audio_positions: settings.audio_positions.clone(),
+        quick_filters: settings.quick_filters.clone(),
+        search_library: settings.search_library.clone(),
+        assigned_cloud_folders: settings.assigned_cloud_folders.clone(),
         network_resources: settings
             .network_resources
             .iter()
             .map(PersistedNetworkResource::from_runtime)
             .collect::<io::Result<Vec<_>>>()?,
+        webdav_paths_decoded: false,
         discovery_cache: settings.discovery_cache.to_persisted(),
         left_panel_location: settings
             .left_panel_location
@@ -13855,10 +16635,7 @@ fn save_settings_file(settings: &AppSettings) -> io::Result<()> {
             .as_ref()
             .map(PersistedPanelLocation::from_runtime)
             .transpose()?,
-    };
-    let contents = serde_json::to_string_pretty(&persisted)
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    fs::write(path, contents)
+    })
 }
 
 fn build_network_uri(
@@ -14175,6 +16952,10 @@ fn http_logical_path_from_url(base_url: &Url, url: &Url) -> Option<PathBuf> {
 }
 
 fn percent_decode_lossy(value: &str) -> String {
+    String::from_utf8_lossy(&percent_decode_bytes(value)).to_string()
+}
+
+fn percent_decode_bytes(value: &str) -> Vec<u8> {
     let bytes = value.as_bytes();
     let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -14191,7 +16972,59 @@ fn percent_decode_lossy(value: &str) -> String {
         output.push(bytes[index]);
         index += 1;
     }
-    String::from_utf8_lossy(&output).to_string()
+    output
+}
+
+fn encoded_webdav_path(path: &Path) -> PathBuf {
+    PathBuf::from(encode_uri_path(&remote_shell_path(path)))
+}
+
+fn webdav_url_segments(path: &str) -> io::Result<Vec<String>> {
+    path.split('/').filter(|part| !part.is_empty()).map(|part| {
+        let decoded = String::from_utf8(percent_decode_bytes(part)).map_err(io::Error::other)?;
+        if matches!(decoded.as_str(), "." | "..") || decoded.contains(['/', '\\', '\0']) {
+            return Err(io::Error::other("Adres WebDAV zawiera nieprawidłową nazwę"));
+        }
+        Ok(decoded)
+    }).collect()
+}
+
+fn webdav_listed_path(base: &Url, href: &Path) -> io::Result<PathBuf> {
+    let url = base.join(&remote_shell_path(href)).map_err(io::Error::other)?;
+    if url.origin() != base.origin() || url.query().is_some() || url.fragment().is_some() {
+        return Err(io::Error::other("Adres pozycji WebDAV różni się od adresu zasobu"));
+    }
+    let segments = webdav_url_segments(url.path())?;
+    let base_segments = webdav_url_segments(base.path())?;
+    let child = segments.strip_prefix(base_segments.as_slice()).ok_or_else(|| {
+        io::Error::other("Adres pozycji wykracza poza folder zasobu WebDAV")
+    })?;
+    Ok(PathBuf::from(format!("/{}", child.join("/"))))
+}
+
+fn legacy_webdav_path(resource: &NetworkResource, path: &Path) -> PathBuf {
+    let old = remote_shell_path(path);
+    if old.starts_with("http://") || old.starts_with("https://") {
+        let base = normalize_webdav_base_url(&resource.host);
+        if let Ok(base) = Url::parse(&format!("{base}/"))
+            && let Ok(path) = webdav_listed_path(&base, path)
+        {
+            return path;
+        }
+    }
+    if !old.contains('%') {
+        return path.to_path_buf();
+    }
+    if let Ok(segments) = webdav_url_segments(&old) {
+        let prefix = if old.starts_with('/') { "/" } else { "" };
+        return PathBuf::from(format!("{prefix}{}", segments.join("/")));
+    }
+    path.to_path_buf()
+}
+
+fn decode_webdav_default_directory(resource: &mut NetworkResource) {
+    let path = legacy_webdav_path(resource, Path::new(&resource.default_directory));
+    resource.default_directory = remote_shell_path(&path);
 }
 
 fn hex_value(byte: u8) -> Option<u8> {
@@ -14266,7 +17099,7 @@ fn is_media_extension(path: &Path) -> bool {
         "3g2", "3gp", "aac", "ac3", "aif", "aifc", "aiff", "alac", "amr", "ape", "asf", "au",
         "avi", "caf", "dff", "dsf", "dts", "dv", "f4v", "flac", "flv", "it", "m2ts", "m4a", "m4b",
         "m4p", "m4v", "mid", "midi", "mka", "mkv", "mod", "mov", "mp1", "mp2", "mp3", "mp4", "mpa",
-        "mpc", "mpeg", "mpg", "mts", "mxf", "oga", "ogg", "ogm", "ogv", "opus", "ra", "ram", "rm",
+        "mpc", "mpe", "mpeg", "mpg", "mpga", "mts", "mxf", "oga", "ogg", "ogm", "ogv", "opus", "ra", "ram", "rm",
         "s3m", "spx", "tak", "ts", "tta", "umx", "vob", "wav", "webm", "wma", "wmv", "wv", "xm",
     ];
     path.extension()
@@ -14371,10 +17204,7 @@ fn remote_media_preview_stream_target(resource: &NetworkResource, path: &Path) -
 }
 
 fn read_drive_entries() -> Vec<PanelEntry> {
-    let mut entries = vec![
-        PanelEntry::favorite_directories_root(),
-        PanelEntry::favorite_files_root(),
-    ];
+    let mut entries = Vec::new();
     for letter in b'A'..=b'Z' {
         let drive = format!("{}:\\", letter as char);
         let path = PathBuf::from(&drive);
@@ -14383,6 +17213,7 @@ fn read_drive_entries() -> Vec<PanelEntry> {
         }
     }
     entries.push(PanelEntry::network_placeholder());
+    entries.push(PanelEntry::favorites_root());
     entries
 }
 
@@ -14432,6 +17263,28 @@ fn reqwest_error_to_io(error: reqwest::Error) -> io::Error {
     } else {
         io::Error::other(error.to_string())
     }
+}
+
+fn content_length_header(response: &HttpResponse) -> Option<u64> {
+    response
+        .headers()
+        .get(CONTENT_LENGTH)?
+        .to_str().ok()?
+        .parse().ok()
+}
+
+fn confirm_webdav_change(response: HttpResponse, message: &str) -> io::Result<()> {
+    let status = ensure_http_success(response)?.status();
+    if matches!(
+        status,
+        StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT
+    ) {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "{message}. Kod odpowiedzi HTTP: {}",
+        status.as_u16()
+    )))
 }
 
 fn ensure_http_success(response: HttpResponse) -> io::Result<HttpResponse> {
@@ -14671,6 +17524,14 @@ fn exec_remote_command(resource: &NetworkResource, cmd: &str) -> io::Result<(u32
 }
 
 fn exec_sftp_sudo_command(resource: &NetworkResource, cmd: &str) -> io::Result<String> {
+    exec_sftp_sudo_command_with(resource, cmd, |command| exec_remote_command(resource, command))
+}
+
+fn exec_sftp_sudo_command_with(
+    resource: &NetworkResource,
+    cmd: &str,
+    mut exec: impl FnMut(&str) -> io::Result<(u32, String)>,
+) -> io::Result<String> {
     if resource.protocol != NetworkProtocol::Sftp {
         return Err(io::Error::other("sudo jest obsługiwane tylko dla SFTP"));
     }
@@ -14688,7 +17549,7 @@ fn exec_sftp_sudo_command(resource: &NetworkResource, cmd: &str) -> io::Result<S
             shell_quote_posix(cmd)
         )
     };
-    let (sudo_code, sudo_output) = exec_remote_command(resource, &sudo_cmd)?;
+    let (sudo_code, sudo_output) = exec(&sudo_cmd)?;
     if sudo_code == 0 {
         return Ok(sudo_output.trim().to_string());
     }
@@ -14699,7 +17560,7 @@ fn exec_sftp_sudo_command(resource: &NetworkResource, cmd: &str) -> io::Result<S
             shell_quote_posix(&resource.root_password),
             shell_quote_posix(cmd)
         );
-        let (su_code, su_output) = exec_remote_command(resource, &su_cmd)?;
+        let (su_code, su_output) = exec(&su_cmd)?;
         if su_code == 0 {
             return Ok(su_output.trim().to_string());
         }
@@ -14722,26 +17583,73 @@ fn exec_sftp_sudo_command(resource: &NetworkResource, cmd: &str) -> io::Result<S
     ))
 }
 
-fn stat_sftp_path_via_sudo(remote: &RemoteLocation, path: &Path) -> io::Result<(bool, u64)> {
+const SUDO_ITEM_METADATA: &str = r#"
+    size=0;
+    if [ -L "$f" ] && [ -d "$f" ]; then kind=J;
+    elif [ -d "$f" ]; then kind=D;
+    elif [ -f "$f" ]; then kind=F; size=$(stat -L -c %s -- "$f") || exit 1;
+    elif [ -L "$f" ] && [ ! -e "$f" ]; then kind=L;
+    elif [ -e "$f" ]; then kind=U;
+    else kind=M; fi"#;
+const SUDO_DIRECTORY_END: &[u8] = b"AMIGAFM_DIRECTORY_END\0";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SudoItemKind {
+    Directory,
+    DirectoryLink,
+    File,
+    DanglingLink,
+    Unsupported,
+    Missing,
+}
+
+impl SudoItemKind {
+    fn is_navigable_directory(self) -> bool {
+        matches!(self, Self::Directory | Self::DirectoryLink)
+    }
+
+    fn from_listing(field: &[u8]) -> Option<Self> {
+        match field {
+            b"D" => Some(Self::Directory),
+            b"J" => Some(Self::DirectoryLink),
+            b"F" => Some(Self::File),
+            b"L" => Some(Self::DanglingLink),
+            b"U" => Some(Self::Unsupported),
+            b"M" => Some(Self::Missing),
+            _ => None,
+        }
+    }
+}
+
+fn broken_sudo_link(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Uszkodzone dowiązanie symboliczne „{}”.", display_name(path)),
+    )
+}
+
+struct SudoDirectoryEntry {
+    name: String,
+    path: PathBuf,
+    kind: SudoItemKind,
+    size: u64,
+}
+
+fn stat_sftp_path_via_sudo(remote: &RemoteLocation, path: &Path) -> io::Result<(SudoItemKind, u64)> {
     let target = shell_quote_posix(&remote_shell_path(path));
     let output = exec_sftp_sudo_command(
         &remote.resource,
         &format!(
-            "if [ -d {target} ]; then printf 'D\\t0\\n'; \
-             elif [ -f {target} ]; then size=$(wc -c < {target} 2>/dev/null || echo 0); printf 'F\\t%s\\n' \"$size\"; \
-             elif [ -e {target} ]; then printf 'F\\t0\\n'; \
-             else exit 2; fi"
+            "f={target}; {SUDO_ITEM_METADATA}; printf '%s\\t%s\\n' \"$kind\" \"$size\""
         ),
     )?;
-    let mut parts = output.trim().split('\t');
-    let kind = parts.next().unwrap_or("");
-    let size = parts
-        .next()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-    match kind {
-        "D" => Ok((true, 0)),
-        "F" => Ok((false, size)),
+    let (kind, size) = output.split_once('\t').unwrap_or_default();
+    match (SudoItemKind::from_listing(kind.as_bytes()), size.parse::<u64>()) {
+        (Some(SudoItemKind::Missing), _) => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Pozycja „{}” zniknęła z serwera.", display_name(path)),
+        )),
+        (Some(kind), Ok(size)) => Ok((kind, size)),
         _ => Err(io::Error::other(
             "nie udało się odczytać typu elementu przez sudo",
         )),
@@ -14751,47 +17659,69 @@ fn stat_sftp_path_via_sudo(remote: &RemoteLocation, path: &Path) -> io::Result<(
 fn list_sftp_children_via_sudo(
     remote: &RemoteLocation,
     path: &Path,
-) -> io::Result<Vec<(String, PathBuf, bool, u64)>> {
+) -> io::Result<Vec<SudoDirectoryEntry>> {
     let dir = shell_quote_posix(&remote_shell_path(path));
     let output = exec_sftp_sudo_command(
         &remote.resource,
         &format!(
-            "dir={dir}; \
+            "{{ dir={dir}; [ -d \"$dir\" ] && [ -r \"$dir\" ] && [ -x \"$dir\" ] || exit 1; \
              for f in \"$dir\"/* \"$dir\"/.[!.]* \"$dir\"/..?*; do \
-                 [ -e \"$f\" ] || continue; \
-                 name=$(basename \"$f\"); \
-                 if [ -d \"$f\" ]; then \
-                     printf 'D\\t0\\t%s\\n' \"$name\"; \
-                 else \
-                     size=$(wc -c < \"$f\" 2>/dev/null || echo 0); \
-                     printf 'F\\t%s\\t%s\\n' \"$size\" \"$name\"; \
-                 fi; \
-             done"
+                 [ -e \"$f\" ] || [ -L \"$f\" ] || continue; \
+                 {SUDO_ITEM_METADATA}; \
+                 printf '%s\\0%s\\0%s\\0' \"$kind\" \"$size\" \"${{f##*/}}\" || exit 1; \
+             done; printf 'AMIGAFM_DIRECTORY_END\\0'; }} | od -An -v -tx1"
         ),
     )?;
-    let mut entries = Vec::new();
-    for line in output.lines() {
-        let mut parts = line.splitn(3, '\t');
-        let kind = parts.next().unwrap_or("").trim();
-        let size = parts
-            .next()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        let name = parts.next().unwrap_or("").trim().to_string();
-        if name.is_empty() {
-            continue;
-        }
-        entries.push((
-            name.clone(),
-            remote_child_path(path, &name),
-            kind == "D",
-            size,
-        ));
+    parse_sudo_directory(path, &output)
+}
+
+fn parse_sudo_directory(path: &Path, output: &str) -> io::Result<Vec<SudoDirectoryEntry>> {
+    let incomplete = || io::Error::other("Serwer nie potwierdził pełnej listy katalogu.");
+    let bytes = sftp_sudo_transfer::decode_complete_listing(output, SUDO_DIRECTORY_END)
+        .ok_or_else(incomplete)?;
+    if bytes.is_empty() {
+        return Ok(Vec::new());
     }
-    entries.sort_by(|left, right| match (left.2, right.2) {
+    let mut fields = bytes
+        .strip_suffix(b"\0")
+        .ok_or_else(incomplete)?
+        .split(|&byte| byte == 0);
+    let mut entries = Vec::new();
+    let mut names = HashSet::new();
+    while let Some(kind) = fields.next() {
+        let kind = SudoItemKind::from_listing(kind)
+            .filter(|kind| *kind != SudoItemKind::Missing)
+            .ok_or_else(incomplete)?;
+        let size = fields
+            .next()
+            .and_then(|field| std::str::from_utf8(field).ok())
+            .and_then(|field| field.parse::<u64>().ok())
+            .ok_or_else(incomplete)?;
+        let name = fields
+            .next()
+            .and_then(|field| std::str::from_utf8(field).ok())
+            .filter(|name| !name.is_empty() && *name != "." && *name != ".." && !name.contains(['/', '\\']))
+            .ok_or_else(|| io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Katalog zawiera nazwę, której Amiga FM nie może bezpiecznie odczytać.",
+            ))?;
+        if !names.insert(name) {
+            return Err(incomplete());
+        }
+        entries.push(SudoDirectoryEntry {
+            name: name.to_string(),
+            path: remote_child_path(path, name),
+            kind,
+            size,
+        });
+    }
+    entries.sort_by(|left, right| match (
+        left.kind.is_navigable_directory(),
+        right.kind.is_navigable_directory(),
+    ) {
         (true, false) => std::cmp::Ordering::Less,
         (false, true) => std::cmp::Ordering::Greater,
-        _ => left.0.to_lowercase().cmp(&right.0.to_lowercase()),
+        _ => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
     });
     Ok(entries)
 }
@@ -14799,22 +17729,24 @@ fn list_sftp_children_via_sudo(
 fn read_sftp_entries_via_sudo(remote: &RemoteLocation) -> io::Result<Vec<PanelEntry>> {
     let entries = list_sftp_children_via_sudo(remote, &remote.path)?
         .into_iter()
-        .map(|(name, path, is_dir, size)| PanelEntry {
+        .map(|SudoDirectoryEntry { name, path, kind, size }| PanelEntry {
             name: name.clone(),
             path: Some(path),
             link_target: None,
             network_resource: None,
-            kind: if is_dir {
+            kind: if kind.is_navigable_directory() {
                 EntryKind::Directory
             } else {
                 EntryKind::File
             },
-            size_bytes: (!is_dir).then_some(size),
-            type_label: if is_dir {
-                Some("katalog".to_string())
-            } else {
-                Some(infer_file_type(&name))
-            },
+            size_bytes: (kind == SudoItemKind::File).then_some(size),
+            type_label: Some(match kind {
+                SudoItemKind::Directory => "katalog".to_string(),
+                SudoItemKind::DirectoryLink => "dowiązanie do folderu".to_string(),
+                SudoItemKind::File => infer_file_type(&name),
+                SudoItemKind::DanglingLink => "uszkodzone dowiązanie".to_string(),
+                SudoItemKind::Unsupported | SudoItemKind::Missing => "pozycja specjalna".to_string(),
+            }),
             created_label: None,
             modified_label: None,
         })
@@ -14873,7 +17805,7 @@ fn download_sftp_file_via_sudo_to_temp(
     let temp = shell_quote_posix(&remote_shell_path(&remote_temp));
     exec_sftp_sudo_command(
         &remote.resource,
-        &format!("cp -- {source} {temp} && chmod 0644 {temp}"),
+        &format!("cp -- {source} {temp} && chmod 0600 {temp}"),
     )?;
 
     let mut client = connect_remote_client(&remote.resource)?;
@@ -15432,19 +18364,86 @@ fn nfs_error_to_io(error: nfs3_client::error::Error) -> io::Error {
     io::Error::other(error.to_string())
 }
 
+fn ftp_transfer_error(error: suppaftp::FtpError) -> io::Error {
+    match error {
+        suppaftp::FtpError::ConnectionError(error) => error,
+        error => remote_error_to_io(remotefs::RemoteError::new_ex(
+            remotefs::RemoteErrorType::ProtocolError,
+            error,
+        )),
+    }
+}
+
+fn send_ftp_payload(
+    connection: &mut suppaftp::NativeTlsFtpStream,
+    path: &Path,
+    reader: impl Read,
+    expected: u64,
+) -> io::Result<u64> {
+    use suppaftp::TlsStream;
+
+    let mut stream = connection
+        .put_with_stream(remote_shell_path(path))
+        .map_err(ftp_transfer_error)?;
+    let written = progress_io::copy_sized(reader, &mut stream, expected);
+    let closed = match &mut stream {
+        suppaftp::DataStream::Ssl(channel) => {
+            let tls = channel.mut_ref();
+            tls.shutdown().and_then(|()| finish_ftps_socket_write(tls.get_ref()))
+        }
+        suppaftp::DataStream::Tcp(_) => Ok(()),
+    };
+    let confirmed = connection.finalize_put_stream(stream).map_err(ftp_transfer_error);
+    let sent = written?;
+    closed?;
+    confirmed?;
+    Ok(sent)
+}
+
+fn finish_ftps_socket_write(mut socket: &TcpStream) -> io::Result<()> {
+    socket.shutdown(std::net::Shutdown::Write)?;
+
+    // Closing a Windows socket with unread data can reset the connection
+    // before the peer consumes the whole upload. Discard remaining transport
+    // bytes after sending close_notify. The control channel confirms the transfer.
+    let deadline = Instant::now() + FTP_IO_TIMEOUT;
+    let mut buffer = [0; 4096];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Serwer FTPS nie zamknął kanału danych.",
+            ));
+        }
+        socket.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
+        if socket.read(&mut buffer)? == 0 {
+            return Ok(());
+        }
+    }
+}
+
+fn connect_ftp_data_socket(address: SocketAddr) -> suppaftp::FtpResult<TcpStream> {
+    let stream = TcpStream::connect_timeout(&address, FTP_IO_TIMEOUT)
+        .map_err(suppaftp::FtpError::ConnectionError)?;
+    set_ftp_socket_timeout(&stream).map_err(suppaftp::FtpError::ConnectionError)?;
+    Ok(stream)
+}
+
+fn set_ftp_socket_timeout(stream: &TcpStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(FTP_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(FTP_IO_TIMEOUT))
+}
+
 fn connect_remote_client(resource: &NetworkResource) -> io::Result<RemoteClient> {
     match resource.protocol {
         NetworkProtocol::Ftp | NetworkProtocol::Ftps => {
-            let default_port = if resource.protocol == NetworkProtocol::Ftps {
-                990
-            } else {
-                21
-            };
-            let (host, port) = parse_host_and_port(&resource.host, default_port);
+            // Explicit FTPS upgrades an FTP control connection with AUTH TLS.
+            let (host, port) = parse_host_and_port(&resource.host, FTP_CONTROL_PORT);
             if host.is_empty() {
                 return Err(io::Error::other("brak hosta połączenia"));
             }
-            let mut client = FtpFs::new(&host, port);
+            let mut client = FtpFs::new(&host, port).passive_stream_builder(connect_ftp_data_socket);
             if !resource.anonymous && !resource.username.trim().is_empty() {
                 client = client.username(resource.username.trim());
             }
@@ -15554,6 +18553,9 @@ struct ArchiveListItem {
     size: Option<u64>,
     created_label: Option<String>,
     modified_label: Option<String>,
+    checksum: Option<String>,
+    safe_local_member: bool,
+    has_relative_name: bool,
 }
 
 #[derive(Clone)]
@@ -15568,16 +18570,55 @@ enum ProcessOutputEvent {
     Stderr(Vec<u8>),
 }
 
-fn seven_zip_executable() -> PathBuf {
-    for candidate in [
-        PathBuf::from(r"C:\Program Files\7-Zip\7z.exe"),
-        PathBuf::from(r"C:\Program Files (x86)\7-Zip\7z.exe"),
-    ] {
-        if candidate.exists() {
-            return candidate;
-        }
+const ARCHIVE_REQUIRES_7ZIP: &str = "Do obsługi archiwów potrzebny jest 7-Zip. Amiga FM obsługuje też przenośny 7-Zip w swoim folderze narzędzi";
+
+fn seven_zip_executable() -> io::Result<PathBuf> {
+    let standard = ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"].into_iter()
+        .filter_map(std::env::var_os)
+        .map(|path| PathBuf::from(path).join("7-Zip").join("7z.exe"));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    standard.chain(std::env::split_paths(&path).map(|path| path.join("7z.exe")))
+        .find(|path| path.is_absolute() && path.is_file())
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .and_then(|directory| private_seven_zip_executable(Path::new(&directory)))
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, ARCHIVE_REQUIRES_7ZIP))
+}
+
+fn private_seven_zip_executable(local_app_data: &Path) -> Option<PathBuf> {
+    let tools = local_app_data.join("AmigaFmNative").join("tools").join("7-Zip");
+    let executable = tools.join("7z.exe");
+    (tools.is_absolute() && executable.is_file() && tools.join("7z.dll").is_file())
+        .then_some(executable)
+}
+
+fn archive_can_be_updated(archive: &ArchiveLocation) -> bool {
+    archive.archive_path.extension().and_then(OsStr::to_str)
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "7z" | "zip" | "tar" | "wim"))
+        && fs::metadata(&archive.archive_path).is_ok_and(|metadata| !metadata.permissions().readonly())
+}
+
+fn archive_folder_unavailable(archive: &ArchiveLocation) -> Option<&'static str> {
+    if seven_zip_executable().is_err() {
+        Some(ARCHIVE_REQUIRES_7ZIP)
+    } else if !archive_can_be_updated(archive) {
+        Some("Archiwum jest tylko do odczytu")
+    } else if !archive.inside_path.iter().all(|name| file_apps::validate_filename(&name.to_string_lossy()).is_ok()) {
+        Some("Bieżąca ścieżka w archiwum zawiera nazwę niedozwoloną w Windows")
+    } else {
+        None
     }
-    PathBuf::from("7z.exe")
+}
+
+fn seven_zip_command() -> io::Result<Command> {
+    let mut command = Command::new(seven_zip_executable()?);
+    command
+        .arg("-sccUTF-8")
+        .creation_flags(CREATE_NO_WINDOW_FLAG)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(command)
 }
 
 fn run_7z<I, S>(args: I) -> io::Result<Output>
@@ -15585,12 +18626,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    Command::new(seven_zip_executable())
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW_FLAG)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    seven_zip_command()?.args(args).output()
 }
 
 fn run_7z_checked<I, S>(args: I) -> io::Result<String>
@@ -15598,9 +18634,17 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let output = run_7z(args)?;
+    checked_7z_output(run_7z(args)?)
+}
+
+fn checked_7z_output(output: Output) -> io::Result<String> {
+    check_7z_status(&output)?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn check_7z_status(output: &Output) -> io::Result<()> {
     if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -15723,107 +18767,128 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut child = Command::new(seven_zip_executable())
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW_FLAG)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut progress_tail = String::new();
+    progress.set_processed(base_counts, status, current, destination);
+    progress.force_update();
+    let cancel = progress.cancel_flag.clone();
+    let output = run_cancelable_7z(seven_zip_command()?.args(args), &cancel, None, |chunk| {
+        if let Some(chunk) = chunk {
+            update_7z_progress_from_chunk(
+                chunk,
+                &mut progress_tail,
+                progress,
+                status,
+                current,
+                destination,
+                base_counts,
+                phase_counts,
+            );
+        } else {
+            progress.send_update_if_due(false);
+        }
+    })?;
+    let stdout = checked_7z_output(output)?;
+    progress.set_processed(base_counts.added(phase_counts), status, current, destination);
+    progress.force_update();
+    Ok(stdout)
+}
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("nie udało się odczytać wyjścia 7-Zip"))?;
+fn run_cancelable_7z(
+    command: &mut Command,
+    cancel: &AtomicBool,
+    stdout_limit: Option<usize>,
+    mut on_output: impl FnMut(Option<&[u8]>),
+) -> io::Result<Output> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let mut child = command.stdin(Stdio::null()).spawn()?;
+
+    let stdout = child.stdout.take();
     let stderr = child
         .stderr
         .take()
         .ok_or_else(|| io::Error::other("nie udało się odczytać błędów 7-Zip"))?;
     let (sender, receiver) = mpsc::channel();
-    let stdout_reader = spawn_process_output_reader(stdout, sender.clone(), false);
+    let stdout_reader = stdout.map(|stdout| {
+        let stdout = stdout.take(stdout_limit.map_or(u64::MAX, |limit| limit as u64));
+        spawn_process_output_reader(stdout, sender.clone(), false)
+    });
     let stderr_reader = spawn_process_output_reader(stderr, sender, true);
 
     let mut stdout_bytes = Vec::new();
     let mut stderr_bytes = Vec::new();
-    let mut progress_tail = String::new();
-    progress.set_processed(base_counts, status, current, destination);
-    progress.force_update();
-
-    let status_code = loop {
+    let mut read_output = |on_output: &mut dyn FnMut(Option<&[u8]>)| {
         while let Ok(event) = receiver.try_recv() {
             match event {
                 ProcessOutputEvent::Stdout(chunk) => {
-                    update_7z_progress_from_chunk(
-                        &chunk,
-                        &mut progress_tail,
-                        progress,
-                        status,
-                        current,
-                        destination,
-                        base_counts,
-                        phase_counts,
-                    );
+                    on_output(Some(&chunk));
                     stdout_bytes.extend(chunk);
                 }
                 ProcessOutputEvent::Stderr(chunk) => stderr_bytes.extend(chunk),
             }
         }
-
-        if progress.is_canceled() {
+        stdout_limit == Some(stdout_bytes.len())
+    };
+    let status = loop {
+        let reached_limit = read_output(&mut on_output);
+        if cancel.load(Ordering::Relaxed) {
+            break Err(io::ErrorKind::Interrupted.into());
+        }
+        if reached_limit {
             let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "anulowano"));
+            break child.wait();
         }
-
-        if let Some(status) = child.try_wait()? {
-            break status;
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Err(error) => break Err(error),
+            Ok(None) => {}
         }
-        progress.send_update_if_due(false);
+        on_output(None);
         thread::sleep(Duration::from_millis(50));
     };
-
-    let _ = stdout_reader.join();
+    if status.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    if let Some(reader) = stdout_reader {
+        let _ = reader.join();
+    }
     let _ = stderr_reader.join();
-    while let Ok(event) = receiver.try_recv() {
-        match event {
-            ProcessOutputEvent::Stdout(chunk) => {
-                update_7z_progress_from_chunk(
-                    &chunk,
-                    &mut progress_tail,
-                    progress,
-                    status,
-                    current,
-                    destination,
-                    base_counts,
-                    phase_counts,
-                );
-                stdout_bytes.extend(chunk);
-            }
-            ProcessOutputEvent::Stderr(chunk) => stderr_bytes.extend(chunk),
-        }
-    }
+    read_output(&mut on_output);
+    Ok(Output {
+        status: status?,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
+}
 
-    if status_code.success() {
-        progress.set_processed(
-            base_counts.added(phase_counts),
-            status,
-            current,
-            destination,
-        );
-        progress.force_update();
-        Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
-    } else {
-        let stderr = String::from_utf8_lossy(&stderr_bytes);
-        let stdout = String::from_utf8_lossy(&stdout_bytes);
-        Err(io::Error::other(if !stderr.trim().is_empty() {
-            stderr.trim().to_string()
-        } else if !stdout.trim().is_empty() {
-            stdout.trim().to_string()
-        } else {
-            format!("7-Zip zakończył pracę kodem {status_code}")
-        }))
+fn read_7z_item_prefix(
+    archive_path: &Path,
+    item: &Path,
+    expected_size: Option<u64>,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> io::Result<Vec<u8>> {
+    // Keep an extra byte so the renderer can distinguish complete text from a prefix.
+    let capture_limit = limit + 1;
+    let mut command = seven_zip_item_command(archive_path, item)?;
+    let output = run_cancelable_7z(&mut command, cancel, Some(capture_limit), |_| {})?;
+    if output.stdout.len() < capture_limit {
+        check_7z_status(&output)?;
     }
+    if expected_size.is_some_and(|size| size.min(capture_limit as u64) != output.stdout.len() as u64) {
+        return Err(io::Error::other("Zawartość pliku w archiwum różni się od bieżącej listy. Odśwież panel"));
+    }
+    Ok(output.stdout)
+}
+
+fn seven_zip_item_command(archive: &Path, item: &Path) -> io::Result<Command> {
+    let mut command = seven_zip_command()?;
+    command.args(["x", "-so", "-spd", "-ssc", "-bso0", "-bsp0", "--"])
+        .arg(archive)
+        .arg(archive_inner_to_7z_arg(item));
+    Ok(command)
 }
 
 fn is_archive_file_path(path: &Path) -> bool {
@@ -15992,105 +19057,168 @@ fn archive_output_folder_name(path: &Path) -> String {
         .unwrap_or_else(|| "wypakowane".to_string())
 }
 
-fn extract_archive_items_to_dir(
-    archive_path: &Path,
-    items: &[PathBuf],
-    destination: &Path,
-) -> io::Result<()> {
-    fs::create_dir_all(destination)?;
-    let mut args = vec![
-        OsStringLike::from("x"),
-        OsStringLike::from("-y"),
-        OsStringLike::from(format!("-o{}", destination.display())),
-        OsStringLike::from("--"),
-        OsStringLike::from_path(archive_path),
-    ];
-    for item in items {
-        args.push(OsStringLike::from(archive_inner_to_7z_arg(item)));
-    }
-    run_7z_checked(args.iter().map(|arg| arg.as_os_str())).map(|_| ())
+fn extract_archive_copy(archive: &Path, item: &Path, size: Option<u64>, target: &Path, cancel: &AtomicBool)
+    -> io::Result<()>
+{
+    let archive = fs::canonicalize(archive)?;
+    let before = transfer_io::LocalPathState::regular_file(&archive)?
+        .ok_or_else(|| io::Error::other("Źródło archiwum nie jest zwykłym plikiem"))?;
+    let size = if size.is_none_or(|size| size == 0) {
+        // 7-Zip can return success with zero output for either an empty or a missing member.
+        let requested = archive_inner_to_7z_arg(item);
+        let mut matches = parse_archive_list(&archive)?.into_iter()
+            .filter(|entry| !entry.is_dir && archive_inner_to_7z_arg(&entry.path) == requested);
+        match (matches.next(), matches.next()) {
+            (Some(member), None) => size.or(member.size),
+            _ => return Err(io::Error::other("Nie można jednoznacznie znaleźć pliku w archiwum. Odśwież panel")),
+        }
+    } else {
+        size
+    };
+    transfer_io::stage_converted_file(target, false, cancel, |payload| {
+        let file = fs::File::create(payload)?;
+        let mut command = seven_zip_item_command(&archive, item)?;
+        command.stdout(Stdio::from(file));
+        let output = run_cancelable_7z(&mut command, cancel, None, |_| {})?;
+        check_7z_status(&output)?;
+        let size_on_disk = payload.metadata()?.len();
+        if size.is_some_and(|size| size != size_on_disk)
+            || transfer_io::LocalPathState::regular_file(&archive)?.as_ref() != Some(&before)
+        {
+            return Err(io::Error::other("Zawartość pliku w archiwum różni się od bieżącej listy. Odśwież panel"));
+        }
+        Ok(())
+    })?;
+    Ok(())
 }
 
 fn extract_archive_items_to_dir_progress(
-    archive_path: &Path,
-    items: &[PathBuf],
-    destination: &Path,
+    job: &ArchiveExtractJob,
     base_counts: ItemCounts,
     phase_counts: ItemCounts,
     progress: &mut ProgressReporter,
+    tally: &mut transfer_io::ExtractionTally,
 ) -> io::Result<()> {
-    fs::create_dir_all(destination)?;
-    let mut args = vec![
-        OsStringLike::from("x"),
-        OsStringLike::from("-bsp1"),
-        OsStringLike::from("-bb1"),
-        OsStringLike::from("-y"),
-        OsStringLike::from(format!("-o{}", destination.display())),
-        OsStringLike::from("--"),
-        OsStringLike::from_path(archive_path),
-    ];
-    for item in items {
-        args.push(OsStringLike::from(archive_inner_to_7z_arg(item)));
+    unsafe {
+        transfer_io::extract_to_stage(&job.destination, progress, tally, |temporary, progress| {
+            let mut args = vec![
+                OsStringLike::from("x"),
+                OsStringLike::from("-bsp1"),
+                OsStringLike::from("-bb1"),
+                OsStringLike::from("-y"),
+                OsStringLike::from("-spd"),
+                OsStringLike::from(format!("-o{}", temporary.display())),
+                OsStringLike::from("--"),
+                OsStringLike::from_path(&job.archive_path),
+            ];
+            for item in &job.items {
+                args.push(OsStringLike::from(archive_inner_to_7z_arg(item)));
+            }
+            run_7z_checked_with_progress(
+                args.iter().map(|arg| arg.as_os_str()),
+                progress,
+                "Trwa wypakowywanie archiwum.",
+                Some(&job.archive_path),
+                Some(&job.destination),
+                base_counts,
+                phase_counts,
+            ).map(|_| ())
+        })
     }
-    run_7z_checked_with_progress(
-        args.iter().map(|arg| arg.as_os_str()),
-        progress,
-        "Trwa wypakowywanie archiwum.",
-        Some(archive_path),
-        Some(destination),
-        base_counts,
-        phase_counts,
-    )
-    .map(|_| ())
 }
 
-fn delete_archive_items(archive_path: &Path, items: &[PathBuf]) -> io::Result<()> {
-    if items.is_empty() {
-        return Err(io::Error::other("brak elementów do usunięcia"));
+fn archive_extraction_summary(status: &str, tally: transfer_io::ExtractionTally) -> String {
+    let mut result = status.to_owned();
+    if tally.saved > 0 {
+        result.push_str(&format!(" Zapisano {}.", pluralized_elements(tally.saved)));
     }
-    let mut args = vec![
-        OsStringLike::from("d"),
-        OsStringLike::from("-y"),
-        OsStringLike::from("--"),
-        OsStringLike::from_path(archive_path),
-    ];
-    for item in items {
-        args.push(OsStringLike::from(archive_inner_to_7z_arg(item)));
+    if tally.skipped > 0 {
+        result.push_str(&format!(" Pominięto {}.", pluralized_elements(tally.skipped)));
     }
-    run_7z_checked(args.iter().map(|arg| arg.as_os_str())).map(|_| ())
+    result
 }
 
+fn archive_write_path(path: &Path) -> io::Result<PathBuf> {
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        fs::canonicalize(path)
+    } else {
+        Ok(path.to_path_buf())
+    }
+}
+
+#[cfg(test)]
 fn add_files_to_archive(
-    archive_path: &Path,
+    archive: &ArchiveLocation,
     targets: &[PathBuf],
     base_dir: &Path,
+    cancel: &AtomicBool,
 ) -> io::Result<()> {
-    if targets.is_empty() {
-        return Err(io::Error::other("brak elementów do dodania"));
-    }
-    let mut command = Command::new(seven_zip_executable());
-    command.current_dir(base_dir);
-    command.creation_flags(CREATE_NO_WINDOW_FLAG);
-    command.arg("a").arg("--").arg(archive_path);
-    for target in targets {
-        let relative = target.strip_prefix(base_dir).unwrap_or(target.as_path());
-        command.arg(relative);
-    }
-    let output = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()?;
-    if output.status.success() {
-        Ok(())
+    archive_incoming::add_without_history(archive, targets, base_dir, cancel)
+}
+
+fn stage_archive_update(
+    destination: &Path,
+    cancel: &AtomicBool,
+    write: impl FnOnce(Option<&Path>, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let before = if transfer_io::path_exists(destination)? {
+        Some(
+            transfer_io::LocalPathState::regular_file(destination)?
+                .ok_or_else(|| io::Error::other("Archiwum docelowe nie jest zwykłym plikiem"))?,
+        )
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        Err(io::Error::other(if !stderr.trim().is_empty() {
-            stderr.trim().to_string()
-        } else {
-            stdout.trim().to_string()
-        }))
+        None
+    };
+    let original = before.as_ref().map(|_| destination);
+    let extension = destination.extension()
+        .ok_or_else(|| io::Error::other("Nie można określić formatu archiwum docelowego"))?;
+    let prepare = |payload: &Path| {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let output = payload.with_extension(extension);
+        write(original, &output)?;
+        transfer_io::rename_new(&output, payload)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    };
+    match &before {
+        Some(expected) => transfer_io::stage_existing_local_file(destination, expected, prepare),
+        None => transfer_io::stage_local_file(destination, None, prepare),
     }
+}
+
+fn archive_add_from_directory(
+    original: Option<&Path>,
+    output: &Path,
+    base_dir: &Path,
+    inputs: &[&Path],
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let mut command = archive_add_command(original, output, base_dir, &[])?;
+    for input in inputs {
+        command.arg(Path::new(".").join(input));
+    }
+    checked_7z_output(run_cancelable_7z(&mut command, cancel, None, |_| {})?).map(|_| ())
+}
+
+fn archive_add_command(
+    original: Option<&Path>, output: &Path, base_dir: &Path, options: &[&str],
+) -> io::Result<Command> {
+    let mut command = seven_zip_command()?;
+    command.current_dir(base_dir);
+    command.arg("a").arg("-sse").args(options);
+    if let Some(original) = original {
+        // Write the updated archive to a separate file without modifying the base archive.
+        let mut output_spec = std::ffi::OsString::from("-u!");
+        output_spec.push(output.as_os_str());
+        command.arg("-u-").arg(output_spec).arg("--").arg(original);
+    } else {
+        command.arg("--").arg(output);
+    }
+    Ok(command)
 }
 
 fn default_archive_name(targets: &[PathBuf]) -> String {
@@ -16138,6 +19266,22 @@ fn archive_output_path(base_dir: &Path, options: &ArchiveCreateOptions) -> PathB
     }
 }
 
+fn archive_create_option_error(
+    format: ArchiveFormat,
+    single_file_source: bool,
+    encrypted: bool,
+) -> Option<&'static str> {
+    if format.is_single_file_compressor() && !single_file_source {
+        return Some(
+            "Ten format kompresuje pojedynczy plik. Dla folderu lub wielu plików wybierz tar.gz.",
+        );
+    }
+    if encrypted && !format.supports_encryption() {
+        return Some("Szyfrowanie jest dostępne dla 7z i zip.");
+    }
+    None
+}
+
 fn create_archive_with_7z_progress(
     output_path: &Path,
     targets: &[PathBuf],
@@ -16148,10 +19292,11 @@ fn create_archive_with_7z_progress(
     if targets.is_empty() {
         return Err(io::Error::other("brak elementów do archiwizacji"));
     }
-    if options.encrypted && !options.format.supports_encryption() {
-        return Err(io::Error::other(
-            "wybrany format nie obsługuje szyfrowania przez 7-Zip",
-        ));
+    let single_file_source = matches!(targets, [path] if path.is_file());
+    if let Some(reason) =
+        archive_create_option_error(options.format, single_file_source, options.encrypted)
+    {
+        return Err(io::Error::other(reason));
     }
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)?;
@@ -16164,18 +19309,6 @@ fn create_archive_with_7z_progress(
             source_counts,
             progress,
         );
-    }
-    if options.format.is_single_file_compressor() {
-        let [single] = targets else {
-            return Err(io::Error::other(
-                "wybrany format kompresuje pojedynczy plik. Do wielu elementów użyj tar.gz, tar.bz2, tar.xz, 7z albo zip",
-            ));
-        };
-        if single.is_dir() {
-            return Err(io::Error::other(
-                "wybrany format kompresuje pojedynczy plik. Do katalogu użyj tar.gz, tar.bz2, tar.xz, 7z albo zip",
-            ));
-        }
     }
     create_direct_7z_archive_progress(
         output_path,
@@ -16340,26 +19473,35 @@ fn joined_archive_default_name(first_part: &Path) -> String {
     format!("{name}.joined")
 }
 
-fn join_split_files(parts: &[PathBuf], output: &Path) -> io::Result<()> {
+fn join_split_files(parts: &[PathBuf], output: &Path, cancel: &AtomicBool) -> io::Result<()> {
     if parts.len() < 2 {
         return Err(io::Error::other("zaznacz co najmniej dwie części"));
     }
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut writer = fs::File::create(output)?;
-    let mut buffer = vec![0u8; 1024 * 1024];
-    for part in parts {
-        let mut reader = fs::File::open(part)?;
-        loop {
-            let read = reader.read(&mut buffer)?;
-            if read == 0 {
-                break;
+    transfer_io::stage_local_file(output, None, |temporary| {
+        let mut writer = fs::File::create(temporary)?;
+        let mut buffer = vec![0u8; 1024 * 1024];
+        for part in parts {
+            let mut reader = fs::File::open(part)?;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let read = reader.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                writer.write_all(&buffer[..read])?;
             }
-            writer.write_all(&buffer[..read])?;
         }
-    }
-    Ok(())
+        writer.sync_all()?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    })
 }
 
 #[derive(Clone)]
@@ -16416,23 +19558,29 @@ fn collect_checksum_files(path: &Path, out: &mut Vec<PathBuf>) -> io::Result<()>
     Ok(())
 }
 
-fn compute_sha256_with_7z(path: &Path) -> io::Result<String> {
-    let output = run_7z_checked([
-        OsStr::new("h"),
-        OsStr::new("-scrcSHA256"),
-        OsStr::new("--"),
-        path.as_os_str(),
-    ])?;
-    for line in output.lines() {
-        let token = line.split_whitespace().next().unwrap_or("");
-        if token.len() == 64 && token.chars().all(|ch| ch.is_ascii_hexdigit()) {
-            return Ok(token.to_ascii_lowercase());
-        }
-    }
-    Err(io::Error::other("nie udało się odczytać sumy SHA-256"))
+fn compute_sha256(path: &Path) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    io::copy(&mut fs::File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 
-fn create_sha256_file(targets: &[PathBuf], output: &Path) -> io::Result<()> {
+fn checksum_output_in_sources(output: &Path, sources: &[PathBuf]) -> io::Result<bool> {
+    let output = fs::canonicalize(output)?;
+    for source in sources {
+        if output.starts_with(fs::canonicalize(source)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn create_sha256_file(
+    targets: &[PathBuf],
+    output: &Path,
+    replace: Option<transfer_io::LocalPathState>,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
     let mut files = Vec::new();
     for target in targets {
         collect_checksum_files(target, &mut files)?;
@@ -16440,10 +19588,16 @@ fn create_sha256_file(targets: &[PathBuf], output: &Path) -> io::Result<()> {
     if files.is_empty() {
         return Err(io::Error::other("brak plików do policzenia sumy"));
     }
+    if replace.is_some() && checksum_output_in_sources(output, &files)? {
+        return Err(io::Error::other("Plik sum znajduje się wśród danych wejściowych. Wybierz inną nazwę."));
+    }
     let base = output.parent().unwrap_or_else(|| Path::new("."));
     let mut contents = String::new();
     for file in files {
-        let hash = compute_sha256_with_7z(&file)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let hash = compute_sha256(&file)?;
         let name = file
             .strip_prefix(base)
             .unwrap_or(file.as_path())
@@ -16451,7 +19605,15 @@ fn create_sha256_file(targets: &[PathBuf], output: &Path) -> io::Result<()> {
             .replace('\\', "/");
         contents.push_str(&format!("{hash} *{name}\n"));
     }
-    fs::write(output, contents)
+    transfer_io::stage_local_file(output, replace, |temporary| {
+        let mut writer = fs::File::create(temporary)?;
+        writer.write_all(contents.as_bytes())?;
+        writer.sync_all()?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    })
 }
 
 fn verify_sha256_file(checksum_file: &Path) -> io::Result<ChecksumVerifyReport> {
@@ -16482,7 +19644,7 @@ fn verify_sha256_file(checksum_file: &Path) -> io::Result<ChecksumVerifyReport> 
             missing.push(name.to_string());
             continue;
         }
-        let actual = match compute_sha256_with_7z(&path) {
+        let actual = match compute_sha256(&path) {
             Ok(hash) => hash,
             Err(error) => {
                 unreadable.push(format!("{name}: {error}"));
@@ -16535,12 +19697,21 @@ impl OsStringLike {
 }
 
 fn parse_archive_list(archive: &Path) -> io::Result<Vec<ArchiveListItem>> {
-    let output = run_7z_checked([
-        OsStr::new("l"),
-        OsStr::new("-slt"),
-        OsStr::new("--"),
-        archive.as_os_str(),
-    ])?;
+    parse_archive_list_with_cancel(archive, None)
+}
+
+fn parse_archive_list_with_cancel(archive: &Path, cancel: Option<&AtomicBool>) -> io::Result<Vec<ArchiveListItem>> {
+    let list = |option: &str| {
+        let args = [OsStr::new("l"), OsStr::new(option), OsStr::new("--"), archive.as_os_str()];
+        if let Some(cancel) = cancel {
+            let mut command = seven_zip_command()?;
+            command.args(args);
+            checked_7z_output(run_cancelable_7z(&mut command, cancel, None, |_| {})?)
+        } else {
+            run_7z_checked(args)
+        }
+    };
+    let output = list("-slt")?;
     let mut items = Vec::new();
     let mut record = HashMap::<String, String>::new();
     let flush = |record: &mut HashMap<String, String>, items: &mut Vec<ArchiveListItem>| {
@@ -16557,10 +19728,14 @@ fn parse_archive_list(archive: &Path) -> io::Result<Vec<ArchiveListItem>> {
             record.clear();
             return;
         }
-        let is_dir = record
-            .get("Folder")
-            .map(|value| value.trim() == "+")
-            .unwrap_or(false);
+        let is_dir = archive_entry_is_directory(
+            record.get("Folder").map(String::as_str),
+            record.get("Attributes").map(String::as_str),
+        );
+        let safe_local_member = archive_move::is_regular_member(&raw_path, &record);
+        let has_relative_name = archive_move::has_relative_name(&raw_path);
+        let checksum = ["CRC", "SHA-1"].into_iter().filter_map(|key| record.get(key))
+            .find(|value| !value.trim().is_empty()).cloned();
         let size = record
             .get("Size")
             .and_then(|value| value.trim().parse::<u64>().ok());
@@ -16577,6 +19752,9 @@ fn parse_archive_list(archive: &Path) -> io::Result<Vec<ArchiveListItem>> {
                 .filter(|s| !s.trim().is_empty())
                 .cloned(),
             modified_label,
+            checksum,
+            safe_local_member,
+            has_relative_name,
         });
         record.clear();
     };
@@ -16592,7 +19770,64 @@ fn parse_archive_list(archive: &Path) -> io::Result<Vec<ArchiveListItem>> {
         }
     }
     flush(&mut record, &mut items);
+    if items.is_empty() && let Some(size) = unnamed_archive_size(&output) {
+        // The technical listing can omit the member name of a single compressed stream.
+        // The ordinary listing shows the name 7-Zip uses when it extracts that stream.
+        let listing = list("-ba")?;
+        let path = unnamed_archive_path(&listing)
+            .ok_or_else(|| io::Error::other("7-Zip nie podał nazwy wypakowywanego pliku"))?;
+        items.push(ArchiveListItem {
+            path,
+            is_dir: false,
+            size,
+            modified_label: None,
+            checksum: None,
+            safe_local_member: true,
+            has_relative_name: true,
+            created_label: None,
+        });
+    }
     Ok(items)
+}
+
+fn archive_entry_is_directory(folder: Option<&str>, attributes: Option<&str>) -> bool {
+    match folder.map(str::trim) {
+        Some("+") => true,
+        Some("-") => false,
+        // The 7z format can report only the Windows attributes, without Folder.
+        _ => attributes
+            .and_then(|value| value.split_ascii_whitespace().next())
+            .is_some_and(|flags| flags.contains('D')),
+    }
+}
+
+fn unnamed_archive_size(technical_listing: &str) -> Option<Option<u64>> {
+    let (header, entry) = technical_listing.split_once("\n----------")?;
+    if !header
+        .lines()
+        .any(|line| matches!(line.trim_end(), "Type = gzip" | "Type = bzip2" | "Type = xz"))
+    {
+        return None;
+    }
+    entry.lines().find_map(|line| {
+        line.strip_prefix("Size =")
+            .map(|size| size.trim().parse::<u64>().ok())
+    })
+}
+
+fn unnamed_archive_path(listing: &str) -> Option<PathBuf> {
+    // The ordinary 7-Zip listing starts Name after the 53 ASCII bytes of date,
+    // attributes, unpacked length, packed length and separator spaces.
+    const NAME_COLUMN: usize = 53;
+    let mut lines = listing.lines().filter(|line| !line.trim().is_empty());
+    let line = lines.next()?;
+    if lines.next().is_some() || !line.get(..NAME_COLUMN)?.is_ascii() {
+        return None;
+    }
+    let name = line.get(NAME_COLUMN..)?;
+    let path = Path::new(name);
+    (path.file_name() == Some(path.as_os_str()) && file_apps::validate_filename(name).is_ok())
+        .then(|| path.to_path_buf())
 }
 
 fn read_archive_entries(archive: &ArchiveLocation) -> io::Result<Vec<PanelEntry>> {
@@ -16635,6 +19870,9 @@ fn read_archive_entries(archive: &ArchiveLocation) -> io::Result<Vec<PanelEntry>
                     size: None,
                     created_label: None,
                     modified_label: None,
+                    checksum: None,
+                    safe_local_member: true,
+                    has_relative_name: true,
                 });
         } else {
             direct.insert(
@@ -16708,64 +19946,56 @@ fn archive_extract_counts(
     Ok(counts)
 }
 
-fn download_remote_file_to_temp_with_progress(
+fn download_remote_application_payload(
     remote: &RemoteLocation,
     path: &Path,
+    staged: &Path,
+    destination: &Path,
+    canceled: &AtomicBool,
     progress: &mut ProgressReporter,
-) -> io::Result<PathBuf> {
+) -> io::Result<()> {
+    check_summary_canceled(canceled)?;
     if remote.uses_sftp_sudo() {
-        return download_sftp_file_via_sudo_to_temp(remote, path, progress);
-    }
-    if progress.is_canceled() {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "anulowano"));
+        let (kind, size) = stat_sftp_path_via_sudo(remote, path)?;
+        if kind != SudoItemKind::File {
+            return Err(io::Error::other("Wskazana pozycja na serwerze nie jest plikiem"));
+        }
+        let temporary = download_sftp_file_via_sudo_to_temp(remote, path, progress)?;
+        let result = (|| {
+            if fs::metadata(&temporary)?.len() != size {
+                return Err(io::Error::other("Rozmiar pobranego pliku różni się od rozmiaru na serwerze"));
+            }
+            transfer_io::copy_staged_file(&temporary, staged, canceled)
+        })();
+        let _ = fs::remove_file(temporary);
+        return result;
     }
     let mut client = connect_remote_client(&remote.resource)?;
-    let entry = client.stat(path)?;
-    if progress.total.files == 0 && progress.total.directories == 0 {
+    let result = (|| {
+        let entry = client.stat(path)?;
+        if entry.is_dir() {
+            return Err(io::Error::other("Wskazana pozycja na serwerze nie jest plikiem"));
+        }
+        let expected = entry.metadata().size;
         progress.total = ItemCounts {
             files: 1,
             directories: 0,
-            bytes: entry.metadata().size,
+            bytes: expected,
         };
-    }
-    let file_name = path
-        .file_name()
-        .map(|item| item.to_string_lossy().to_string())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "remote.bin".to_string());
-    let local_path = unique_temp_file_path(
-        "AmigaFmNativeRemote",
-        &format!("{}_{}", remote.resource.effective_display_name(), file_name),
-    )?;
-    progress.update("Pobieranie pliku z zasobu.", Some(path), Some(&local_path));
-    let result = client.download_to(
-        path,
-        Box::new(progress.meter(fs::File::create(&local_path)?)),
-    );
+        progress.update("Pobieranie pliku z zasobu.", Some(path), Some(destination));
+        let output = fs::OpenOptions::new().write(true).create_new(true).open(staged)?;
+        let bytes = client.download_to(path, Box::new(progress.meter(output)))?;
+        if expected != 0 && expected != bytes {
+            return Err(io::Error::other("Rozmiar pobranego pliku różni się od rozmiaru na serwerze"));
+        }
+        progress.add_counts(
+            ItemCounts { files: 1, directories: 0, bytes },
+            "Plik pobrany.", Some(path), Some(destination),
+        );
+        Ok(())
+    })();
     client.disconnect();
-    match result {
-        Ok(bytes) => {
-            progress.add_counts(
-                ItemCounts {
-                    files: 1,
-                    directories: 0,
-                    bytes,
-                },
-                "Plik pobrany.",
-                Some(path),
-                Some(&local_path),
-            );
-            Ok(local_path)
-        }
-        Err(error) if is_canceled_io_error(&error) || progress.is_canceled() => {
-            let _ = fs::remove_file(&local_path);
-            Err(io::Error::new(io::ErrorKind::Interrupted, "anulowano"))
-        }
-        Err(error) => {
-            let _ = fs::remove_file(&local_path);
-            Err(error)
-        }
-    }
+    result
 }
 
 fn download_remote_file_to_temp_for_preview(
@@ -16890,15 +20120,7 @@ fn remote_create_dir(remote: &RemoteLocation, path: &Path) -> io::Result<()> {
 
 fn remote_rename(remote: &RemoteLocation, src: &Path, dest: &Path) -> io::Result<()> {
     if remote.uses_sftp_sudo() {
-        exec_sftp_sudo_command(
-            &remote.resource,
-            &format!(
-                "mv -- {} {}",
-                shell_quote_posix(&remote_shell_path(src)),
-                shell_quote_posix(&remote_shell_path(dest))
-            ),
-        )?;
-        return Ok(());
+        return sftp_sudo_transfer::rename(remote, src, dest);
     }
     let mut client = connect_remote_client(&remote.resource)?;
     let result = client.rename(src, dest);
@@ -16906,39 +20128,21 @@ fn remote_rename(remote: &RemoteLocation, src: &Path, dest: &Path) -> io::Result
     result
 }
 
-fn remote_delete_targets(
+fn delete_target_via_sftp_sudo(
     remote: &RemoteLocation,
-    targets: &[PathBuf],
-    entries: &[PanelEntry],
+    path: &Path,
+    deleted: &mut PermanentDeletion,
 ) -> io::Result<()> {
-    if remote.uses_sftp_sudo() {
-        for target in targets {
-            exec_sftp_sudo_command(
-                &remote.resource,
-                &format!(
-                    "rm -rf -- {}",
-                    shell_quote_posix(&remote_shell_path(target))
-                ),
-            )?;
-        }
-        return Ok(());
+    let result = exec_sftp_sudo_command(
+        &remote.resource,
+        &format!("rm -rf -- {}", shell_quote_posix(&remote_shell_path(path))),
+    );
+    if result.is_err() {
+        deleted.uncertain = true;
+    } else {
+        deleted.changed = true;
     }
-    let mut client = connect_remote_client(&remote.resource)?;
-    for target in targets {
-        let kind = entries
-            .iter()
-            .find(|entry| entry.path.as_deref() == Some(target.as_path()))
-            .map(|entry| entry.kind);
-        match kind {
-            Some(EntryKind::Directory) => {
-                delete_remote_path_recursive_with_client(&mut client, target)?
-            }
-            Some(EntryKind::File) => client.remove_file(target)?,
-            _ => {}
-        }
-    }
-    client.disconnect();
-    Ok(())
+    result.map(|_| ())
 }
 
 fn remote_delete_targets_with_sftp_fallback(
@@ -16946,42 +20150,43 @@ fn remote_delete_targets_with_sftp_fallback(
     fallback: Option<&RemoteLocation>,
     targets: &[PathBuf],
     entries: &[PanelEntry],
+    deleted: &mut PermanentDeletion,
 ) -> io::Result<()> {
     if remote.uses_sftp_sudo() {
-        return remote_delete_targets(remote, targets, entries);
-    }
-
-    let mut client = connect_remote_client(&remote.resource)?;
-    for target in targets {
-        let kind = entries
-            .iter()
-            .find(|entry| entry.path.as_deref() == Some(target.as_path()))
-            .map(|entry| entry.kind);
-        let result = match kind {
-            Some(EntryKind::Directory) => {
-                delete_remote_path_recursive_with_client(&mut client, target)
+        for target in targets {
+            if !deleted.removed.contains(target) {
+                delete_target_via_sftp_sudo(remote, target, deleted)?;
+                deleted.removed.insert(target.clone());
             }
-            Some(EntryKind::File) => client.remove_file(target),
-            _ => Ok(()),
-        };
-        match result {
-            Ok(()) => {}
-            Err(error) if is_sftp_retry_error(&error) => {
-                if let Some(fallback) = fallback {
-                    remote_delete_targets(fallback, std::slice::from_ref(target), entries)?;
+        }
+        return Ok(());
+    }
+    let mut client = connect_remote_client(&remote.resource)?;
+    let result = (|| {
+        for target in targets {
+            if deleted.removed.contains(target) {
+                continue;
+            }
+            let kind = entries.iter().find(|entry| entry.path.as_deref() == Some(target.as_path()))
+                .map(|entry| entry.kind);
+            let result = match kind {
+                Some(EntryKind::Directory) => delete_remote_path_recursive_with_client(&mut client, target, deleted),
+                Some(EntryKind::File) => track_remote_removal(client.remove_file(target), deleted),
+                _ => continue,
+            };
+            if let Err(error) = result {
+                if is_sftp_retry_error(&error) && let Some(fallback) = fallback {
+                    delete_target_via_sftp_sudo(fallback, target, deleted)?;
                 } else {
-                    client.disconnect();
                     return Err(error);
                 }
             }
-            Err(error) => {
-                client.disconnect();
-                return Err(error);
-            }
+            deleted.removed.insert(target.clone());
         }
-    }
+        Ok(())
+    })();
     client.disconnect();
-    Ok(())
+    result
 }
 
 fn build_discovery_progress_lines(
@@ -17824,7 +21029,7 @@ fn is_private_ipv4_addr(candidate: Ipv4Addr) -> bool {
 
 fn probe_host_services(host: &str) -> Vec<DiscoveredServer> {
     let mut services = Vec::new();
-    let open_ports = probe_open_ports(host, &[22, 21, 990, 445, 139, 80, 8080, 443, 2049, 111]);
+    let open_ports = probe_open_ports(host, &[22, FTP_CONTROL_PORT, 445, 139, 80, 8080, 443, 2049, 111]);
 
     if open_ports.contains(&22) || probe_sftp(host) {
         services.push(DiscoveredServer {
@@ -17835,7 +21040,7 @@ fn probe_host_services(host: &str) -> Vec<DiscoveredServer> {
             detail: Some("port 22".to_string()),
         });
     }
-    if open_ports.contains(&21) || probe_ftp(host, 21) {
+    if open_ports.contains(&FTP_CONTROL_PORT) || probe_ftp(host, FTP_CONTROL_PORT) {
         services.push(DiscoveredServer {
             host: host.to_string(),
             resolved_name: None,
@@ -17844,13 +21049,13 @@ fn probe_host_services(host: &str) -> Vec<DiscoveredServer> {
             detail: Some("port 21".to_string()),
         });
     }
-    if open_ports.contains(&990) || probe_ftps(host) {
+    if open_ports.contains(&FTP_CONTROL_PORT) && probe_ftps(host, FTP_CONTROL_PORT) {
         services.push(DiscoveredServer {
             host: host.to_string(),
             resolved_name: None,
             protocol: NetworkProtocol::Ftps,
             default_directory: String::new(),
-            detail: Some("port 990".to_string()),
+            detail: Some("port 21, AUTH TLS".to_string()),
         });
     }
     if open_ports.contains(&2049) || open_ports.contains(&111) {
@@ -17957,8 +21162,46 @@ fn probe_ftp(host: &str, port: u16) -> bool {
         .unwrap_or(false)
 }
 
-fn probe_ftps(host: &str) -> bool {
-    probe_ftp(host, 990) || can_connect(host, 990)
+const FTP_CONTROL_PORT: u16 = 21;
+
+fn probe_ftps(host: &str, port: u16) -> bool {
+    fn check_replies(host: &str, port: u16) -> io::Result<bool> {
+        let socket = (host, port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| io::Error::other("brak adresu serwera FTP"))?;
+        let stream = TcpStream::connect_timeout(&socket, DISCOVERY_CONNECT_TIMEOUT)?;
+        stream.set_read_timeout(Some(DISCOVERY_IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(DISCOVERY_IO_TIMEOUT))?;
+        let mut reader = BufReader::new(stream.take(8192));
+        if !ftp_reply_is(&mut reader, b"220")? {
+            return Ok(false);
+        }
+        reader.get_mut().get_mut().write_all(b"AUTH TLS\r\n")?;
+        ftp_reply_is(&mut reader, b"234")
+    }
+
+    check_replies(host, port).unwrap_or(false)
+}
+
+fn ftp_reply_is(reader: &mut impl BufRead, code: &[u8; 3]) -> io::Result<bool> {
+    let mut line = Vec::new();
+    reader.read_until(b'\n', &mut line)?;
+    if !line.starts_with(code) {
+        return Ok(false);
+    }
+    if line.get(3) != Some(&b'-') {
+        return Ok(line.get(3) == Some(&b' '));
+    }
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(false);
+        }
+        if line.starts_with(code) && line.get(3) == Some(&b' ') {
+            return Ok(true);
+        }
+    }
 }
 
 fn probe_nfs_services(host: &str) -> Vec<DiscoveredServer> {
@@ -18042,51 +21285,101 @@ fn probe_banner(host: &str, port: u16, request: Option<String>) -> Option<String
 fn read_filesystem_entries(
     root: &Path,
     search: Option<&SearchState>,
+    show_hidden: bool,
     cancel: &AtomicBool,
 ) -> io::Result<Vec<PanelEntry>> {
-    let regex = search
-        .map(|s| compile_search_regex(&s.pattern))
+    let pattern = search
+        .map(|s| search_pattern::Pattern::filename(&s.pattern))
         .transpose()?;
     let recursive = search.is_some_and(|s| s.recursive);
     let mut entries = Vec::new();
-    let mut pending = vec![root.to_owned()];
-    while let Some(dir) = pending.pop() {
-        let listing = match fs::read_dir(&dir) {
-            Ok(listing) => listing,
-            Err(error) if dir == root => return Err(error),
-            Err(_) => continue,
-        };
-        for item in listing.flatten() {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(Vec::new());
-            }
-            if recursive
-                && item.file_type().is_ok_and(|t| t.is_dir())
-                && item.metadata().is_ok_and(|m| {
-                    m.file_attributes()
-                        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-                        == 0
-                })
-            {
-                pending.push(item.path());
-            }
-            if regex
-                .as_ref()
-                .is_none_or(|r| r.is_match(&item.file_name().to_string_lossy()))
-            {
-                if let Ok(entry) = PanelEntry::from_dir_entry(item) {
-                    entries.push(entry);
-                }
-            }
+    walk_filesystem_entries(root, recursive, show_hidden, cancel, |path, metadata| {
+        if pattern.as_ref().is_none_or(|query| search_name_matches(query, &path)) {
+            entries.push(PanelEntry::with_metadata(path, metadata));
         }
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
+        true
+    }, |_, _| {})?;
+    if cancel.load(Ordering::Relaxed) {
+        entries.clear();
     }
     Ok(entries)
 }
 
+fn search_name_matches(query: &search_pattern::Pattern, path: &Path) -> bool {
+    path.file_name().is_some_and(|name| query.matches(&name.to_string_lossy()))
+}
+
+fn file_extension_for_navigation(name: &str) -> Option<String> {
+    Path::new(name).extension().filter(|extension| !extension.is_empty())
+        .map(|extension| extension.to_string_lossy().to_lowercase())
+}
+
+fn walk_filesystem_entries(
+    root: &Path,
+    recursive: bool,
+    show_hidden: bool,
+    cancel: &AtomicBool,
+    mut entry: impl FnMut(PathBuf, fs::Metadata) -> bool,
+    mut skipped: impl FnMut(&Path, &io::Error),
+) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT};
+    let mut pending = VecDeque::from([root.to_owned()]);
+    while let Some(dir) = pending.pop_front() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let listing = match fs::read_dir(&dir) {
+            Ok(listing) => listing,
+            Err(error) if dir == root => return Err(error),
+            Err(error) => {
+                skipped(&dir, &error);
+                continue;
+            }
+        };
+        for item in listing {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let item = match item {
+                Ok(item) => item,
+                Err(error) => {
+                    skipped(&dir, &error);
+                    continue;
+                }
+            };
+            let path = item.path();
+            let metadata = match item.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    skipped(&path, &error);
+                    continue;
+                }
+            };
+            let attributes = metadata.file_attributes();
+            if !show_hidden && attributes & FILE_ATTRIBUTE_HIDDEN != 0 {
+                continue;
+            }
+            if recursive && metadata.is_dir() {
+                if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                    pending.push_back(path.clone());
+                } else {
+                    skipped(&path, &io::Error::new(io::ErrorKind::Unsupported, "powiązany folder"));
+                }
+            }
+            if !entry(path, metadata) {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn summarize_path(path: &Path) -> io::Result<ItemCounts> {
+    summarize_path_with_cancel(path, &AtomicBool::new(false))
+}
+
+fn summarize_path_with_cancel(path: &Path, canceled: &AtomicBool) -> io::Result<ItemCounts> {
+    check_summary_canceled(canceled)?;
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() || metadata.is_file() {
         return Ok(ItemCounts {
@@ -18096,17 +21389,26 @@ fn summarize_path(path: &Path) -> io::Result<ItemCounts> {
         });
     }
     if metadata.is_dir() {
+        check_summary_canceled(canceled)?;
         let mut counts = ItemCounts {
             files: 0,
             directories: 1,
             bytes: 0,
         };
         for child in fs::read_dir(path)? {
-            counts.add(summarize_path(&child?.path())?);
+            counts.add(summarize_path_with_cancel(&child?.path(), canceled)?);
         }
         return Ok(counts);
     }
     Ok(ItemCounts::default())
+}
+
+fn check_summary_canceled(canceled: &AtomicBool) -> io::Result<()> {
+    if canceled.load(Ordering::Relaxed) {
+        Err(io::ErrorKind::Interrupted.into())
+    } else {
+        Ok(())
+    }
 }
 
 fn counts_description(counts: ItemCounts) -> String {
@@ -18134,6 +21436,15 @@ fn format_bytes(bytes: u64) -> String {
         format!("{bytes} {}", UNITS[unit_index])
     } else {
         format!("{value:.1} {}", UNITS[unit_index])
+    }
+}
+
+fn speak_mark_change(nvda: &NvdaController, options: ViewOptions, status: &str) {
+    if options.speak_mark_changes {
+        nvda.speak_non_interrupting(status);
+    }
+    if options.braille_mark_changes {
+        nvda.braille_message(status);
     }
 }
 
@@ -18170,6 +21481,7 @@ fn pluralized_directories(count: usize) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConflictChoice {
     Replace,
+    KeepBoth,
     Skip,
     Cancel,
 }
@@ -18184,36 +21496,50 @@ enum OperationResult {
 unsafe fn copy_item(
     source: &Path,
     destination: &Path,
-    summary: ItemCounts,
+    displayed_parent: &Path,
+    counts: ItemCounts,
+    progress: &mut ProgressReporter,
+) -> io::Result<(OperationResult, Option<file_undo::UndoStep>)> {
+    let parent = file_undo::CopyStep::capture_parent(destination);
+    let mode = if parent.is_some() { transfer_io::LocalCopyMode::TrackCopy } else { transfer_io::LocalCopyMode::Ask };
+    let (result, publication) = transfer_io::stage_local_item_with_mode(destination, progress, mode, |temporary, progress| {
+        copy_local_payload(source, temporary, destination, progress)
+    })?;
+    let undo = parent.zip(publication).and_then(|(parent, publication)| {
+        file_undo::CopyStep::published(publication, displayed_parent, parent, counts)
+    });
+    Ok((result, undo))
+}
+
+unsafe fn copy_local_payload(
+    source: &Path,
+    temporary: &Path,
+    destination: &Path,
     progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
     if progress.is_canceled() {
         return Ok(OperationResult::Canceled);
     }
-    if destination.exists() {
-        match progress.ask_conflict(destination)? {
-            ConflictChoice::Replace => remove_existing(destination)?,
-            ConflictChoice::Skip => return Ok(OperationResult::Skipped),
-            ConflictChoice::Cancel => return Ok(OperationResult::Canceled),
-        }
-    }
-
     let metadata = fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() || metadata.is_file() {
         progress.update("Kopiowanie pliku.", Some(source), Some(destination));
-        return copy_file_with_progress(source, destination, progress);
+        return copy_file_with_progress(source, temporary, destination, progress);
     }
 
     if metadata.is_dir() {
         progress.update("Tworzenie katalogu.", Some(source), Some(destination));
-        fs::create_dir_all(destination)?;
+        fs::create_dir(temporary)?;
+        match transfer_io::copy_directory_streams(source, temporary, Some(&progress.cancel_flag)) {
+            Err(error) if is_canceled_io_error(&error) && progress.is_canceled() => return Ok(OperationResult::Canceled),
+            result => result?,
+        }
         progress.add_counts(
             ItemCounts {
                 files: 0,
                 directories: 1,
                 bytes: 0,
             },
-            "Katalog utworzony.",
+            "Przygotowano kopię katalogu.",
             Some(source),
             Some(destination),
         );
@@ -18223,9 +21549,9 @@ unsafe fn copy_item(
             }
             let child = child?;
             let child_source = child.path();
-            let child_destination = destination.join(child.file_name());
-            let child_summary = summarize_path(&child_source)?;
-            match copy_item(&child_source, &child_destination, child_summary, progress)? {
+            let name = child.file_name();
+            let child_destination = destination.join(&name);
+            match copy_local_payload(&child_source, &temporary.join(name), &child_destination, progress)? {
                 OperationResult::Done | OperationResult::Skipped => {}
                 OperationResult::Canceled => return Ok(OperationResult::Canceled),
             }
@@ -18233,13 +21559,7 @@ unsafe fn copy_item(
         return Ok(OperationResult::Done);
     }
 
-    progress.add_counts(
-        summary,
-        "Element zakończony.",
-        Some(source),
-        Some(destination),
-    );
-    Ok(OperationResult::Done)
+    Err(io::Error::other("Typ elementu nie obsługuje kopiowania"))
 }
 
 unsafe fn move_item(
@@ -18247,52 +21567,92 @@ unsafe fn move_item(
     destination: &Path,
     summary: ItemCounts,
     progress: &mut ProgressReporter,
+    undo: Option<&mut Option<file_undo::UndoStep>>,
 ) -> io::Result<OperationResult> {
     if progress.is_canceled() {
         return Ok(OperationResult::Canceled);
     }
-    if destination.exists() {
-        match progress.ask_conflict(destination)? {
-            ConflictChoice::Replace => remove_existing(destination)?,
-            ConflictChoice::Skip => return Ok(OperationResult::Skipped),
-            ConflictChoice::Cancel => return Ok(OperationResult::Canceled),
-        }
-    }
-
     progress.update("Przenoszenie elementu.", Some(source), Some(destination));
-    match fs::rename(source, destination) {
-        Ok(()) => {
+    let origin = undo.as_ref().and_then(|_| file_undo::Origin::capture(source, summary));
+    if !transfer_io::path_exists(destination)? && transfer_io::rename_new(source, destination).is_ok() {
+        if let Some(entry) = undo {
+            *entry = origin.and_then(|origin| origin.renamed(destination)).map(file_undo::UndoStep::Relocate);
+        }
             progress.add_counts(
                 summary,
                 "Element przeniesiony.",
                 Some(source),
                 Some(destination),
             );
-            Ok(OperationResult::Done)
-        }
-        Err(_) => match copy_item(source, destination, summary, progress)? {
-            OperationResult::Done => {
-                delete_path_after_move(source)?;
-                Ok(OperationResult::Done)
-            }
-            OperationResult::Skipped => Ok(OperationResult::Skipped),
-            OperationResult::Canceled => Ok(OperationResult::Canceled),
-        },
+        return Ok(OperationResult::Done);
     }
+    progress.update("Sprawdzanie stanu źródła przed przeniesieniem.", Some(source), Some(destination));
+    let before = transfer_io::MoveSourceSnapshot::capture(None, source)?;
+    let previous_numbered_copies = progress.numbered_copies.len();
+    let track_copy = origin.is_some() && before.can_copy_for_undo()
+        && destination.parent().is_some_and(file_undo::is_local_folder);
+    let mode = if track_copy { transfer_io::LocalCopyMode::TrackNew } else { transfer_io::LocalCopyMode::Ask };
+    let (copied, publication) = transfer_io::stage_local_item_with_mode(destination, progress, mode, |temporary, progress| {
+        if track_copy {
+            file_undo::copy_with_metadata(source, temporary, destination, summary, progress)
+        } else {
+            copy_local_payload(source, temporary, destination, progress)
+        }
+    })?;
+    if copied == OperationResult::Done {
+        let saved = progress.copied_destination(destination, previous_numbered_copies);
+        finish_local_move_from_copy(source, &saved, &before, progress)?;
+        if let (Some(entry), Some(origin), Some(publication)) = (undo, origin, publication) {
+            *entry = origin.moved_publication(publication);
+        }
+    }
+    Ok(copied)
+}
+
+fn finish_local_move_from_copy(
+    source: &Path,
+    saved: &Path,
+    before: &transfer_io::MoveSourceSnapshot,
+    progress: &mut ProgressReporter,
+) -> io::Result<()> {
+    progress.update("Sprawdzanie źródła przed usunięciem.", Some(source), Some(saved));
+    remove_local_source_after_copy(source, before, &progress.cancel_flag).inspect_err(|_| {
+        progress.partial_move_destination = Some(saved.to_path_buf());
+    })
+}
+
+fn remove_local_source_after_copy(
+    source: &Path,
+    before: &transfer_io::MoveSourceSnapshot,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    transfer_io::remove_local_move_source(
+        source, before, cancel, "Źródło zmieniło się podczas przenoszenia",
+    ).map_err(|error| {
+        let reason = if error.kind() == io::ErrorKind::Interrupted {
+            "Przenoszenie anulowano po zapisaniu kopii".to_owned()
+        } else {
+            error.to_string()
+        };
+        io::Error::other(format!("{reason}. Kopia jest w folderze docelowym. Przenoszenie nie zostało zakończone."))
+    })
 }
 
 unsafe fn copy_file_with_progress(
     source: &Path,
+    temporary: &Path,
     destination: &Path,
     progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
     let mut input = fs::File::open(source)?;
-    let mut output = fs::File::create(destination)?;
+    let source_before = input.metadata()?;
+    let streams = ntfs_streams::Snapshot::capture(&input)?;
+    let mut output = fs::OpenOptions::new().write(true).create_new(true).open(temporary)?;
     let mut buffer = vec![0u8; 4 * 1024 * 1024];
+    let mut copied = 0u64;
 
     loop {
         if progress.is_canceled() {
-            let _ = fs::remove_file(destination);
             return Ok(OperationResult::Canceled);
         }
         let read = input.read(&mut buffer)?;
@@ -18300,6 +21660,7 @@ unsafe fn copy_file_with_progress(
             break;
         }
         output.write_all(&buffer[..read])?;
+        copied += read as u64;
         progress.add_counts(
             ItemCounts {
                 files: 0,
@@ -18311,6 +21672,17 @@ unsafe fn copy_file_with_progress(
             Some(destination),
         );
     }
+    let source_after = input.metadata()?;
+    if source_before.len() != copied || source_before.len() != source_after.len()
+        || source_before.modified().ok() != source_after.modified().ok()
+    {
+        return Err(io::Error::other("Plik źródłowy zmienił się podczas kopiowania"));
+    }
+    output.sync_all()?;
+    match streams.copy_to(source, &input, temporary, Some(&progress.cancel_flag)) {
+        Err(error) if is_canceled_io_error(&error) && progress.is_canceled() => return Ok(OperationResult::Canceled),
+        result => result?,
+    }
 
     progress.add_counts(
         ItemCounts {
@@ -18318,7 +21690,7 @@ unsafe fn copy_file_with_progress(
             directories: 0,
             bytes: 0,
         },
-        "Plik skopiowany.",
+        "Przygotowano kopię pliku.",
         Some(source),
         Some(destination),
     );
@@ -18364,36 +21736,31 @@ fn unique_staging_destination(
     staging_root: &Path,
     target: &Path,
     used_names: &mut HashSet<String>,
-) -> PathBuf {
+) -> io::Result<PathBuf> {
     let original_name = target
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "element".to_string());
-    let candidate = sanitize_file_component(&original_name);
-    if used_names.insert(candidate.clone()) {
-        return staging_root.join(candidate);
+    let candidate = if file_apps::validate_filename(&original_name).is_ok() {
+        original_name
+    } else {
+        let sanitized = sanitize_file_component(&original_name);
+        format!("_{}", sanitized.trim_end_matches('.'))
+    };
+    if used_names.insert(candidate.to_lowercase()) {
+        return Ok(staging_root.join(candidate));
     }
 
-    let stem = Path::new(&candidate)
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().to_string())
-        .filter(|stem| !stem.is_empty())
-        .unwrap_or_else(|| "element".to_string());
-    let extension = Path::new(&candidate)
-        .extension()
-        .map(|ext| ext.to_string_lossy().to_string());
-    for index in 2.. {
-        let name = if let Some(extension) = &extension {
-            format!("{stem}-{index}.{extension}")
-        } else {
-            format!("{stem}-{index}")
-        };
-        if used_names.insert(name.clone()) {
-            return staging_root.join(name);
+    let candidate = Path::new(&candidate);
+    let stem = candidate.file_stem().unwrap_or_else(|| OsStr::new("element"));
+    for index in 2..=u64::MAX {
+        let name = transfer_io::filename_with_suffix(stem, &format!("-{index}"), candidate.extension())?;
+        if used_names.insert(name.to_string_lossy().to_lowercase()) {
+            return Ok(staging_root.join(name));
         }
     }
-    staging_root.join(candidate)
+    Err(io::Error::other("Nie znaleziono wolnej nazwy dla kopii roboczej"))
 }
 
 fn current_unix_timestamp() -> u64 {
@@ -18404,22 +21771,32 @@ fn current_unix_timestamp() -> u64 {
 }
 
 fn copy_local_item_plain(source: &Path, destination: &Path) -> io::Result<()> {
+    copy_local_item(source, destination, None)
+}
+
+fn copy_local_item(source: &Path, destination: &Path, cancel: Option<&AtomicBool>) -> io::Result<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     let metadata = fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() || metadata.is_file() {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(source, destination)?;
-        return Ok(());
+        return match cancel {
+            Some(flag) => transfer_io::copy_staged_file(source, destination, flag),
+            None => transfer_io::copy_staged_file(source, destination, &AtomicBool::new(false)),
+        };
     }
 
     if metadata.is_dir() {
         fs::create_dir_all(destination)?;
+        transfer_io::copy_directory_streams(source, destination, cancel)?;
         for child in fs::read_dir(source)? {
             let child = child?;
             let child_source = child.path();
             let child_destination = destination.join(child.file_name());
-            copy_local_item_plain(&child_source, &child_destination)?;
+            copy_local_item(&child_source, &child_destination, cancel)?;
         }
         return Ok(());
     }
@@ -18428,30 +21805,27 @@ fn copy_local_item_plain(source: &Path, destination: &Path) -> io::Result<()> {
 }
 
 fn move_local_item_plain(source: &Path, destination: &Path) -> io::Result<()> {
-    if destination.exists() {
-        remove_existing(destination)?;
+    if !transfer_io::path_exists(destination)? && transfer_io::rename_new(source, destination).is_ok() {
+        return Ok(());
     }
-    match fs::rename(source, destination) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            copy_local_item_plain(source, destination)?;
-            delete_path_after_move(source)
-        }
-    }
+    let before = transfer_io::MoveSourceSnapshot::capture(None, source)?;
+    transfer_io::stage_elevated_replacement(destination, |staged| copy_local_item_plain(source, staged))?;
+    remove_local_source_after_copy(source, &before, &AtomicBool::new(false))
 }
 
-fn execute_elevated_local_operation(operation: ElevatedLocalOperation) -> io::Result<()> {
+fn execute_elevated_local_operation(operation: ElevatedLocalOperation, deleted: &mut PermanentDeletion) -> io::Result<()> {
     match operation {
         ElevatedLocalOperation::Rename {
             source,
             destination,
-        } => fs::rename(source, destination),
+        } => transfer_io::rename_new(&source, &destination),
         ElevatedLocalOperation::CreateDir { path } => fs::create_dir_all(path),
         ElevatedLocalOperation::DeleteTargets { targets } => {
             for target in targets {
-                if target.exists() {
-                    delete_path_after_move(&target)?;
+                if transfer_io::path_exists(&target)? {
+                    delete_local_path(&target, &mut None, &mut deleted.changed)?;
                 }
+                deleted.removed.insert(target);
             }
             Ok(())
         }
@@ -18461,6 +21835,7 @@ fn execute_elevated_local_operation(operation: ElevatedLocalOperation) -> io::Re
             move_mode,
         } => {
             for source in sources {
+                transfer_io::validate_local_destination(&source, &destination_dir).map_err(io::Error::other)?;
                 let Some(file_name) = source.file_name() else {
                     continue;
                 };
@@ -18468,10 +21843,7 @@ fn execute_elevated_local_operation(operation: ElevatedLocalOperation) -> io::Re
                 if move_mode {
                     move_local_item_plain(&source, &destination)?;
                 } else {
-                    if destination.exists() {
-                        remove_existing(&destination)?;
-                    }
-                    copy_local_item_plain(&source, &destination)?;
+                    transfer_io::stage_elevated_replacement(&destination, |staged| copy_local_item_plain(&source, staged))?;
                 }
             }
             Ok(())
@@ -18495,7 +21867,7 @@ fn maybe_handle_elevated_local_request() -> Option<i32> {
         None => return Some(1),
     };
 
-    match execute_elevated_local_operation(request.operation.clone()) {
+    match execute_elevated_local_operation(request.operation.clone(), &mut request.deletion) {
         Ok(()) => {
             request.success = Some(true);
             request.error = None;
@@ -18513,11 +21885,16 @@ fn maybe_handle_elevated_local_request() -> Option<i32> {
 }
 
 unsafe fn run_elevated_local_operation(operation: ElevatedLocalOperation) -> io::Result<()> {
+    elevated_result(run_elevated_local_request(operation)?)
+}
+
+unsafe fn run_elevated_local_request(operation: ElevatedLocalOperation) -> io::Result<Option<ElevatedLocalRequestFile>> {
     let request_path = unique_temp_file_path("AmigaFmNativeElevated", "request.json")?;
     let request = ElevatedLocalRequestFile {
         operation,
         success: None,
         error: None,
+        deletion: PermanentDeletion::default(),
     };
     let contents = serde_json::to_string_pretty(&request)
         .map_err(|error| io::Error::other(error.to_string()))?;
@@ -18558,6 +21935,10 @@ unsafe fn run_elevated_local_operation(operation: ElevatedLocalOperation) -> io:
         .and_then(|text| serde_json::from_str::<ElevatedLocalRequestFile>(&text).ok());
     let _ = fs::remove_file(&request_path);
 
+    Ok(result.filter(|response| response.success.is_some()))
+}
+
+fn elevated_result(result: Option<ElevatedLocalRequestFile>) -> io::Result<()> {
     match result {
         Some(result) if result.success == Some(true) => Ok(()),
         Some(result) if result.success == Some(false) => {
@@ -18571,10 +21952,15 @@ unsafe fn run_elevated_local_operation(operation: ElevatedLocalOperation) -> io:
     }
 }
 
-fn summarize_remote_path(remote: &RemoteLocation, path: &Path) -> io::Result<ItemCounts> {
+fn summarize_remote_path_with_cancel(
+    remote: &RemoteLocation,
+    path: &Path,
+    canceled: &AtomicBool,
+) -> io::Result<ItemCounts> {
+    check_summary_canceled(canceled)?;
     if is_sftp_sudo_location(remote) {
-        let (is_dir, size) = stat_sftp_path_via_sudo(remote, path)?;
-        if !is_dir {
+        let (kind, size) = stat_sftp_path_via_sudo(remote, path)?;
+        if kind != SudoItemKind::Directory {
             return Ok(ItemCounts {
                 files: 1,
                 directories: 0,
@@ -18586,13 +21972,14 @@ fn summarize_remote_path(remote: &RemoteLocation, path: &Path) -> io::Result<Ite
             directories: 1,
             bytes: 0,
         };
-        for (_, child_path, _, _) in list_sftp_children_via_sudo(remote, path)? {
-            counts.add(summarize_remote_path(remote, &child_path)?);
+        check_summary_canceled(canceled)?;
+        for entry in list_sftp_children_via_sudo(remote, path)? {
+            counts.add(summarize_remote_path_with_cancel(remote, &entry.path, canceled)?);
         }
         return Ok(counts);
     }
     let mut client = connect_remote_client(&remote.resource)?;
-    let result = summarize_remote_path_with_client(&mut client, path);
+    let result = summarize_remote_path_with_client(&mut client, path, canceled);
     client.disconnect();
     result
 }
@@ -18600,39 +21987,52 @@ fn summarize_remote_path(remote: &RemoteLocation, path: &Path) -> io::Result<Ite
 fn summarize_remote_path_with_client(
     client: &mut RemoteClient,
     path: &Path,
+    canceled: &AtomicBool,
 ) -> io::Result<ItemCounts> {
-    let entry = client.stat(path)?;
+    check_summary_canceled(canceled)?;
+    let entry = client.stat_for_tree(path)?;
+    summarize_remote_entry(client, &entry, canceled)
+}
+
+fn summarize_remote_entry(
+    client: &mut RemoteClient,
+    entry: &RemoteFile,
+    canceled: &AtomicBool,
+) -> io::Result<ItemCounts> {
+    check_summary_canceled(canceled)?;
     if entry.is_dir() {
         let mut counts = ItemCounts {
             files: 0,
             directories: 1,
             bytes: 0,
         };
-        for child in client.list_dir(path)? {
-            counts.add(summarize_remote_path_with_client(client, child.path())?);
+        for child in client.list_dir(entry.path())? {
+            if !matches!(child.name().as_str(), "." | "..") {
+                counts.add(summarize_remote_entry(client, &child, canceled)?);
+            }
         }
         Ok(counts)
     } else {
+        let bytes = if entry.is_symlink() {
+            client.stat(entry.path()).ok().filter(RemoteFile::is_file)
+                .map_or(0, |target| target.metadata().size)
+        } else {
+            entry.metadata().size
+        };
         Ok(ItemCounts {
             files: 1,
             directories: 0,
-            bytes: entry.metadata().size,
+            bytes,
         })
     }
-}
-
-fn delete_remote_path_after_move_with_client(
-    client: &mut RemoteClient,
-    path: &Path,
-) -> io::Result<()> {
-    delete_remote_path_recursive_with_client(client, path)
 }
 
 fn delete_remote_path_recursive_with_client(
     client: &mut RemoteClient,
     path: &Path,
+    deleted: &mut PermanentDeletion,
 ) -> io::Result<()> {
-    let entry = match client.stat(path) {
+    let entry = match client.stat_for_tree(path) {
         Ok(entry) => entry,
         Err(error) if is_not_found_error(&error) => return Ok(()),
         Err(error) => return Err(error),
@@ -18649,188 +22049,38 @@ fn delete_remote_path_recursive_with_client(
             if name == "." || name == ".." {
                 continue;
             }
-            delete_remote_path_recursive_with_client(client, child.path())?;
+            if child.is_dir() {
+                delete_remote_path_recursive_with_client(client, child.path(), deleted)?;
+            } else {
+                track_remote_removal(client.remove_file(child.path()), deleted)?;
+            }
         }
-        match client.remove_dir(path) {
-            Ok(()) => Ok(()),
-            Err(error) if is_not_found_error(&error) => Ok(()),
-            Err(error) => Err(error),
-        }
+        track_remote_removal(client.remove_dir(path), deleted)
     } else {
-        match client.remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if is_not_found_error(&error) => Ok(()),
-            Err(error) => Err(error),
+        track_remote_removal(client.remove_file(path), deleted)
+    }
+}
+
+fn track_remote_removal(result: io::Result<()>, deleted: &mut PermanentDeletion) -> io::Result<()> {
+    match &result {
+        Ok(()) => deleted.changed = true,
+        Err(error) if !is_not_found_error(error) && !is_permission_denied_error(error) => {
+            deleted.uncertain = true;
         }
+        _ => {}
+    }
+    ignore_missing_remote_entry(result)
+}
+
+fn ignore_missing_remote_entry(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if is_not_found_error(&error) => Ok(()),
+        result => result,
     }
 }
 
 fn remove_existing_remote_with_client(client: &mut RemoteClient, path: &Path) -> io::Result<()> {
-    if client.exists(path)? {
-        delete_remote_path_after_move_with_client(client, path)?;
-    }
-    Ok(())
-}
-
-fn remote_exists_via_sudo(remote: &RemoteLocation, path: &Path) -> io::Result<bool> {
-    let output = exec_sftp_sudo_command(
-        &remote.resource,
-        &format!(
-            "if [ -e {} ]; then printf '1'; else printf '0'; fi",
-            shell_quote_posix(&remote_shell_path(path))
-        ),
-    )?;
-    Ok(output.trim() == "1")
-}
-
-fn remove_existing_remote_via_sudo(remote: &RemoteLocation, path: &Path) -> io::Result<()> {
-    if remote_exists_via_sudo(remote, path)? {
-        exec_sftp_sudo_command(
-            &remote.resource,
-            &format!("rm -rf -- {}", shell_quote_posix(&remote_shell_path(path))),
-        )?;
-    }
-    Ok(())
-}
-
-unsafe fn copy_local_to_remote_via_sudo(
-    remote: &RemoteLocation,
-    source: &Path,
-    destination: &Path,
-    summary: ItemCounts,
-    progress: &mut ProgressReporter,
-) -> io::Result<OperationResult> {
-    if progress.is_canceled() {
-        return Ok(OperationResult::Canceled);
-    }
-    if remote_exists_via_sudo(remote, destination)? {
-        match progress.ask_conflict(destination)? {
-            ConflictChoice::Replace => remove_existing_remote_via_sudo(remote, destination)?,
-            ConflictChoice::Skip => return Ok(OperationResult::Skipped),
-            ConflictChoice::Cancel => return Ok(OperationResult::Canceled),
-        }
-    }
-
-    let metadata = fs::symlink_metadata(source)?;
-    if metadata.file_type().is_symlink() || metadata.is_file() {
-        progress.update("Kopiowanie pliku.", Some(source), Some(destination));
-        let temp_remote = exec_remote_command(&remote.resource, "mktemp")
-            .map(|(_, output)| output.trim().to_string())
-            .and_then(|output| {
-                if output.is_empty() {
-                    Err(io::Error::other(
-                        "nie udało się przygotować pliku tymczasowego na serwerze",
-                    ))
-                } else {
-                    Ok(PathBuf::from(output))
-                }
-            })?;
-        let mut client = connect_remote_client(&remote.resource)?;
-        let result = client.create_file(
-            &temp_remote,
-            &remote_metadata_from_local(&metadata),
-            Box::new(progress.meter(fs::File::open(source)?)),
-        );
-        client.disconnect();
-        match result {
-            Ok(bytes) => {
-                let parent = destination
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("/"));
-                exec_sftp_sudo_command(
-                    &remote.resource,
-                    &format!(
-                        "mkdir -p -- {} && cp -- {} {} && rm -f -- {}",
-                        shell_quote_posix(&remote_shell_path(parent)),
-                        shell_quote_posix(&remote_shell_path(&temp_remote)),
-                        shell_quote_posix(&remote_shell_path(destination)),
-                        shell_quote_posix(&remote_shell_path(&temp_remote))
-                    ),
-                )?;
-                progress.add_counts(
-                    ItemCounts {
-                        files: 1,
-                        directories: 0,
-                        bytes,
-                    },
-                    "Plik skopiowany.",
-                    Some(source),
-                    Some(destination),
-                );
-                return Ok(OperationResult::Done);
-            }
-            Err(error) if is_canceled_io_error(&error) || progress.is_canceled() => {
-                let _ = exec_remote_command(
-                    &remote.resource,
-                    &format!(
-                        "rm -f -- {}",
-                        shell_quote_posix(&remote_shell_path(&temp_remote))
-                    ),
-                );
-                return Ok(OperationResult::Canceled);
-            }
-            Err(error) => {
-                let _ = exec_remote_command(
-                    &remote.resource,
-                    &format!(
-                        "rm -f -- {}",
-                        shell_quote_posix(&remote_shell_path(&temp_remote))
-                    ),
-                );
-                return Err(error);
-            }
-        }
-    }
-
-    if metadata.is_dir() {
-        progress.update("Tworzenie katalogu.", Some(source), Some(destination));
-        exec_sftp_sudo_command(
-            &remote.resource,
-            &format!(
-                "mkdir -p -- {}",
-                shell_quote_posix(&remote_shell_path(destination))
-            ),
-        )?;
-        progress.add_counts(
-            ItemCounts {
-                files: 0,
-                directories: 1,
-                bytes: 0,
-            },
-            "Katalog utworzony.",
-            Some(source),
-            Some(destination),
-        );
-        for child in fs::read_dir(source)? {
-            if progress.is_canceled() {
-                return Ok(OperationResult::Canceled);
-            }
-            let child = child?;
-            let child_source = child.path();
-            let child_destination = destination.join(child.file_name());
-            let child_summary = summarize_path(&child_source)?;
-            match copy_local_to_remote_via_sudo(
-                remote,
-                &child_source,
-                &child_destination,
-                child_summary,
-                progress,
-            )? {
-                OperationResult::Done | OperationResult::Skipped => {}
-                OperationResult::Canceled => return Ok(OperationResult::Canceled),
-            }
-        }
-        return Ok(OperationResult::Done);
-    }
-
-    progress.add_counts(
-        summary,
-        "Element zakończony.",
-        Some(source),
-        Some(destination),
-    );
-    Ok(OperationResult::Done)
+    delete_remote_path_recursive_with_client(client, path, &mut PermanentDeletion::default())
 }
 
 unsafe fn copy_remote_to_local_via_sudo(
@@ -18840,42 +22090,49 @@ unsafe fn copy_remote_to_local_via_sudo(
     _summary: ItemCounts,
     progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
+    transfer_io::stage_local_item(destination, progress, |temporary, progress| {
+        copy_remote_sudo_payload(remote, source, temporary, destination, progress)
+    })
+}
+
+unsafe fn copy_remote_sudo_payload(
+    remote: &RemoteLocation,
+    source: &Path,
+    temporary: &Path,
+    destination: &Path,
+    progress: &mut ProgressReporter,
+) -> io::Result<OperationResult> {
     if progress.is_canceled() {
         return Ok(OperationResult::Canceled);
     }
-    if destination.exists() {
-        match progress.ask_conflict(destination)? {
-            ConflictChoice::Replace => remove_existing(destination)?,
-            ConflictChoice::Skip => return Ok(OperationResult::Skipped),
-            ConflictChoice::Cancel => return Ok(OperationResult::Canceled),
-        }
+    let (kind, size) = stat_sftp_path_via_sudo(remote, source)?;
+    if kind == SudoItemKind::DirectoryLink {
+        return Err(remote_copy_directory_link(&display_name(source)));
     }
-
-    let (is_dir, _size) = stat_sftp_path_via_sudo(remote, source)?;
-    if is_dir {
+    if kind == SudoItemKind::Directory {
         progress.update("Tworzenie katalogu.", Some(source), Some(destination));
-        fs::create_dir_all(destination)?;
+        fs::create_dir(temporary)?;
         progress.add_counts(
             ItemCounts {
                 files: 0,
                 directories: 1,
                 bytes: 0,
             },
-            "Katalog utworzony.",
+            "Przygotowano kopię katalogu.",
             Some(source),
             Some(destination),
         );
-        for (name, child_source, _, _) in list_sftp_children_via_sudo(remote, source)? {
+        for entry in list_sftp_children_via_sudo(remote, source)? {
             if progress.is_canceled() {
                 return Ok(OperationResult::Canceled);
             }
-            let child_destination = destination.join(name);
-            let child_summary = summarize_remote_path(remote, &child_source)?;
-            match copy_remote_to_local_via_sudo(
+            let child_destination = transfer_io::local_child(destination, &entry.name)?;
+            let child_temporary = transfer_io::local_child(temporary, &entry.name)?;
+            match copy_remote_sudo_payload(
                 remote,
-                &child_source,
+                &entry.path,
+                &child_temporary,
                 &child_destination,
-                child_summary,
                 progress,
             )? {
                 OperationResult::Done | OperationResult::Skipped => {}
@@ -18884,14 +22141,26 @@ unsafe fn copy_remote_to_local_via_sudo(
         }
         return Ok(OperationResult::Done);
     }
+    if kind == SudoItemKind::DanglingLink {
+        return Err(broken_sudo_link(source));
+    }
+    if kind != SudoItemKind::File {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("Typ pliku „{}” nie obsługuje kopiowania.", display_name(source)),
+        ));
+    }
 
     progress.update("Kopiowanie pliku.", Some(source), Some(destination));
     let temp_path = download_sftp_file_via_sudo_to_temp(remote, source, progress)?;
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::copy(&temp_path, destination)?;
+    let copied = (|| {
+        let input = fs::File::open(&temp_path)?;
+        let output = fs::OpenOptions::new().write(true).create_new(true).open(temporary)?;
+        progress_io::copy_sized(input, &output, size)?;
+        output.sync_all()
+    })();
     let _ = fs::remove_file(&temp_path);
+    copied?;
     Ok(OperationResult::Done)
 }
 
@@ -18904,7 +22173,7 @@ unsafe fn copy_local_to_remote_with_sftp_fallback(
     progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
     if remote.uses_sftp_sudo() {
-        return copy_local_to_remote_via_sudo(remote, source, destination, summary, progress);
+        return sftp_sudo_transfer::copy_local_to_remote(remote, source, destination, progress);
     }
 
     let mut client = connect_remote_client(&remote.resource)?;
@@ -18919,7 +22188,7 @@ unsafe fn copy_local_to_remote_with_sftp_fallback(
                     Some(source),
                     Some(destination),
                 );
-                copy_local_to_remote_via_sudo(fallback, source, destination, summary, progress)
+                sftp_sudo_transfer::copy_local_to_remote(fallback, source, destination, progress)
             } else {
                 Err(error)
             }
@@ -18968,21 +22237,33 @@ unsafe fn move_remote_with_sftp_fallback(
     destination: &Path,
     summary: ItemCounts,
     progress: &mut ProgressReporter,
+    undo: &mut Option<file_undo::UndoStep>,
 ) -> io::Result<OperationResult> {
     if remote.uses_sftp_sudo() {
-        progress.update("Przenoszenie elementu.", Some(source), Some(destination));
-        remote_rename(remote, source, destination)?;
-        progress.add_counts(
-            summary,
-            "Element przeniesiony.",
-            Some(source),
-            Some(destination),
-        );
-        return Ok(OperationResult::Done);
+        return sftp_sudo_transfer::move_on_server(remote, source, destination, summary, progress);
     }
 
     let mut client = connect_remote_client(&remote.resource)?;
-    let result = move_remote_with_client(&mut client, source, destination, summary, progress);
+    let result = (|| {
+        let webdav_file = remote.resource.protocol == NetworkProtocol::WebDav
+            && summary.files == 1 && summary.directories == 0 && !client.exists(destination)?;
+        if webdav_file && let RemoteClient::WebDav(_, session) = &client {
+            progress.update("Przenoszenie pliku na serwerze.", Some(source), Some(destination));
+            match file_undo::WebDavRelocation::apply(session, &remote.resource, source, destination, &progress.cancel_flag) {
+                Ok(receipt) => {
+                    *undo = receipt;
+                    progress.add_counts(summary, "Element przeniesiony.", Some(source), Some(destination));
+                    Ok(OperationResult::Done)
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted && progress.is_canceled() => {
+                    Ok(OperationResult::Canceled)
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            move_remote_with_client(&mut client, source, destination, summary, progress)
+        }
+    })();
     client.disconnect();
     match result {
         Err(error) if is_sftp_retry_error(&error) => {
@@ -18992,14 +22273,7 @@ unsafe fn move_remote_with_sftp_fallback(
                     Some(source),
                     Some(destination),
                 );
-                remote_rename(fallback, source, destination)?;
-                progress.add_counts(
-                    summary,
-                    "Element przeniesiony.",
-                    Some(source),
-                    Some(destination),
-                );
-                Ok(OperationResult::Done)
+                sftp_sudo_transfer::move_on_server(fallback, source, destination, summary, progress)
             } else {
                 Err(error)
             }
@@ -19008,27 +22282,71 @@ unsafe fn move_remote_with_sftp_fallback(
     }
 }
 
-unsafe fn delete_remote_path_after_move_with_sftp_fallback(
+unsafe fn verify_network_move_source(
     remote: &RemoteLocation,
-    fallback: Option<&RemoteLocation>,
-    path: &Path,
+    before: &transfer_io::MoveSourceSnapshot,
+    source: &Path,
+    destination: &Path,
+    progress: &mut ProgressReporter,
 ) -> io::Result<()> {
-    if remote.uses_sftp_sudo() {
-        return remote_delete_targets(remote, &[path.to_path_buf()], &[]);
+    let verification_issue = if !progress.is_canceled() {
+        progress.update(
+            "Sprawdzanie źródła przed usunięciem.",
+            Some(source),
+            Some(destination),
+        );
+        match transfer_io::MoveSourceSnapshot::capture(Some(remote), source) {
+            Ok(current) if before == &current => None,
+            Ok(_) => Some("Źródło zmieniło się podczas przenoszenia"),
+            Err(_) => Some("Nie udało się potwierdzić stanu źródła"),
+        }
+    } else {
+        None
+    };
+    let reason = if progress.is_canceled() {
+        Some("Przenoszenie anulowano po zapisaniu kopii")
+    } else {
+        verification_issue
+    };
+    if let Some(reason) = reason {
+        return Err(io::Error::other(format!(
+            "{reason}. Kopia jest w folderze docelowym. Pominięto usuwanie źródła."
+        )));
     }
 
-    let mut client = connect_remote_client(&remote.resource)?;
-    let result = delete_remote_path_after_move_with_client(&mut client, path);
-    client.disconnect();
-    match result {
-        Err(error) if is_sftp_retry_error(&error) => {
-            if let Some(fallback) = fallback {
-                remote_delete_targets(fallback, &[path.to_path_buf()], &[])
-            } else {
-                Err(error)
-            }
-        }
-        other => other,
+    Ok(())
+}
+
+fn finish_remote_move_from_copy(
+    remote: &RemoteLocation,
+    source: &Path,
+    destination: &Path,
+    before: &transfer_io::MoveSourceSnapshot,
+    progress: &mut ProgressReporter,
+) -> io::Result<()> {
+    progress.update("Sprawdzanie źródła przed usunięciem.", Some(source), Some(destination));
+    let result = (|| {
+        let mut client = connect_remote_client(&remote.resource)?;
+        let result = before.remove_remote_after_copy(&mut client, source, progress);
+        client.disconnect();
+        result
+    })();
+    result.map_err(|error| incomplete_remote_move(destination, progress, error))
+}
+
+fn incomplete_remote_move(
+    destination: &Path,
+    progress: &mut ProgressReporter,
+    error: io::Error,
+) -> io::Error {
+    progress.partial_move_destination = Some(destination.to_path_buf());
+    let message = "Kopia jest w folderze docelowym. Nie potwierdzono usunięcia źródła.";
+    // Permission and authentication errors may trigger SFTP retries before publication.
+    // The destination is already committed here, so the transfer must end visibly.
+    if is_sftp_retry_message(&error.to_string()) || is_sftp_retry_error(&error) {
+        io::Error::other(format!("{message} Serwer odmówił wykonania tego kroku."))
+    } else {
+        io::Error::other(format!("{message} {error}"))
     }
 }
 
@@ -19049,16 +22367,18 @@ unsafe fn copy_remote_to_remote_with_sftp_fallback(
         || source_fallback.is_some()
         || destination_fallback.is_some()
     {
-        return copy_remote_to_remote_via_temp_with_fallbacks(
-            source_remote,
-            destination_remote,
-            source_fallback.or(Some(source_remote)),
-            destination_fallback.or(Some(destination_remote)),
-            source,
-            destination,
-            summary,
-            progress,
-        );
+        return progress.publish_copy(|progress| {
+            copy_remote_to_remote_via_temp_with_fallbacks(
+                source_remote,
+                destination_remote,
+                source_fallback.or(Some(source_remote)),
+                destination_fallback.or(Some(destination_remote)),
+                source,
+                destination,
+                summary,
+                progress,
+            )
+        });
     }
 
     let mut source_client = connect_remote_client(&source_remote.resource)?;
@@ -19078,16 +22398,18 @@ unsafe fn copy_remote_to_remote_with_sftp_fallback(
             if is_sftp_retry_error(&error)
                 && (source_fallback.is_some() || destination_fallback.is_some()) =>
         {
-            copy_remote_to_remote_via_temp_with_fallbacks(
-                source_remote,
-                destination_remote,
-                source_fallback,
-                destination_fallback,
-                source,
-                destination,
-                summary,
-                progress,
-            )
+            progress.publish_copy(|progress| {
+                copy_remote_to_remote_via_temp_with_fallbacks(
+                    source_remote,
+                    destination_remote,
+                    source_fallback,
+                    destination_fallback,
+                    source,
+                    destination,
+                    summary,
+                    progress,
+                )
+            })
         }
         other => other,
     }
@@ -19155,26 +22477,17 @@ unsafe fn move_remote_with_client(
     summary: ItemCounts,
     progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
-    if progress.is_canceled() {
-        return Ok(OperationResult::Canceled);
-    }
-    if client.exists(destination)? {
-        match progress.ask_conflict(destination)? {
-            ConflictChoice::Replace => remove_existing_remote_with_client(client, destination)?,
-            ConflictChoice::Skip => return Ok(OperationResult::Skipped),
-            ConflictChoice::Cancel => return Ok(OperationResult::Canceled),
-        }
-    }
-
     progress.update("Przenoszenie elementu.", Some(source), Some(destination));
-    client.rename(source, destination)?;
-    progress.add_counts(
+    let result = transfer_io::move_with_remote_replacement(client, source, destination, progress)?;
+    if result == OperationResult::Done {
+        progress.add_counts(
         summary,
         "Element przeniesiony.",
         Some(source),
         Some(destination),
     );
-    Ok(OperationResult::Done)
+    }
+    Ok(result)
 }
 
 unsafe fn copy_local_to_remote_with_client(
@@ -19184,44 +22497,51 @@ unsafe fn copy_local_to_remote_with_client(
     summary: ItemCounts,
     progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
+    transfer_io::copy_with_remote_replacement(client, destination, progress, |client, staged, progress| {
+        copy_local_payload_to_remote(client, source, staged, destination, summary, progress)
+    })
+}
+
+unsafe fn copy_local_payload_to_remote(
+    client: &mut RemoteClient,
+    source: &Path,
+    target: &Path,
+    destination: &Path,
+    summary: ItemCounts,
+    progress: &mut ProgressReporter,
+) -> io::Result<OperationResult> {
     if progress.is_canceled() {
         return Ok(OperationResult::Canceled);
     }
-    if client.exists(destination)? {
-        match progress.ask_conflict(destination)? {
-            ConflictChoice::Replace => remove_existing_remote_with_client(client, destination)?,
-            ConflictChoice::Skip => return Ok(OperationResult::Skipped),
-            ConflictChoice::Cancel => return Ok(OperationResult::Canceled),
-        }
-    }
-
     let metadata = fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() || metadata.is_file() {
         progress.update("Kopiowanie pliku.", Some(source), Some(destination));
-        let result = client.create_file(
-            destination,
-            &remote_metadata_from_local(&metadata),
-            Box::new(progress.meter(fs::File::open(source)?)),
-        );
+        let input = fs::File::open(source)?;
+        let file_metadata = input.metadata()?;
+        let result = client.create_file(target, &remote_metadata_from_local(&file_metadata), Box::new(progress.meter(input)));
         match result {
             Ok(bytes) => {
+                if bytes != file_metadata.len() {
+                    let _ = client.remove_file(target);
+                    return Err(io::Error::other("Rozmiar zapisanego pliku różni się od rozmiaru źródła"));
+                }
                 progress.add_counts(
                     ItemCounts {
                         files: 1,
                         directories: 0,
                         bytes,
                     },
-                    "Plik skopiowany.",
+                    "Przygotowano kopię pliku.",
                     Some(source),
                     Some(destination),
                 );
             }
             Err(error) if is_canceled_io_error(&error) || progress.is_canceled() => {
-                let _ = client.remove_file(destination);
+                let _ = client.remove_file(target);
                 return Ok(OperationResult::Canceled);
             }
             Err(error) => {
-                let _ = client.remove_file(destination);
+                let _ = client.remove_file(target);
                 return Err(error);
             }
         }
@@ -19230,14 +22550,14 @@ unsafe fn copy_local_to_remote_with_client(
 
     if metadata.is_dir() {
         progress.update("Tworzenie katalogu.", Some(source), Some(destination));
-        client.create_dir(destination)?;
+        client.create_dir(target)?;
         progress.add_counts(
             ItemCounts {
                 files: 0,
                 directories: 1,
                 bytes: 0,
             },
-            "Katalog utworzony.",
+            "Przygotowano kopię katalogu.",
             Some(source),
             Some(destination),
         );
@@ -19247,11 +22567,14 @@ unsafe fn copy_local_to_remote_with_client(
             }
             let child = child?;
             let child_source = child.path();
-            let child_destination = destination.join(child.file_name());
+            let name = child.file_name();
+            let child_target = remote_child_path(target, &name.to_string_lossy());
+            let child_destination = remote_child_path(destination, &name.to_string_lossy());
             let child_summary = summarize_path(&child_source)?;
-            match copy_local_to_remote_with_client(
+            match copy_local_payload_to_remote(
                 client,
                 &child_source,
+                &child_target,
                 &child_destination,
                 child_summary,
                 progress,
@@ -19279,28 +22602,53 @@ unsafe fn copy_remote_to_local_with_client(
     _summary: ItemCounts,
     progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
+    let entry = client.stat_for_tree(source)?;
+    transfer_io::stage_local_item(destination, progress, |temporary, progress| {
+        copy_remote_local_payload(client, entry, temporary, destination, progress)
+    })
+}
+
+fn readable_remote_copy_entry(client: &mut RemoteClient, entry: RemoteFile) -> io::Result<RemoteFile> {
+    if !entry.is_symlink() {
+        return Ok(entry);
+    }
+    let target = client.stat(entry.path());
+    match target {
+        Ok(file) if file.is_file() => Ok(file),
+        Ok(_) => Err(remote_copy_directory_link(&entry.name())),
+        Err(error) if is_not_found_error(&error) => Err(io::Error::new(io::ErrorKind::InvalidData,
+            format!("Uszkodzone dowiązanie symboliczne „{}”.", entry.name()))),
+        Err(error) => Err(error),
+    }
+}
+
+fn remote_copy_directory_link(name: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported,
+        format!("Nie można skopiować drzewa przez dowiązanie symboliczne „{name}”."))
+}
+
+unsafe fn copy_remote_local_payload(
+    client: &mut RemoteClient,
+    entry: RemoteFile,
+    temporary: &Path,
+    destination: &Path,
+    progress: &mut ProgressReporter,
+) -> io::Result<OperationResult> {
     if progress.is_canceled() {
         return Ok(OperationResult::Canceled);
     }
-    if destination.exists() {
-        match progress.ask_conflict(destination)? {
-            ConflictChoice::Replace => remove_existing(destination)?,
-            ConflictChoice::Skip => return Ok(OperationResult::Skipped),
-            ConflictChoice::Cancel => return Ok(OperationResult::Canceled),
-        }
-    }
-
-    let entry = client.stat(source)?;
+    let entry = readable_remote_copy_entry(client, entry)?;
+    let source = entry.path();
     if entry.is_dir() {
         progress.update("Tworzenie katalogu.", Some(source), Some(destination));
-        fs::create_dir_all(destination)?;
+        fs::create_dir(temporary)?;
         progress.add_counts(
             ItemCounts {
                 files: 0,
                 directories: 1,
                 bytes: 0,
             },
-            "Katalog utworzony.",
+            "Przygotowano kopię katalogu.",
             Some(source),
             Some(destination),
         );
@@ -19308,13 +22656,17 @@ unsafe fn copy_remote_to_local_with_client(
             if progress.is_canceled() {
                 return Ok(OperationResult::Canceled);
             }
-            let child_destination = destination.join(child.name());
-            let child_summary = summarize_remote_path_with_client(client, child.path())?;
-            match copy_remote_to_local_with_client(
+            let child_name = child.name();
+            if matches!(child_name.as_str(), "." | "..") {
+                continue;
+            }
+            let child_destination = transfer_io::local_child(destination, &child_name)?;
+            let child_temporary = transfer_io::local_child(temporary, &child_name)?;
+            match copy_remote_local_payload(
                 client,
-                child.path(),
+                child,
+                &child_temporary,
                 &child_destination,
-                child_summary,
                 progress,
             )? {
                 OperationResult::Done | OperationResult::Skipped => {}
@@ -19325,29 +22677,32 @@ unsafe fn copy_remote_to_local_with_client(
     }
 
     progress.update("Kopiowanie pliku.", Some(source), Some(destination));
+    let output = fs::OpenOptions::new().write(true).create_new(true).open(temporary)?;
     let result = client.download_to(
         source,
-        Box::new(progress.meter(fs::File::create(destination)?)),
+        Box::new(progress.meter(output.try_clone()?)),
     );
     match result {
         Ok(bytes) => {
+            if entry.metadata().size != 0 && bytes != entry.metadata().size {
+                return Err(io::Error::other("Rozmiar pobranego pliku różni się od rozmiaru na serwerze"));
+            }
+            output.sync_all()?;
             progress.add_counts(
                 ItemCounts {
                     files: 1,
                     directories: 0,
                     bytes,
                 },
-                "Plik skopiowany.",
+                "Przygotowano kopię pliku.",
                 Some(source),
                 Some(destination),
             );
         }
         Err(error) if is_canceled_io_error(&error) || progress.is_canceled() => {
-            let _ = fs::remove_file(destination);
             return Ok(OperationResult::Canceled);
         }
         Err(error) => {
-            let _ = fs::remove_file(destination);
             return Err(error);
         }
     }
@@ -19362,30 +22717,35 @@ unsafe fn copy_remote_to_remote_with_clients(
     _summary: ItemCounts,
     progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
+    let entry = source_client.stat_for_tree(source)?;
+    transfer_io::copy_with_remote_replacement(destination_client, destination, progress, |client, staged, progress| {
+        copy_remote_payload_to_remote(source_client, client, entry, staged, destination, progress)
+    })
+}
+
+unsafe fn copy_remote_payload_to_remote(
+    source_client: &mut RemoteClient,
+    destination_client: &mut RemoteClient,
+    entry: RemoteFile,
+    target: &Path,
+    destination: &Path,
+    progress: &mut ProgressReporter,
+) -> io::Result<OperationResult> {
     if progress.is_canceled() {
         return Ok(OperationResult::Canceled);
     }
-    if destination_client.exists(destination)? {
-        match progress.ask_conflict(destination)? {
-            ConflictChoice::Replace => {
-                remove_existing_remote_with_client(destination_client, destination)?
-            }
-            ConflictChoice::Skip => return Ok(OperationResult::Skipped),
-            ConflictChoice::Cancel => return Ok(OperationResult::Canceled),
-        }
-    }
-
-    let entry = source_client.stat(source)?;
+    let entry = readable_remote_copy_entry(source_client, entry)?;
+    let source = entry.path();
     if entry.is_dir() {
         progress.update("Tworzenie katalogu.", Some(source), Some(destination));
-        destination_client.create_dir(destination)?;
+        destination_client.create_dir(target)?;
         progress.add_counts(
             ItemCounts {
                 files: 0,
                 directories: 1,
                 bytes: 0,
             },
-            "Katalog utworzony.",
+            "Przygotowano kopię katalogu.",
             Some(source),
             Some(destination),
         );
@@ -19393,15 +22753,18 @@ unsafe fn copy_remote_to_remote_with_clients(
             if progress.is_canceled() {
                 return Ok(OperationResult::Canceled);
             }
-            let child_source = child.path().to_path_buf();
-            let child_destination = destination.join(child.name());
-            let child_summary = summarize_remote_path_with_client(source_client, &child_source)?;
-            match copy_remote_to_remote_with_clients(
+            let name = child.name();
+            if matches!(name.as_str(), "." | "..") {
+                continue;
+            }
+            let child_target = remote_child_path(target, &name);
+            let child_destination = remote_child_path(destination, &name);
+            match copy_remote_payload_to_remote(
                 source_client,
                 destination_client,
-                &child_source,
+                child,
+                &child_target,
                 &child_destination,
-                child_summary,
                 progress,
             )? {
                 OperationResult::Done | OperationResult::Skipped => {}
@@ -19421,6 +22784,9 @@ unsafe fn copy_remote_to_remote_with_clients(
         let result = progress.staged(false, |p| -> io::Result<()> {
             let bytes = source_client
                 .download_to(source, Box::new(p.meter(fs::File::create(&temp_path)?)))?;
+            if entry.metadata().size != 0 && bytes != entry.metadata().size {
+                return Err(io::Error::other("Rozmiar pobranego pliku różni się od rozmiaru na serwerze"));
+            }
             p.add_counts(
                 ItemCounts {
                     bytes,
@@ -19452,17 +22818,20 @@ unsafe fn copy_remote_to_remote_with_clients(
             .file_type(RemoteFileType::File)
             .size(staged.metadata()?.len());
         let bytes = destination_client.create_file(
-            destination,
+            target,
             &metadata,
             Box::new(progress.meter(staged)),
         )?;
+        if bytes != metadata.size {
+            return Err(io::Error::other("Rozmiar zapisanego pliku różni się od rozmiaru źródła"));
+        }
         progress.add_counts(
             ItemCounts {
                 files: 1,
                 directories: 0,
                 bytes,
             },
-            "Plik skopiowany.",
+            "Przygotowano kopię pliku.",
             Some(source),
             Some(destination),
         );
@@ -19472,72 +22841,68 @@ unsafe fn copy_remote_to_remote_with_clients(
     match upload_result {
         Ok(()) => Ok(OperationResult::Done),
         Err(error) if is_canceled_io_error(&error) || progress.is_canceled() => {
-            let _ = destination_client.remove_file(destination);
+            let _ = destination_client.remove_file(target);
             Ok(OperationResult::Canceled)
         }
         Err(error) => {
-            let _ = destination_client.remove_file(destination);
+            let _ = destination_client.remove_file(target);
             Err(error)
         }
     }
 }
 
-unsafe fn delete_path_with_progress(
+fn delete_local_path(
     path: &Path,
-    progress: &mut ProgressReporter,
+    progress: &mut Option<&mut ProgressReporter>,
+    changed: &mut bool,
 ) -> io::Result<OperationResult> {
-    if progress.is_canceled() {
+    use std::os::windows::fs::FileTypeExt;
+
+    if progress.as_ref().is_some_and(|reporter| reporter.is_canceled()) {
         return Ok(OperationResult::Canceled);
     }
     let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || metadata.is_file() {
-        progress.update("Usuwanie pliku.", Some(path), None);
-        fs::remove_file(path)?;
-        progress.add_counts(
-            ItemCounts {
-                files: 1,
-                directories: 0,
-                bytes: metadata.len(),
-            },
-            "Plik usunięty.",
-            Some(path),
-            None,
-        );
-        Ok(OperationResult::Done)
-    } else if metadata.is_dir() {
+    let link_to_directory = metadata.file_type().is_symlink_dir();
+    let directory = metadata.is_dir() && !link_to_directory;
+    if directory {
         for child in fs::read_dir(path)? {
-            if progress.is_canceled() {
-                return Ok(OperationResult::Canceled);
-            }
             let child = child?;
-            match delete_path_with_progress(&child.path(), progress)? {
+            match delete_local_path(&child.path(), progress, changed)? {
                 OperationResult::Done | OperationResult::Skipped => {}
                 OperationResult::Canceled => return Ok(OperationResult::Canceled),
             }
         }
-        progress.update("Usuwanie katalogu.", Some(path), None);
-        fs::remove_dir(path)?;
-        progress.add_counts(
-            ItemCounts {
-                files: 0,
-                directories: 1,
-                bytes: 0,
-            },
-            "Katalog usunięty.",
-            Some(path),
-            None,
-        );
-        Ok(OperationResult::Done)
-    } else {
-        progress.update("Usuwanie elementu.", Some(path), None);
-        fs::remove_file(path)?;
-        Ok(OperationResult::Done)
     }
+    if progress.as_ref().is_some_and(|reporter| reporter.is_canceled()) {
+        return Ok(OperationResult::Canceled);
+    }
+    if let Some(reporter) = progress {
+        reporter.update("Usuwanie elementu.", Some(path), None);
+    }
+    if directory || link_to_directory {
+        fs::remove_dir(path)?;
+    } else {
+        fs::remove_file(path)?;
+    }
+    *changed = true;
+    let counts = if directory {
+        ItemCounts { files: 0, directories: 1, bytes: 0 }
+    } else {
+        ItemCounts { files: 1, directories: 0, bytes: metadata.len() }
+    };
+    if let Some(reporter) = progress {
+        reporter.add_counts(counts, "Element usunięty.", Some(path), None);
+    }
+    Ok(OperationResult::Done)
 }
 
 fn delete_path_after_move(path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::FileTypeExt;
+
     let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || metadata.is_file() {
+    if metadata.file_type().is_symlink_dir() {
+        fs::remove_dir(path)
+    } else if metadata.file_type().is_symlink() || metadata.is_file() {
         fs::remove_file(path)
     } else if metadata.is_dir() {
         fs::remove_dir_all(path)
@@ -19554,7 +22919,7 @@ fn remove_existing(path: &Path) -> io::Result<()> {
 }
 
 fn validate_path_removed(path: &Path) -> io::Result<()> {
-    if path.exists() {
+    if transfer_io::path_exists(path)? {
         Err(io::Error::other(format!(
             "element nadal istnieje po usunięciu: {}",
             path.display()
@@ -19564,25 +22929,18 @@ fn validate_path_removed(path: &Path) -> io::Result<()> {
     }
 }
 
-fn validate_destination(source: &Path, destination_dir: &Path) -> Result<(), String> {
-    let Some(name) = source.file_name() else {
-        return Err("nie można określić nazwy źródła".to_string());
-    };
-    let destination = destination_dir.join(name);
-    if source == destination {
-        return Err("źródło i cel są takie same".to_string());
-    }
-    if source.is_dir() && destination_dir.starts_with(source) {
-        return Err("nie można kopiować lub przenosić katalogu do jego wnętrza".to_string());
-    }
-    Ok(())
-}
-
 fn open_with_system(path: &Path) -> io::Result<()> {
     open_with_system_target(&path.display().to_string())
 }
 
 fn open_with_system_target(target: &str) -> io::Result<()> {
+    if try_open_with_system_target(target) {
+        return Ok(());
+    }
+    choose_system_application(target)
+}
+
+fn try_open_with_system_target(target: &str) -> bool {
     let operation = wide("open");
     let target_wide = wide(target);
     let result = unsafe {
@@ -19596,10 +22954,10 @@ fn open_with_system_target(target: &str) -> io::Result<()> {
         )
     } as isize;
 
-    if result > 32 {
-        return Ok(());
-    }
+    result > 32
+}
 
+fn choose_system_application(target: &str) -> io::Result<()> {
     if !target.contains("://") && !target.starts_with("\\\\") {
         let status = Command::new("rundll32.exe")
             .arg("shell32.dll,OpenAs_RunDLL")
@@ -19625,12 +22983,12 @@ fn confirm_exit(hwnd: HWND) -> bool {
             vec![
                 DialogButton {
                     id: ID_DIALOG_YES,
-                    label: "Tak",
+                    label: "&Tak",
                     is_default: true,
                 },
                 DialogButton {
                     id: ID_DIALOG_NO,
-                    label: "Nie",
+                    label: "&Nie",
                     is_default: false,
                 },
             ],
@@ -19671,53 +23029,54 @@ unsafe fn register_class(
     Ok(())
 }
 
-unsafe fn app_state_mut(hwnd: HWND) -> Option<&'static mut AppState> {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+unsafe fn window_state_mut<T>(hwnd: HWND, expected_class: &str) -> Option<&'static mut T> {
+    let mut name = [0; 128];
+    let length = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
+    if length <= 0 || !name[..length as usize].iter().copied().eq(expected_class.encode_utf16()) {
+        return None;
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut T;
     ptr.as_mut()
+}
+
+unsafe fn app_state_mut(hwnd: HWND) -> Option<&'static mut AppState> {
+    window_state_mut(hwnd, MAIN_CLASS)
 }
 
 unsafe fn input_dialog_state_mut(hwnd: HWND) -> Option<&'static mut InputDialogState> {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut InputDialogState;
-    ptr.as_mut()
+    window_state_mut(hwnd, INPUT_DIALOG_CLASS)
 }
 
 unsafe fn search_dialog_state_mut(hwnd: HWND) -> Option<&'static mut SearchDialogState> {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SearchDialogState;
-    ptr.as_mut()
+    window_state_mut(hwnd, SEARCH_DIALOG_CLASS)
 }
 
 unsafe fn network_dialog_state_mut(hwnd: HWND) -> Option<&'static mut NetworkDialogState> {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut NetworkDialogState;
-    ptr.as_mut()
+    window_state_mut(hwnd, NETWORK_DIALOG_CLASS)
 }
 
 unsafe fn discovery_dialog_state_mut(hwnd: HWND) -> Option<&'static mut DiscoveryDialogState> {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DiscoveryDialogState;
-    ptr.as_mut()
+    window_state_mut(hwnd, DISCOVERY_DIALOG_CLASS)
 }
 
 unsafe fn sftp_permissions_dialog_state_mut(
     hwnd: HWND,
 ) -> Option<&'static mut SftpPermissionsDialogState> {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SftpPermissionsDialogState;
-    ptr.as_mut()
+    window_state_mut(hwnd, SFTP_PERMISSIONS_DIALOG_CLASS)
 }
 
 unsafe fn archive_create_dialog_state_mut(
     hwnd: HWND,
 ) -> Option<&'static mut ArchiveCreateDialogState> {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ArchiveCreateDialogState;
-    ptr.as_mut()
+    window_state_mut(hwnd, ARCHIVE_CREATE_DIALOG_CLASS)
 }
 
 unsafe fn operation_prompt_state_mut(hwnd: HWND) -> Option<&'static mut OperationPromptState> {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OperationPromptState;
-    ptr.as_mut()
+    window_state_mut(hwnd, OPERATION_PROMPT_DIALOG_CLASS)
 }
 
 unsafe fn progress_dialog_state_mut(hwnd: HWND) -> Option<&'static mut ProgressDialogState> {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ProgressDialogState;
-    ptr.as_mut()
+    window_state_mut(hwnd, PROGRESS_DIALOG_CLASS)
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -19779,161 +23138,6 @@ unsafe fn choose_file_dialog(owner: HWND, title: &str, initial: &str) -> Option<
     }
 }
 
-fn preferred_drop_effect_format() -> u32 {
-    unsafe { RegisterClipboardFormatW(wide("Preferred DropEffect").as_ptr()) }
-}
-
-unsafe fn write_file_paths_to_clipboard(
-    owner: HWND,
-    paths: &[PathBuf],
-    operation: ClipboardOperation,
-) -> io::Result<u32> {
-    if paths.is_empty() {
-        return Err(io::Error::other("brak elementów do schowka"));
-    }
-
-    let mut path_list = Vec::<u16>::new();
-    for path in paths {
-        let wide_path = path_wide(path);
-        path_list.extend_from_slice(&wide_path);
-    }
-    path_list.push(0);
-
-    let dropfiles_size = std::mem::size_of::<DropFilesHeader>();
-    let total_size = dropfiles_size + path_list.len() * std::mem::size_of::<u16>();
-    let hdrop = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_size);
-    if hdrop.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let drop_ptr = GlobalLock(hdrop) as *mut u8;
-    if drop_ptr.is_null() {
-        GlobalFree(hdrop);
-        return Err(io::Error::last_os_error());
-    }
-    let header = drop_ptr as *mut DropFilesHeader;
-    (*header).p_files = dropfiles_size as u32;
-    (*header).pt_x = 0;
-    (*header).pt_y = 0;
-    (*header).f_nc = 0;
-    (*header).f_wide = 1;
-    std::ptr::copy_nonoverlapping(
-        path_list.as_ptr(),
-        drop_ptr.add(dropfiles_size) as *mut u16,
-        path_list.len(),
-    );
-    GlobalUnlock(hdrop);
-
-    let effect_format = preferred_drop_effect_format();
-    let heffect = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, std::mem::size_of::<u32>());
-    if heffect.is_null() {
-        GlobalFree(hdrop);
-        return Err(io::Error::last_os_error());
-    }
-    let effect_ptr = GlobalLock(heffect) as *mut u32;
-    if effect_ptr.is_null() {
-        GlobalFree(heffect);
-        GlobalFree(hdrop);
-        return Err(io::Error::last_os_error());
-    }
-    *effect_ptr = match operation {
-        ClipboardOperation::Copy => DROPEFFECT_COPY_VALUE,
-        ClipboardOperation::Move => DROPEFFECT_MOVE_VALUE,
-    };
-    GlobalUnlock(heffect);
-
-    if OpenClipboard(owner) == 0 {
-        GlobalFree(heffect);
-        GlobalFree(hdrop);
-        return Err(io::Error::last_os_error());
-    }
-
-    let mut result = Ok(());
-    let mut hdrop_owned = true;
-    let mut heffect_owned = true;
-    if EmptyClipboard() == 0 {
-        result = Err(io::Error::last_os_error());
-    } else if SetClipboardData(CF_HDROP_FORMAT, hdrop).is_null() {
-        result = Err(io::Error::last_os_error());
-    } else {
-        hdrop_owned = false;
-        if SetClipboardData(effect_format, heffect).is_null() {
-            result = Err(io::Error::last_os_error());
-        } else {
-            heffect_owned = false;
-        }
-    }
-    CloseClipboard();
-
-    if result.is_err() {
-        if heffect_owned {
-            GlobalFree(heffect);
-        }
-        if hdrop_owned {
-            GlobalFree(hdrop);
-        }
-        return result.map(|_| 0);
-    }
-
-    Ok(GetClipboardSequenceNumber())
-}
-
-unsafe fn read_file_paths_from_clipboard(
-    owner: HWND,
-) -> io::Result<Option<(Vec<PathBuf>, ClipboardOperation)>> {
-    if OpenClipboard(owner) == 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    let mut result = None;
-    if IsClipboardFormatAvailable(CF_HDROP_FORMAT) != 0 {
-        let handle = GetClipboardData(CF_HDROP_FORMAT);
-        if !handle.is_null() {
-            let count = DragQueryFileW(handle as _, 0xFFFF_FFFF, null_mut(), 0);
-            let mut paths = Vec::with_capacity(count as usize);
-            for index in 0..count {
-                let length = DragQueryFileW(handle as _, index, null_mut(), 0);
-                if length == 0 {
-                    continue;
-                }
-                let mut buffer = vec![0u16; length as usize + 1];
-                let copied =
-                    DragQueryFileW(handle as _, index, buffer.as_mut_ptr(), buffer.len() as u32);
-                let text = String::from_utf16_lossy(&buffer[..copied as usize]);
-                if !text.is_empty() {
-                    paths.push(PathBuf::from(text));
-                }
-            }
-            let effect_format = preferred_drop_effect_format();
-            let operation = if effect_format != 0 && IsClipboardFormatAvailable(effect_format) != 0
-            {
-                let effect_handle = GetClipboardData(effect_format);
-                if !effect_handle.is_null() {
-                    let effect_ptr = GlobalLock(effect_handle) as *const u32;
-                    let effect = if !effect_ptr.is_null() {
-                        let value = *effect_ptr;
-                        GlobalUnlock(effect_handle);
-                        value
-                    } else {
-                        DROPEFFECT_COPY_VALUE
-                    };
-                    if effect & DROPEFFECT_MOVE_VALUE != 0 {
-                        ClipboardOperation::Move
-                    } else {
-                        ClipboardOperation::Copy
-                    }
-                } else {
-                    ClipboardOperation::Copy
-                }
-            } else {
-                ClipboardOperation::Copy
-            };
-            result = Some((paths, operation));
-        }
-    }
-    CloseClipboard();
-    Ok(result)
-}
-
 fn loword(value: u32) -> u16 {
     (value & 0xffff) as u16
 }
@@ -19948,6 +23152,18 @@ fn ctrl_pressed() -> bool {
 
 fn shift_pressed() -> bool {
     unsafe { GetKeyState(VK_SHIFT as i32) < 0 }
+}
+
+fn panel_key_modifiers() -> Modifiers {
+    Modifiers {
+        control: ctrl_pressed(),
+        shift: shift_pressed(),
+        alt: unsafe { GetKeyState(i32::from(VK_MENU)) < 0 },
+    }
+}
+
+fn left_alt_only() -> bool {
+    unsafe { GetKeyState(i32::from(VK_LMENU)) < 0 && GetKeyState(i32::from(VK_RMENU)) >= 0 }
 }
 
 unsafe fn read_window_text(hwnd: HWND) -> String {
@@ -19992,6 +23208,22 @@ fn summarize_targets(targets: &[PathBuf]) -> String {
     }
 }
 
+fn transfer_confirmation(move_mode: bool, targets: &[PathBuf], destination: &str) -> String {
+    let action = if move_mode { "Przenieś" } else { "Skopiuj" };
+    let items = confirmation_items(targets);
+    format!("{action} {items} do {destination}")
+}
+
+fn confirmation_items(targets: &[PathBuf]) -> String {
+    match targets {
+        [_, _, _] | [_, _] => targets.iter()
+            .map(|path| display_name(path))
+            .collect::<Vec<_>>()
+            .join(", "),
+        [single] => display_name(single),
+        many => pluralized_elements(many.len()),
+    }
+}
 fn last_error_message(prefix: &str) -> String {
     format!("{prefix}: {}", io::Error::last_os_error())
 }
@@ -19999,6 +23231,318 @@ fn last_error_message(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_profiles_turn_on_confirmation_for_permanent_deletion() {
+        let older: ViewOptions = serde_json::from_str(r#"{"confirm_recycle":false}"#).unwrap();
+        assert!(older.confirm_permanent_delete);
+        assert!(!older.confirm_recycle);
+
+        let customized: ViewOptions =
+            serde_json::from_str(r#"{"confirm_recycle":true,"confirm_permanent_delete":false}"#).unwrap();
+        assert!(!customized.confirm_permanent_delete);
+        assert!(customized.confirm_recycle);
+    }
+
+    #[test]
+    fn reordering_a_loaded_panel_keeps_the_parent_row_selection_and_marks() {
+        let root = PathBuf::from(r"C:\Próba");
+        let mut panel = PanelModel::new("Próba", PanelLocation::Filesystem(root.clone()), root.clone(), false).unwrap();
+        let mut a = PanelEntry::loading();
+        a.name = "A.zip".to_owned();
+        a.path = Some(root.join(&a.name));
+        a.kind = EntryKind::File;
+        let mut b = a.clone();
+        b.name = "B.txt".to_owned();
+        b.path = Some(root.join(&b.name));
+        panel.entries = vec![PanelEntry::parent(root), a, b];
+        panel.selected = 1;
+        panel.marked.insert(panel.entries[1].path.clone().unwrap());
+        panel.resort_entries(PanelSort::default().cycle(SortBy::Extension));
+        assert_eq!(panel.entries[0].kind, EntryKind::Parent);
+        assert_eq!(panel.entries[1].name, "B.txt");
+        let selected = panel.selected_entry().unwrap();
+        assert_eq!(selected.name, "A.zip");
+        assert!(panel.marked.contains(selected.path.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn transfer_prompt_names_the_selection_and_destination_before_confirmation() {
+        let file = PathBuf::from(r"C:\Źródło\Notatka.md");
+        let destination = r"D:\Projekt żółć\Cel";
+        assert_eq!(
+            transfer_confirmation(false, std::slice::from_ref(&file), destination),
+            format!("Skopiuj Notatka.md do {destination}")
+        );
+        assert!(transfer_confirmation(true, &[file.clone(), PathBuf::from("Raport.txt")], destination)
+            .starts_with(&format!("Przenieś Notatka.md, Raport.txt do {destination}")));
+        assert!(transfer_confirmation(false, &[file.clone(), file.clone(), file.clone(), file], destination)
+            .starts_with(&format!("Skopiuj 4 elementy do {destination}")));
+    }
+
+    #[test]
+    fn file_marks_use_words_and_optional_channel_defaults() {
+        let view = serde_json::from_str::<ViewOptions>("{}").unwrap();
+        assert!(view.speak_mark_changes);
+        assert!(!view.braille_mark_changes);
+        let mut file = PanelEntry::loading();
+        file.name = "Próba.txt".into();
+        file.kind = EntryKind::File;
+        assert_eq!(file.visual_label(true, view, None), "zaznaczone Próba.txt");
+        assert_eq!(file.visual_label(false, view, None), "Próba.txt");
+    }
+
+    #[test]
+    fn local_search_and_listing_respect_hidden_attributes_and_legacy_settings() {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+
+        let settings: ViewOptions = serde_json::from_str(r#"{"show_size":true}"#).unwrap();
+        assert!(!settings.show_hidden);
+        assert!(!settings.open_pdf_text_in_preview);
+        assert!(settings.announce_panel_switches && settings.show_size);
+        let root = unique_temp_file_path("AmigaFmTests", "hidden-entries").unwrap();
+        fs::create_dir(&root).unwrap();
+        let hidden = root.join("ukryty folder");
+        fs::create_dir(&hidden).unwrap();
+        fs::write(hidden.join("Raport w ukrytym folderze.txt"), b"sample").unwrap();
+        let hidden_file = root.join("Raport ukryty.txt");
+        fs::write(&hidden_file, b"sample").unwrap();
+        let visible_file = root.join("Raport jawny.txt");
+        fs::write(&visible_file, b"sample").unwrap();
+        for path in [&hidden, &hidden_file] {
+            assert_ne!(unsafe { SetFileAttributesW(path_wide(path).as_ptr(), FILE_ATTRIBUTE_HIDDEN) }, 0);
+        }
+        let canceled = AtomicBool::new(false);
+        let query = SearchState { pattern: "Raport*".to_string(), recursive: true };
+        let listed = read_filesystem_entries(&root, None, false, &canceled).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path.as_ref(), Some(&visible_file));
+        let searched = read_filesystem_entries(&root, Some(&query), false, &canceled).unwrap();
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].path.as_ref(), Some(&visible_file));
+        assert_eq!(read_filesystem_entries(&root, Some(&query), true, &canceled).unwrap().len(), 3);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn locations_list_puts_drives_before_a_single_favorites_entry() {
+        let entries = read_drive_entries();
+        assert!(entries[..entries.len() - 2].iter().all(|entry| entry.kind == EntryKind::Drive));
+        assert_eq!(entries[entries.len() - 2].kind, EntryKind::NetworkPlaceholder);
+        assert_eq!(entries.last().unwrap().kind, EntryKind::FavoritesRoot);
+    }
+
+    #[test]
+    fn checksum_output_protects_selected_files_and_checks_the_approved_destination() {
+        let directory = unique_temp_file_path("AmigaFmTests", "checksum-output").unwrap();
+        fs::create_dir(&directory).unwrap();
+        let first = directory.join("Materiały żółć.txt");
+        let current = directory.join("checksums.sha256");
+        let alternative = directory.join("inne sumy.sha256");
+        fs::write(&first, b"sample").unwrap();
+        fs::write(&current, b"previous contents").unwrap();
+        let cancel = AtomicBool::new(false);
+        let targets = [first.clone(), current.clone()];
+        let existing = || transfer_io::LocalPathState::regular_file(&current).unwrap();
+
+        assert!(checksum_output_in_sources(&current, std::slice::from_ref(&directory)).unwrap());
+        assert!(create_sha256_file(&targets, &current, existing(), &cancel).is_err());
+        assert_eq!(fs::read(&current).unwrap(), b"previous contents");
+        create_sha256_file(&targets, &alternative, None, &cancel).unwrap();
+        verify_sha256_file(&alternative).unwrap();
+
+        let previous = existing();
+        fs::write(&current, b"a different version created while the prompt was open").unwrap();
+        assert!(create_sha256_file(&[first.clone()], &current, previous, &cancel).is_err());
+        assert_eq!(fs::read(&current).unwrap(), b"a different version created while the prompt was open");
+        create_sha256_file(&[first], &current, existing(), &cancel).unwrap();
+        verify_sha256_file(&current).unwrap();
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 3);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn joining_archive_parts_preserves_sources_and_publishes_only_the_complete_result() {
+        let directory = unique_temp_file_path("AmigaFmTests", "join-parts").unwrap();
+        fs::create_dir(&directory).unwrap();
+        let first = directory.join("Materiały.zip.001");
+        let second = directory.join("Materiały.zip.002");
+        let output = directory.join("Materiały.zip");
+        fs::write(&first, b"first").unwrap();
+        let parts = [first.clone(), second.clone()];
+        let canceled = AtomicBool::new(false);
+
+        assert_eq!(join_split_files(&parts, &first, &canceled).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(join_split_files(&parts, &output, &canceled).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!output.exists());
+
+        fs::write(&second, b"second").unwrap();
+        canceled.store(true, Ordering::Relaxed);
+        assert_eq!(join_split_files(&parts, &output, &canceled).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(!output.exists());
+        canceled.store(false, Ordering::Relaxed);
+        join_split_files(&parts, &output, &canceled).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"firstsecond");
+        assert_eq!(join_split_files(&parts, &output, &canceled).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&output).unwrap(), b"firstsecond");
+        assert_eq!(fs::read(&first).unwrap(), b"first");
+        assert_eq!(fs::read(&second).unwrap(), b"second");
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 3);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn archive_creation_validates_the_source_type_and_encryption() {
+        for format in [ArchiveFormat::Gzip, ArchiveFormat::Bzip2, ArchiveFormat::Xz] {
+            assert!(archive_create_option_error(format, false, false).is_some());
+            assert!(archive_create_option_error(format, true, true).is_some());
+            assert_eq!(archive_create_option_error(format, true, false), None);
+        }
+        assert_eq!(
+            archive_create_option_error(ArchiveFormat::TarGz, false, false),
+            None
+        );
+        assert!(archive_create_option_error(ArchiveFormat::TarGz, false, true).is_some());
+        assert_eq!(
+            archive_create_option_error(ArchiveFormat::SevenZip, false, true),
+            None
+        );
+        assert_eq!(
+            archive_create_option_error(ArchiveFormat::Zip, false, true),
+            None
+        );
+    }
+
+    #[test]
+    fn archive_entry_recognizes_directory_attributes_in_seven_zip() {
+        assert!(archive_entry_is_directory(None, Some("D")));
+        assert!(archive_entry_is_directory(None, Some("D_ drwxr-xr-x")));
+        assert!(archive_entry_is_directory(Some("+"), None));
+        assert!(!archive_entry_is_directory(Some("-"), Some("D")));
+        assert!(!archive_entry_is_directory(None, Some("A_ -rw-r--r--")));
+        assert!(!archive_entry_is_directory(None, None));
+    }
+
+    #[test]
+    fn unnamed_compressed_stream_recovers_the_filename_used_by_seven_zip() {
+        let bzip2 = "Type = bzip2\r\n\r\n----------\r\nSize = \r\nPacked Size = \r\n";
+        let xz = "Type = xz\n\n----------\nSize = 26\nPacked Size = 80\n";
+        assert_eq!(unnamed_archive_size(bzip2), Some(None));
+        assert_eq!(unnamed_archive_size(xz), Some(Some(26)));
+        assert_eq!(unnamed_archive_size(&xz.replace("Type = xz", "Type = tar")), None);
+
+        let columns = "                    .....                            ";
+        let row = format!("{columns}Próba bzip2.txt\r\n");
+        assert_eq!(unnamed_archive_path(&row), Some(PathBuf::from("Próba bzip2.txt")));
+        assert_eq!(unnamed_archive_path(&format!("{columns}..\\inny.txt\n")), None);
+        assert_eq!(unnamed_archive_path(&format!("{row}{row}")), None);
+    }
+
+    #[test]
+    fn deletion_helper_reports_successful_items_even_when_a_later_file_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let root = unique_temp_file_path("AmigaFmTests", "partial-permanent-delete").unwrap();
+        fs::create_dir(&root).unwrap();
+        let first = root.join("Do usunięcia.txt");
+        let locked = root.join("W użyciu.txt");
+        fs::write(&first, b"pierwszy").unwrap();
+        fs::write(&locked, b"zachowaj").unwrap();
+        let handle = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&locked).unwrap();
+        let mut deleted = PermanentDeletion::default();
+        let operation = ElevatedLocalOperation::DeleteTargets { targets: vec![first.clone(), locked.clone()] };
+        assert!(execute_elevated_local_operation(operation, &mut deleted).is_err());
+        assert_eq!(deleted.removed, HashSet::from([first.clone()]));
+        assert!(deleted.changed && !deleted.uncertain);
+        assert!(!first.exists());
+        assert_eq!(fs::read(&locked).unwrap(), b"zachowaj");
+        drop(handle);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn remote_removal_distinguishes_denial_from_an_unconfirmed_write() {
+        let mut deleted = PermanentDeletion::default();
+        assert!(track_remote_removal(Err(io::ErrorKind::PermissionDenied.into()), &mut deleted).is_err());
+        assert!(!deleted.changed && !deleted.uncertain);
+        assert!(track_remote_removal(Err(io::ErrorKind::NotFound.into()), &mut deleted).is_ok());
+        assert!(!deleted.changed && !deleted.uncertain);
+        assert!(track_remote_removal(Err(io::ErrorKind::TimedOut.into()), &mut deleted).is_err());
+        assert!(!deleted.changed && deleted.uncertain);
+        assert!(track_remote_removal(Ok(()), &mut deleted).is_ok());
+        assert!(deleted.changed);
+    }
+
+    #[test]
+    fn discovery_results_window_has_its_native_title() {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, PostThreadMessageW, WM_QUIT};
+
+        unsafe extern "system" fn visible_window(hwnd: HWND, result: LPARAM) -> i32 {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            *(result as *mut HWND) = hwnd;
+            0
+        }
+
+        let (ready, launched) = mpsc::channel();
+        let dialog = thread::spawn(move || unsafe {
+            register_class(DISCOVERY_DIALOG_CLASS, Some(discovery_dialog_proc)).unwrap();
+            ready.send(GetCurrentThreadId()).unwrap();
+            show_discovery_dialog(null_mut(), vec![DiscoveredServer {
+                host: "127.0.0.1".to_owned(),
+                resolved_name: Some("Serwer próbny".to_owned()),
+                protocol: NetworkProtocol::Sftp,
+                default_directory: "/".to_owned(),
+                detail: None,
+            }], None).is_none()
+        });
+        let id = launched.recv().unwrap();
+        let mut hwnd: HWND = null_mut();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        unsafe {
+            while hwnd.is_null() && !dialog.is_finished() && Instant::now() < deadline {
+                EnumThreadWindows(id, Some(visible_window), (&mut hwnd as *mut HWND) as LPARAM);
+                if hwnd.is_null() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            if hwnd.is_null() {
+                PostThreadMessageW(id, WM_QUIT, 0, 0);
+                let _ = dialog.join();
+                panic!("Nie otwarto okna wyników wykrywania");
+            }
+            let caption = read_window_text(hwnd);
+            PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE.into(), 0);
+            assert!(dialog.join().unwrap());
+            assert_eq!(caption, "Wyszukiwanie serwerów");
+        }
+    }
+
+    #[test]
+    fn window_state_access_rejects_an_unrelated_window_class() {
+        unsafe {
+            let window = CreateWindowExW(
+                0, wide("STATIC").as_ptr(), null(), 0, 0, 0, 1, 1,
+                null_mut(), null_mut(), GetModuleHandleW(null()), null(),
+            );
+            assert!(!window.is_null());
+            let mut sentinel = 42u32;
+            SetWindowLongPtrW(window, GWLP_USERDATA, (&mut sentinel as *mut u32) as isize);
+            let mut class = [0; 128];
+            let length = GetClassNameW(window, class.as_mut_ptr(), class.len() as i32);
+            assert!(length > 0);
+            let name = String::from_utf16_lossy(&class[..length as usize]);
+            assert_eq!(window_state_mut::<u32>(window, &name).copied(), Some(42));
+            assert!(app_state_mut(window).is_none());
+            assert!(operation_prompt_state_mut(window).is_none());
+            DestroyWindow(window);
+        }
+    }
 
     #[test]
     fn http_listing_keeps_spaces_and_reads_size() {
@@ -20039,6 +23583,63 @@ mod tests {
             encode_uri_path("katalog/cos tam.mp3"),
             "katalog/cos%20tam.mp3"
         );
+    }
+
+    #[test]
+    fn webdav_names_are_decoded_once_relative_to_the_resource() {
+        let session = HttpSession::new(NetworkResource {
+            protocol: NetworkProtocol::WebDav,
+            host: "https://example.com/dav%20root".to_owned(),
+            anonymous: true,
+            ..Default::default()
+        }).unwrap();
+        let encoded = "/dav%20root/%C5%BB%C3%B3%C5%82%C4%87%20%2520%20%23.txt";
+        let path = webdav_listed_path(&session.base_url, Path::new(encoded)).unwrap();
+        assert_eq!(remote_shell_path(&path), "/Żółć %20 #.txt");
+        assert_eq!(session.url_for_path(&path, false).unwrap().path(), encoded);
+        assert_eq!(remote_shell_path(&encoded_webdav_path(&path)), "/%C5%BB%C3%B3%C5%82%C4%87%20%2520%20%23.txt");
+        assert_eq!(webdav_listed_path(&session.base_url, Path::new(&format!("https://example.com{encoded}"))).unwrap(), path);
+        for invalid in ["/outside/file.txt", "/dav%20root/a%2Fb", "/dav%20root/a%5Cb", "https://other.invalid/dav%20root/a"] {
+            assert!(webdav_listed_path(&session.base_url, Path::new(invalid)).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn webdav_restores_legacy_encoded_favorites_and_panels_without_decoding_new_saves() {
+        for already_decoded in [false, true] {
+            let path = if already_decoded { "/Żółć %20" } else { "/%C5%BB%C3%B3%C5%82%C4%87%20%2520" };
+            let profile = serde_json::json!({"protocol": "WebDav", "host": "https://example.com", "profile_id": "webdav"});
+            let favorite = serde_json::json!({"kind": "folder", "path": path, "profile_id": "webdav"});
+            let settings: PersistedAppSettings = serde_json::from_value(serde_json::json!({
+                "network_resources": [profile],
+                "webdav_paths_decoded": already_decoded,
+                "left_panel_location": {"type": "remote", "resource": profile, "path": path},
+                "favorite_options": {
+                    "remote": [favorite],
+                    "shortcuts": [null, favorite, null, null, null, null, null, null, null, null],
+                    "aliases": [{"favorite": favorite, "label": "Moje pliki"}]
+                }
+            })).unwrap();
+            let settings = settings.into_runtime();
+            let Some(PanelLocation::Remote(location)) = &settings.left_panel_location else {
+                panic!("expected a WebDAV panel");
+            };
+            assert_eq!(remote_shell_path(&location.path), "/Żółć %20");
+            let favorite = settings.favorites.assigned_to(1).unwrap();
+            assert_eq!(remote_shell_path(&favorite.path), "/Żółć %20");
+            assert_eq!(settings.favorites.label(favorite), "Moje pliki");
+
+            let wire = serde_json::to_value(persist_app_settings(&settings).unwrap()).unwrap();
+            let expected = "/%C5%BB%C3%B3%C5%82%C4%87%20%2520";
+            assert!(wire.get("webdav_paths_decoded").is_none());
+            assert_eq!(wire["left_panel_location"]["path"], expected);
+            assert_eq!(wire["favorite_options"]["shortcuts"][1]["path"], expected);
+            assert_eq!(wire["favorite_options"]["remote"][0]["path"], expected);
+            assert_eq!(wire["favorite_options"]["aliases"][0]["favorite"]["path"], expected);
+            let restored = serde_json::from_value::<PersistedAppSettings>(wire).unwrap().into_runtime();
+            let favorite = restored.favorites.assigned_to(1).unwrap();
+            assert_eq!(remote_shell_path(&favorite.path), "/Żółć %20");
+        }
     }
 
     #[test]
