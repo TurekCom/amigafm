@@ -207,7 +207,7 @@
 - W odtwarzaczu pod F3 po przygotowaniu odtwarzania fokus wraca na „Wstrzymaj”, jeśli podczas ładowania program sam przełączył go na „Zatrzymaj”. Kolejny Enter wstrzymuje odtwarzanie.
 - Po anulowaniu uruchomienia instalatora w Windows lub po błędzie można ponowić próbę z pobranego pliku. Amiga FM przed każdą próbą sprawdza jego sumę i zamyka się po uruchomieniu instalatora.
 - Odczyt przycisków w oknach programu podaje nazwy opcji bez znaków technicznych klawiszy dostępu, np. „2. Anuluj”.
-- Podczas przechodzenia po nazwie lub inicjałach NVDA odczytuje wskazaną pozycję po krótkiej pauzie, a kursor aktualizuje się w trakcie wpisywania.
+- Po wpisaniu początku nazwy lub inicjałów kursor przechodzi na końcowe dopasowanie po około 100 ms przerwy. NVDA odczytuje tę pozycję raz. Strzałka, Spacja lub Enter mogą użyć dopasowania od razu.
 - Amiga FM odczytuje kolejne komunikaty po uruchomieniu lub ponownym uruchomieniu NVDA także wtedy, gdy program był już otwarty.
 - Gdy nie uda się odświeżyć folderu sieciowego, panel zachowuje ostatnią wczytaną listę i nadal umożliwia jej filtrowanie i sortowanie.
 - Lista ulubionych pod `Ctrl+D` ma widoki „Wszystkie”, „Foldery” i „Pliki”. Przełączniki działają strzałkami oraz przez Alt+W, Alt+F i Alt+P. Wyszukiwanie zawęża wybrany widok.
