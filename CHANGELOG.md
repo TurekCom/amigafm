@@ -119,7 +119,7 @@
 - Podgląd tekstu i konwersja na HTML zachowują kolejność czytania, nagłówki, listy, tabele i linki internetowe oznaczonych PDF o obsługiwanej strukturze.
 - „Markdown (MD)” zapisuje TXT, HTML, Word, EPUB i PDF w jednym wspólnym formacie, także dla zaznaczenia dokumentów różnych typów. Przy PDF ze skanu działa OCR.
 - Ctrl+Shift+L odczytuje folder, Ctrl+Enter przechodzi do folderu wyniku, a lewa strzałka czyta parametry pliku. Karta Dostępność oddzielnie przełącza automatyczny odczyt folderu i parametrów w wynikach i historii.
-- Mini odtwarzacz może uruchamiać się automatycznie i wznawiać lokalne pliki. Cyfry skaczą co 10 procent, Home wraca na początek, a End przechodzi 30 sekund przed końcem. Ctrl+Shift+E, R i T podają czasy. Regulacja tempa zachowuje wysokość dźwięku.
+- Mini odtwarzacz może uruchamiać się automatycznie i wznawiać lokalne pliki. Cyfry skaczą co 10 procent, Home wraca na początek, a End przechodzi 30 sekund przed końcem. Ctrl+Shift+E, R i T podają czasy. BASS FX umożliwia regulację tempa z zachowaniem wysokości dźwięku.
 - Shift+F3 przenosi bieżące audio w tło. Shift+Spacja i poziome strzałki z modyfikatorami działają w panelu podczas odtwarzania w tle.
 - Shift+Delete i Shift+F8 pytają o trwałe usunięcie z fokusem na „Usuń trwale”. Potwierdzenie przeniesienia do Kosza można wyłączyć w ustawieniach. Po usunięciu fokus przechodzi na najbliższy zachowany plik.
 

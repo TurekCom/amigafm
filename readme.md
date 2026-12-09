@@ -308,10 +308,10 @@ Na pliku audio `F3` otwiera odtwarzacz. Enter na przycisku „Odtwórz” urucha
 - `Ctrl+strzałka w lewo` lub `w prawo` – cofnij lub przewiń o 30 sekund.
 - `Shift+strzałka w lewo` lub `w prawo` – cofnij lub przewiń o minutę.
 - `Ctrl+lewy Alt+strzałka w lewo` lub `w prawo` – cofnij lub przewiń o 5 minut.
-- `Shift+przecinek` lub `Shift+kropka` – zmniejsz lub zwiększ prędkość o 0,10×, w zakresie 0,50–2,00×. Zmienia się również wysokość dźwięku.
+- `Shift+przecinek` lub `Shift+kropka` – zmniejsz lub zwiększ prędkość o 0,10×, w zakresie 0,50–2,00×, gdy odtwarzacz udostępnia regulację tempa.
 - `Ctrl+kropka` – przywróć normalną prędkość 1,00×.
 
-Domyślnie odtwarzanie, pauza, przewijanie i zmiana prędkości są ciche. Po włączeniu „Odczytuj komunikaty odtwarzacza” NVDA podaje wykonane polecenie, pozycję lub prędkość. Cyfry podają docelowy procent nagrania. Polecenia odczytu czasu działają przy obu ustawieniach. Zmiana prędkości zachowuje wysokość głosu. Dostępność przewijania i zmiany prędkości zależy od źródła. `Ctrl+przecinek`, karta „Audio”, pozwala ustawić komunikaty odtwarzacza, odtwarzanie po F3 i zapamiętywanie miejsca dla lokalnych plików.
+Domyślnie odtwarzanie, pauza, przewijanie i zmiana prędkości są ciche. Po włączeniu „Odczytuj komunikaty odtwarzacza” NVDA podaje wykonane polecenie, pozycję lub prędkość. Cyfry podają docelowy procent nagrania. Polecenia odczytu czasu działają przy obu ustawieniach. Regulacja tempa zachowuje wysokość dźwięku i wymaga obsługi nagrania przez [dodatek BASS FX](THIRD_PARTY_BASS.md). Dostępność przewijania zależy od źródła. `Ctrl+przecinek`, karta „Audio”, pozwala ustawić komunikaty odtwarzacza, odtwarzanie po F3 i zapamiętywanie miejsca dla lokalnych plików.
 
 `Shift+F3` na liście włącza odtwarzanie po przejściu na plik. Gdy wskażesz pozycję bez podglądu, audio ustaje. `Shift+F3` wewnątrz odtwarzacza przenosi bieżące nagranie w tło i wraca na listę. `Shift+Spacja` wstrzymuje lub wznawia bieżące audio, a Ctrl, Shift oraz Ctrl+lewy Alt ze strzałkami w lewo i w prawo przewijają o 30 sekund, minutę oraz 5 minut. Kolejne `Shift+F3` w panelu kończy odtwarzanie w tle. Ctrl+góra i Ctrl+dół nadal przechodzą między widocznymi plikami o tym samym rozszerzeniu.
 
