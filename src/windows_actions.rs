@@ -429,12 +429,13 @@ fn is_cloud_link_label(label: &str, provider: cloud_folders::Provider, inside_pr
             "skopiuj link do icloud drive", "udostępnij link do icloud drive", "udostępnij łącze do icloud drive",
         ],
         Provider::Dropbox => &[
-            "copy dropbox link", "copy a dropbox link", "share a dropbox link",
-            "kopiuj link do dropboxa", "skopiuj link do dropboxa",
-            "kopiuj łącze do dropboxa", "skopiuj łącze do dropboxa",
+            "share a dropbox link", "udostępnij link do dropbox",
+            "udostępnij łącze do dropbox",
         ],
     };
-    branded.contains(&label.as_str()) || (inside_provider && generic.contains(&label.as_str()))
+    branded.contains(&label.as_str())
+        || (provider == Provider::Dropbox && dropbox_copy_label(&label, inside_provider))
+        || (inside_provider && generic.contains(&label.as_str()))
 }
 
 fn is_cloud_share_label(label: &str, provider: cloud_folders::Provider, inside_provider: bool) -> bool {
@@ -455,12 +456,115 @@ fn is_cloud_share_label(label: &str, provider: cloud_folders::Provider, inside_p
     branded.contains(&label.as_str())
 }
 
+fn dropbox_copy_label(label: &str, inside_provider: bool) -> bool {
+    let label = label.trim_end_matches(['.', '…']).to_lowercase();
+    matches!(label.as_str(), "copy dropbox link" | "copy a dropbox link"
+        | "kopiuj link do dropbox" | "skopiuj link do dropbox"
+        | "kopiuj łącze do dropbox" | "skopiuj łącze do dropbox"
+        | "kopiuj link do dropboxa" | "skopiuj link do dropboxa"
+        | "kopiuj łącze do dropboxa" | "skopiuj łącze do dropboxa")
+        || (inside_provider && matches!(label.as_str(), "copy link" | "copy a link"
+            | "kopiuj link" | "skopiuj link" | "kopiuj łącze" | "skopiuj łącze"))
+}
+
+pub(super) unsafe fn dropbox_copy_command(menu: HMENU, context: *mut c_void) -> Option<u32> {
+    let provider = cloud_folders::Provider::Dropbox;
+    let submenu = cloud_shell_submenu(menu, provider, context);
+    let mut ids = HashSet::new();
+    for (menu, inside_provider) in submenu.into_iter().map(|menu| (menu, true))
+        .chain(std::iter::once((menu, false)))
+    {
+        for position in 0..GetMenuItemCount(menu) {
+            let id = GetMenuItemID(menu, position);
+            let flags = GetMenuState(menu, position as u32, MF_BYPOSITION);
+            if (SHELL_FIRST_COMMAND..=SHELL_LAST_COMMAND).contains(&id)
+                && flags != u32::MAX && flags & (MF_DISABLED | MF_GRAYED | MF_SEPARATOR) == 0
+                && shell_menu_label(menu, position).is_some_and(|label| dropbox_copy_label(&label, inside_provider))
+            {
+                ids.insert(id);
+            }
+        }
+    }
+    (ids.len() == 1).then(|| ids.into_iter().next()).flatten()
+}
+
+fn google_clipboard_label(label: &str) -> bool {
+    matches!(label.trim_end_matches(['.', '…']).to_lowercase().as_str(),
+        "kopiuj link do schowka" | "skopiuj link do schowka" | "copy link to clipboard")
+}
+
+unsafe fn google_flat_commands_available(menu: HMENU) -> bool {
+    (0..GetMenuItemCount(menu)).any(|position| {
+        shell_menu_label(menu, position).is_some_and(|label| {
+            is_cloud_share_label(&label, cloud_folders::Provider::GoogleDrive, false)
+        })
+    })
+}
+
+pub(super) struct GoogleCommands {
+    pub menu: HMENU,
+    nested: Vec<u32>,
+}
+
+impl Drop for GoogleCommands {
+    fn drop(&mut self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::RemoveMenu;
+        unsafe {
+            // Nested menus belong to the original shell menu.
+            for &position in self.nested.iter().rev() {
+                RemoveMenu(self.menu, position, MF_BYPOSITION);
+            }
+            DestroyMenu(self.menu);
+        }
+    }
+}
+
+pub(super) unsafe fn google_provider_commands(shell_menu: HMENU) -> Option<GoogleCommands> {
+    use cloud_folders::Provider::GoogleDrive;
+    if !google_flat_commands_available(shell_menu) {
+        return None;
+    }
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return None;
+    }
+    let mut popup = GoogleCommands { menu, nested: Vec::new() };
+    for position in 0..GetMenuItemCount(shell_menu) {
+        let Some(label) = shell_menu_label(shell_menu, position) else { continue; };
+        let state = GetMenuState(shell_menu, position as u32, MF_BYPOSITION);
+        if state == u32::MAX || state & (MF_DISABLED | MF_GRAYED) != 0 {
+            continue;
+        }
+        let plain = label.trim_end_matches(['.', '…']).to_lowercase();
+        let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+        let submenu = GetSubMenu(shell_menu, position);
+        if !submenu.is_null() && matches!(plain.as_str(), "dostęp w trybie offline" | "offline access") {
+            let at = GetMenuItemCount(menu);
+            if at >= 0 && AppendMenuW(menu, MF_POPUP | MF_STRING, submenu as usize, wide(&label).as_ptr()) != 0 {
+                popup.nested.push(at as u32);
+            }
+        } else if submenu.is_null()
+            && (google_clipboard_label(&label) || is_cloud_share_label(&label, GoogleDrive, false)
+                || is_cloud_link_label(&label, GoogleDrive, false)
+                || matches!(plain.as_str(), "otwórz na dysku google" | "open in google drive" | "open in drive"
+                    | "dodaj skrót do dysku google" | "add shortcut to google drive" | "add shortcut to drive"))
+        {
+            let id = GetMenuItemID(shell_menu, position);
+            if (SHELL_FIRST_COMMAND..=SHELL_LAST_COMMAND).contains(&id) {
+                AppendMenuW(menu, MF_STRING, id as usize, wide(&label).as_ptr());
+            }
+        }
+    }
+    (GetMenuItemCount(menu) > 0).then_some(popup)
+}
+
 pub(super) unsafe fn cloud_link_popup(
     shell_menu: HMENU,
     provider: cloud_folders::Provider,
     context: *mut c_void,
 ) -> Option<HMENU> {
     let provider_menu = cloud_shell_submenu(shell_menu, provider, context);
+    let google_flat = provider == cloud_folders::Provider::GoogleDrive && google_flat_commands_available(shell_menu);
     let popup = CreatePopupMenu();
     if popup.is_null() {
         return None;
@@ -480,13 +584,16 @@ pub(super) unsafe fn cloud_link_popup(
             }
             if let Some(label) = shell_menu_label(menu, position) {
                 let share = is_cloud_share_label(&label, provider, inside_provider);
-                if (share || is_cloud_link_label(&label, provider, inside_provider)) && added.insert(id) {
+                if (share || is_cloud_link_label(&label, provider, inside_provider)
+                    || (google_flat && google_clipboard_label(&label))) && added.insert(id) {
                     commands.push((share, id, label));
                 }
             }
         }
     }
-    commands.sort_by_key(|(share, _, _)| !share);
+    commands.sort_by_key(|(share, _, label)| {
+        if google_flat && google_clipboard_label(label) { 0 } else if *share { 1 } else { 2 }
+    });
     if commands.is_empty() {
         DestroyMenu(popup);
         return None;
@@ -703,6 +810,47 @@ mod tests {
             DestroyMenu(dropbox_popup);
             assert!(cloud_link_popup(root, Provider::OneDrive, null_mut()).is_none());
             assert!(cloud_link_popup(root, Provider::GoogleDrive, null_mut()).is_none());
+            DestroyMenu(root);
+        }
+    }
+
+    #[test]
+    fn only_a_unique_enabled_dropbox_copy_command_runs_directly() {
+        unsafe {
+            let menu = CreatePopupMenu();
+            assert_ne!(AppendMenuW(menu, MF_STRING, 20, wide("Udostępnij…").as_ptr()), 0);
+            assert_ne!(AppendMenuW(menu, MF_STRING, 21, wide("Kopiuj łącze do Dropbox").as_ptr()), 0);
+            assert_ne!(AppendMenuW(menu, MF_STRING | MF_GRAYED, 22, wide("Skopiuj łącze do Dropbox").as_ptr()), 0);
+            assert_ne!(AppendMenuW(menu, MF_STRING, 23, wide("Kopiuj ścieżkę").as_ptr()), 0);
+            assert_eq!(dropbox_copy_command(menu, null_mut()), Some(21));
+            assert_ne!(AppendMenuW(menu, MF_STRING, 24, wide("Copy Dropbox link").as_ptr()), 0);
+            assert_eq!(dropbox_copy_command(menu, null_mut()), None);
+            DestroyMenu(menu);
+        }
+    }
+
+    #[test]
+    fn google_flat_commands_keep_clipboard_link_and_offline_submenu() {
+        use cloud_folders::Provider;
+        unsafe {
+            let root = CreatePopupMenu();
+            let offline = CreatePopupMenu();
+            assert_ne!(AppendMenuW(offline, MF_STRING, 24, wide("Dostępny offline").as_ptr()), 0);
+            assert_ne!(AppendMenuW(root, MF_STRING, 20, wide("Kopiuj link do schowka").as_ptr()), 0);
+            assert!(cloud_link_popup(root, Provider::GoogleDrive, null_mut()).is_none());
+            assert_ne!(AppendMenuW(root, MF_STRING, 21, wide("Udostępnij na Dysku Google").as_ptr()), 0);
+            assert_ne!(AppendMenuW(root, MF_STRING, 22, wide("Otwórz na Dysku Google").as_ptr()), 0);
+            assert_ne!(AppendMenuW(root, MF_STRING, 23, wide("Właściwości").as_ptr()), 0);
+            assert_ne!(AppendMenuW(root, MF_POPUP | MF_STRING, offline as usize, wide("Dostęp w trybie offline").as_ptr()), 0);
+            let links = cloud_link_popup(root, Provider::GoogleDrive, null_mut()).unwrap();
+            assert_eq!(GetMenuItemID(links, 0), 20);
+            assert_eq!(GetMenuItemID(links, 1), 21);
+            DestroyMenu(links);
+            let provider = google_provider_commands(root).unwrap();
+            assert_eq!(GetMenuItemCount(provider.menu), 4);
+            assert_eq!(GetSubMenu(provider.menu, 3), offline);
+            drop(provider);
+            assert_eq!(GetMenuItemID(offline, 0), 24);
             DestroyMenu(root);
         }
     }

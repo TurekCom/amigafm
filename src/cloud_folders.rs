@@ -26,6 +26,7 @@ use super::{
     wide,
 };
 
+const DRIVEFS_PREFERENCES: &str = r"Software\Google\DriveFS";
 const SYNC_ROOTS: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager";
 const EXPLORER_NAMESPACES: [&str; 2] = [
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace",
@@ -211,6 +212,15 @@ impl Snapshot {
             }
         }
 
+        // Drive for desktop can mount streaming volumes without registering a SyncRoot.
+        if let Some(preferences) = registry_text(HKEY_CURRENT_USER, DRIVEFS_PREFERENCES, "PerAccountPreferences")
+            && let Some(preferences) = preferences.to_str()
+        {
+            for path in google_mounts(preferences) {
+                snapshot.add(Provider::GoogleDrive, path, "Google Drive", true, drives);
+            }
+        }
+
         // Legacy clients can publish a filesystem target in Explorer's namespace.
         for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
             for namespace in EXPLORER_NAMESPACES {
@@ -276,6 +286,29 @@ impl Snapshot {
         }
         None
     }
+}
+
+fn google_mounts(preferences: &str) -> Vec<PathBuf> {
+    let Ok(data) = serde_json::from_str::<serde_json::Value>(preferences) else {
+        return Vec::new();
+    };
+    data.get("per_account_preferences")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|account| account.get("value")?.get("mount_point_path")?.as_str())
+        .filter_map(|mount| {
+            let mount = mount.trim();
+            let bytes = mount.as_bytes();
+            if let [letter] | [letter, b':'] = bytes
+                && letter.is_ascii_alphabetic()
+            {
+                return Some(PathBuf::from(format!("{}:\\", char::from(letter.to_ascii_uppercase()))));
+            }
+            let path = PathBuf::from(mount);
+            (path.is_absolute() && drive_index(&path).is_some()).then_some(path)
+        })
+        .collect()
 }
 
 fn registered_caption(provider: Provider, name: Option<&str>) -> &str {
@@ -350,6 +383,19 @@ mod tests {
         assert_eq!(folders[0].path, Path::new(r"D:\OneDrive – Żółkiew"));
         assert_eq!(folders[1].path, Path::new(r"D:\OneDrive – Firma"));
         assert!(!snapshot.available(Provider::ICloudDrive));
+    }
+
+    #[test]
+    fn google_drive_mounts_read_letters_or_absolute_folders() {
+        let preferences = r#"{"per_account_preferences":[
+            {"key":"A","value":{"mount_point_path":"g"}},
+            {"key":"B","value":{"mount_point_path":"H:"}},
+            {"key":"C","value":{"mount_point_path":"D:\\Dysk Google"}},
+            {"key":"D","value":{"mount_point_path":"D:relative"}},
+            {"key":"E","value":{}}
+        ]}"#;
+        assert_eq!(google_mounts(preferences), [PathBuf::from(r"G:\"), PathBuf::from(r"H:\"), PathBuf::from(r"D:\Dysk Google")]);
+        assert!(google_mounts("uszkodzone").is_empty());
     }
 
     #[test]
@@ -547,7 +593,7 @@ impl AppState {
 
     pub(super) unsafe fn open_cloud_folder(&mut self, panel: usize, provider: Provider) {
         if let Some(folder) = self.choose_cloud_root(provider) {
-            self.open_local_location(panel, folder, None);
+            self.open_named_location(panel, super::PanelLocation::Filesystem(folder), provider.name().into());
         }
     }
 

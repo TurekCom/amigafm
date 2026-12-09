@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Menu Plik i menu kontekstowe grupują kopiowanie i przenoszenie obok wyboru folderu i transferów do chmur. „Cofnij”, „Podgląd” i „Ulubione” mają krótkie nazwy. Ctrl+T i Ctrl+D otwierają Ulubione. Ctrl+Shift+V wybiera cel dla plików ze schowka lub dla przenoszonego wskazania, gdy schowek nie zawiera plików.
+- Menu Google Drive uwzględnia wirtualne dyski klienta Google. Alt+Shift+L wskazuje polecenie „Kopiuj link do schowka” w Google Drive, a w Dropbox bezpośrednio wywołuje rozpoznane polecenie kopiowania łącza. Skróty przejścia do chmur odczytują nazwę dostawcy i pierwszą pozycję.
+- Strzałka w lewo podaje znaki ze spacjami i wyrazy w tekście, DOCX, EPUB oraz w tekście odczytanym z PDF.
+
 - Potwierdzenie kopiowania i przenoszenia zaczyna od nazw źródeł i folderu docelowego. Przyciski wyboru podają najpierw nazwę, potem cyfrę.
 - Delete i F8 korzystają z jednego ustawienia potwierdzania Kosza Windows. Shift+Delete i Shift+F8 mają osobną opcję potwierdzania trwałego usunięcia, włączoną domyślnie.
 - Menu poleceń chmury i łączy po otwarciu z klawiatury od razu wskazuje pierwszą dostępną pozycję. NVDA może ją odczytać bez dodatkowej strzałki.
@@ -207,7 +211,7 @@
 - W odtwarzaczu pod F3 po przygotowaniu odtwarzania fokus wraca na „Wstrzymaj”, jeśli podczas ładowania program sam przełączył go na „Zatrzymaj”. Kolejny Enter wstrzymuje odtwarzanie.
 - Po anulowaniu uruchomienia instalatora w Windows lub po błędzie można ponowić próbę z pobranego pliku. Amiga FM przed każdą próbą sprawdza jego sumę i zamyka się po uruchomieniu instalatora.
 - Odczyt przycisków w oknach programu podaje nazwy opcji bez znaków technicznych klawiszy dostępu, np. „2. Anuluj”.
-- Po wpisaniu początku nazwy lub inicjałów kursor przechodzi na końcowe dopasowanie po około 100 ms przerwy. NVDA odczytuje tę pozycję raz. Strzałka, Spacja lub Enter mogą użyć dopasowania od razu.
+- W panelach i wbudowanych listach wyboru, także w Ulubionych, początek nazwy lub inicjały wskazują pozycję. Kursor przechodzi na końcowe dopasowanie po około 100 ms przerwy. NVDA odczytuje tę pozycję raz. Strzałka, Spacja lub Enter mogą użyć dopasowania od razu.
 - Amiga FM odczytuje kolejne komunikaty po uruchomieniu lub ponownym uruchomieniu NVDA także wtedy, gdy program był już otwarty.
 - Gdy nie uda się odświeżyć folderu sieciowego, panel zachowuje ostatnią wczytaną listę i nadal umożliwia jej filtrowanie i sortowanie.
 - Lista ulubionych pod `Ctrl+D` ma widoki „Wszystkie”, „Foldery” i „Pliki”. Przełączniki działają strzałkami oraz przez Alt+W, Alt+F i Alt+P. Wyszukiwanie zawęża wybrany widok.

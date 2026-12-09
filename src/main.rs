@@ -2222,7 +2222,7 @@ struct PanelModel {
     load_cancel: Arc<AtomicBool>,
     pending_select: Option<PathBuf>,
     pending_key: Option<(EntryKind, String)>,
-    pending_favorite_folder: Option<String>,
+    pending_location_name: Option<String>,
     search_state: Option<SearchState>,
     search_in_progress: bool,
     fallback_to_drives_on_load_error: bool,
@@ -2261,7 +2261,7 @@ impl PanelModel {
             load_cancel: Arc::new(AtomicBool::new(false)),
             pending_select: None,
             pending_key: None,
-            pending_favorite_folder: None,
+            pending_location_name: None,
             search_state: None,
             search_in_progress: false,
             fallback_to_drives_on_load_error,
@@ -2517,7 +2517,7 @@ impl PanelModel {
         }
     }
 
-    fn select_favorite_landing(&mut self) {
+    fn select_named_location_landing(&mut self) {
         if !self.entries.iter().any(PanelEntry::is_operable) {
             self.entries.push(PanelEntry::empty_folder());
         }
@@ -4388,67 +4388,20 @@ impl AppState {
         } else {
             GetMenu(self.hwnd)
         };
-        append_panel_command(file_menu, &panel_commands::OPEN_SELECTED, shortcuts);
-        append_panel_command(file_menu, &panel_commands::RENAME, shortcuts);
-        append_panel_command(file_menu, &panel_commands::UNDO_FILE_OPERATION, shortcuts);
-        append_panel_command(file_menu, &panel_commands::NEW_FOLDER, shortcuts);
-        append_panel_command(file_menu, &panel_commands::FILE_PREVIEW, shortcuts);
-        append_panel_command(file_menu, &panel_commands::CONVERT_DOCUMENT, shortcuts);
-        append_panel_command(file_menu, &panel_commands::DEFER_FILES, shortcuts);
-        append_panel_command(file_menu, &panel_commands::DEFERRED_FILES, shortcuts);
+        append_file_menu_core(
+            file_menu, shortcuts, panel_commands::CLOUD_COPY_COMMANDS.iter(),
+            panel_commands::CLOUD_MOVE_COMMANDS.iter(), panel_commands::CLOUD_WINDOWS_COMMANDS.iter(),
+            true, false,
+        );
+        AppendMenuW(file_menu, MF_SEPARATOR, 0, null());
         append_panel_command(file_menu, &panel_commands::RECENT_FILES, shortcuts);
         append_panel_command(file_menu, &panel_commands::CHANGED_FILES, shortcuts);
         AppendMenuW(file_menu, MF_STRING, IDM_WEBDAV_COPIES as usize, wide(remote_edit::COPIES_LABEL).as_ptr());
-        append_panel_command(file_menu, &panel_commands::PREVIEW, shortcuts);
         let transport_menu = CreatePopupMenu();
         for command in &panel_commands::BACKGROUND_AUDIO {
             append_panel_command(transport_menu, command, shortcuts);
         }
         AppendMenuW(file_menu, MF_POPUP, transport_menu as usize, wide("Sterowanie audio w tle").as_ptr());
-        append_panel_command(file_menu, &panel_commands::EDIT_FILE, shortcuts);
-        append_panel_command(file_menu, &panel_commands::NEW_TEXT_FILE, shortcuts);
-        append_panel_command(file_menu, &panel_commands::FILE_APPS, shortcuts);
-        append_panel_command(file_menu, &panel_commands::QUICK_FILE_APP, shortcuts);
-        append_panel_command(file_menu, &panel_commands::WINDOWS_OPEN_WITH, shortcuts);
-        append_panel_command(file_menu, &panel_commands::WINDOWS_SHARE, shortcuts);
-        append_panel_command(file_menu, &panel_commands::REVEAL_IN_EXPLORER, shortcuts);
-        append_panel_command(file_menu, &panel_commands::CLOUD_LINKS, shortcuts);
-        append_panel_command(file_menu, &panel_commands::DELETE, shortcuts);
-        append_panel_command(file_menu, &panel_commands::DELETE_PERMANENTLY, shortcuts);
-        AppendMenuW(file_menu, MF_SEPARATOR, 0, null());
-        append_panel_command(file_menu, &panel_commands::PROPERTIES, shortcuts);
-        append_panel_command(file_menu, &panel_commands::FILE_DETAILS, shortcuts);
-        append_panel_command(file_menu, &panel_commands::FILE_DATES, shortcuts);
-        append_panel_command(file_menu, &panel_commands::READ_CONTAINING_FOLDER, shortcuts);
-        AppendMenuW(
-            file_menu,
-            MF_STRING,
-            IDM_PERMISSIONS as usize,
-            wide("Uprawnienia").as_ptr(),
-        );
-        AppendMenuW(file_menu, MF_SEPARATOR, 0, null());
-        for &(id, name, _) in command_context::ARCHIVE_MENU_COMMANDS {
-            AppendMenuW(file_menu, MF_STRING, usize::from(id), wide(name).as_ptr());
-        }
-        AppendMenuW(
-            file_menu,
-            MF_STRING,
-            IDM_JOIN_SPLIT_ARCHIVE as usize,
-            wide(JOIN_SPLIT_ARCHIVE_LABEL).as_ptr(),
-        );
-        AppendMenuW(file_menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(
-            file_menu,
-            MF_STRING,
-            IDM_CHECKSUM_CREATE as usize,
-            wide(CHECKSUM_CREATE_LABEL).as_ptr(),
-        );
-        AppendMenuW(
-            file_menu,
-            MF_STRING,
-            IDM_CHECKSUM_VERIFY as usize,
-            wide(CHECKSUM_VERIFY_LABEL).as_ptr(),
-        );
         AppendMenuW(file_menu, MF_SEPARATOR, 0, null());
         AppendMenuW(
             file_menu,
@@ -4482,12 +4435,7 @@ impl AppState {
             wide("Zamknij\tAlt+F4").as_ptr(),
         );
 
-        append_panel_command(edit_menu, &panel_commands::COPY, shortcuts);
-        append_panel_command(edit_menu, &panel_commands::MOVE, shortcuts);
         append_panel_command(edit_menu, &panel_commands::COPY_PATH, shortcuts);
-        append_panel_command(edit_menu, &panel_commands::PASTE_TO_FOLDER, shortcuts);
-        append_panel_command(edit_menu, &panel_commands::COPY_TO_FOLDER, shortcuts);
-        append_panel_command(edit_menu, &panel_commands::MOVE_TO_FOLDER, shortcuts);
         append_panel_command(edit_menu, &panel_commands::SEARCH, shortcuts);
         for (id, label, _) in wide_search::MENU_COMMANDS {
             AppendMenuW(edit_menu, MF_STRING, usize::from(*id), wide(label).as_ptr());
@@ -4861,7 +4809,7 @@ impl AppState {
         panel_index: usize,
         preferred_path: Option<PathBuf>,
         reuse_entries: bool,
-        favorite_folder: Option<String>,
+        location_name: Option<String>,
     ) {
         self.reset_filter_on_navigation(panel_index);
         let panel = &mut self.panels[panel_index];
@@ -4883,8 +4831,8 @@ impl AppState {
             .selected_entry()
             .filter(|e| e.path.is_none())
             .map(|e| (e.kind, e.name.clone()));
-        panel.pending_favorite_folder = favorite_folder;
-        if panel.pending_favorite_folder.is_some() {
+        panel.pending_location_name = location_name;
+        if panel.pending_location_name.is_some() {
             panel.pending_select = None;
             panel.pending_key = None;
         }
@@ -4995,7 +4943,7 @@ impl AppState {
             }
 
             if let Some(error) = message.error {
-                let favorite = self.panels[message.panel_index].pending_favorite_folder.take();
+                let favorite = self.panels[message.panel_index].pending_location_name.take();
                 let location = self.panels[message.panel_index].location.clone();
                 let retry_remote = match location {
                     PanelLocation::Remote(remote) => self.next_sftp_retry_remote(&remote, &error),
@@ -5070,7 +5018,7 @@ impl AppState {
 
             let panel = &mut self.panels[message.panel_index];
             let search = panel.is_search_active();
-            let favorite_jump = panel.pending_favorite_folder.is_some();
+            let named_location = panel.pending_location_name.is_some();
             if message.first_chunk {
                 panel.remote_listing = None;
                 panel.selected = 0;
@@ -5109,8 +5057,8 @@ impl AppState {
                         .collect();
                     panel.marked.retain(|path| paths.contains(path.as_path()));
                 }
-                if favorite_jump {
-                    panel.select_favorite_landing();
+                if named_location {
+                    panel.select_named_location_landing();
                 } else if let Some(path) = panel.pending_select.take() {
                     panel.select_path(&path);
                 } else if let Some((kind, name)) = panel.pending_key.take() {
@@ -5122,22 +5070,22 @@ impl AppState {
                         panel.selected = i;
                     }
                 }
-                if !favorite_jump {
+                if !named_location {
                     panel.selected = panel.selected.min(panel.entries.len().saturating_sub(1));
                 }
                 panel.name_jump.reset();
             }
-            if favorite_jump && !message.last_chunk {
+            if named_location && !message.last_chunk {
                 return;
             }
             let (list, label) = (panel.list_hwnd, panel.label_hwnd);
-            let favorite = panel.pending_favorite_folder.take();
+            let favorite = panel.pending_location_name.take();
             let native_focus = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == self.hwnd
                 && self.active_panel == message.panel_index && GetFocus() == list;
             if native_focus && let Some(name) = &favorite {
                 self.notify_non_interrupting(name.clone());
             }
-            let rebuild = favorite_jump || message.first_chunk || sort_changed;
+            let rebuild = named_location || message.first_chunk || sort_changed;
             if rebuild {
                 self.rebuild_panel(message.panel_index);
             } else {
@@ -5146,7 +5094,7 @@ impl AppState {
                 self.append_entries_to_panel(message.panel_index, start);
             }
             if message.last_chunk {
-                if !favorite_jump && !rebuild {
+                if !named_location && !rebuild {
                     self.update_listbox_view(message.panel_index);
                 }
                 let panel = &mut self.panels[message.panel_index];
@@ -5241,7 +5189,7 @@ impl AppState {
 
     unsafe fn update_listbox_view(&mut self, panel_index: usize) {
         let panel = &mut self.panels[panel_index];
-        let row = if panel.pending_favorite_folder.is_some() || panel.selected == usize::MAX {
+        let row = if panel.pending_location_name.is_some() || panel.selected == usize::MAX {
             usize::MAX
         } else if let Some(row) = panel.filter.row_index(panel.selected, panel.entries.len()) {
             row
@@ -5458,12 +5406,10 @@ impl AppState {
             let index = filter.entry_index(row, entries.len())?;
             let entry = &entries[index];
             let name = entry.name.as_str();
-            let initial_words = match entry.kind {
-                EntryKind::File => Path::new(name).file_stem()?.to_str()?,
-                EntryKind::Loading | EntryKind::SearchLoading | EntryKind::SearchEmpty | EntryKind::EmptyFolder => return None,
-                _ => name,
-            };
-            Some((name, initial_words))
+            if matches!(entry.kind, EntryKind::Loading | EntryKind::SearchLoading | EntryKind::SearchEmpty | EntryKind::EmptyFolder) {
+                return None;
+            }
+            Some(name_jump::name_and_initial_words(name, entry.kind == EntryKind::File))
         });
         if let Some(index) = found.and_then(|row| filter.entry_index(row, entries.len())) {
             panel.name_jump.set_pending_index((index != panel.selected).then_some(index));
@@ -15372,10 +15318,48 @@ unsafe fn create_context_popup_menu(
     add_marked_favorites: bool,
 ) -> HMENU {
     let menu = CreatePopupMenu();
+    append_file_menu_core(
+        menu, shortcuts, cloud_copy_commands, cloud_move_commands, cloud_windows_command.into_iter(),
+        cloud_links, add_marked_favorites,
+    );
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    if terminal {
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            IDM_TERMINAL as usize,
+            wide("Otwórz w terminalu").as_ptr(),
+        );
+    }
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        IDM_EDIT_NETWORK_CONNECTION as usize,
+        wide(EDIT_NETWORK_CONNECTION_LABEL).as_ptr(),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        IDM_REMOVE_NETWORK_CONNECTION as usize,
+        wide("Usuń połączenie sieciowe").as_ptr(),
+    );
+    append_panel_command(menu, &panel_commands::REFRESH, shortcuts);
+    append_panel_command(menu, &panel_commands::SYSTEM_CONTEXT, shortcuts);
+    menu
+}
+
+unsafe fn append_file_menu_core(
+    menu: HMENU,
+    shortcuts: &shortcut_bindings::Bindings,
+    cloud_copy_commands: impl Iterator<Item = &'static PanelCommand>,
+    cloud_move_commands: impl Iterator<Item = &'static PanelCommand>,
+    cloud_windows_commands: impl Iterator<Item = &'static PanelCommand>,
+    cloud_links: bool,
+    add_marked_favorites: bool,
+) {
     append_panel_command(menu, &panel_commands::OPEN_SELECTED, shortcuts);
     append_panel_command(menu, &panel_commands::RENAME, shortcuts);
-    append_panel_command(menu, &panel_commands::COPY, shortcuts);
-    append_panel_command(menu, &panel_commands::MOVE, shortcuts);
+    append_file_transfers(menu, shortcuts, cloud_copy_commands, cloud_move_commands);
     append_panel_command(menu, &panel_commands::NEW_FOLDER, shortcuts);
     append_panel_command(menu, &panel_commands::NEW_TEXT_FILE, shortcuts);
     append_panel_command(menu, &panel_commands::DELETE, shortcuts);
@@ -15401,39 +15385,14 @@ unsafe fn create_context_popup_menu(
     if cloud_links {
         append_panel_command(menu, &panel_commands::CLOUD_LINKS, shortcuts);
     }
-    if let Some(command) = cloud_windows_command {
+    for command in cloud_windows_commands {
         append_panel_command(menu, command, shortcuts);
     }
-    append_cloud_transfer_menu(menu, "Kopiuj do chmury", cloud_copy_commands, shortcuts);
-    append_cloud_transfer_menu(menu, "Przenieś do chmury", cloud_move_commands, shortcuts);
-    if terminal {
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            IDM_TERMINAL as usize,
-            wide("Otwórz w terminalu").as_ptr(),
-        );
-    }
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        IDM_EDIT_NETWORK_CONNECTION as usize,
-        wide(EDIT_NETWORK_CONNECTION_LABEL).as_ptr(),
-    );
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        IDM_REMOVE_NETWORK_CONNECTION as usize,
-        wide("Usuń połączenie sieciowe").as_ptr(),
-    );
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     append_panel_command(menu, &panel_commands::FILE_DATES, shortcuts);
     append_panel_command(menu, &panel_commands::READ_CONTAINING_FOLDER, shortcuts);
     append_panel_command(menu, &panel_commands::PREVIEW, shortcuts);
     append_panel_command(menu, &panel_commands::COPY_PATH, shortcuts);
-    append_panel_command(menu, &panel_commands::PASTE_TO_FOLDER, shortcuts);
-    append_panel_command(menu, &panel_commands::COPY_TO_FOLDER, shortcuts);
-    append_panel_command(menu, &panel_commands::MOVE_TO_FOLDER, shortcuts);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     for &(id, name, _) in command_context::ARCHIVE_MENU_COMMANDS {
         AppendMenuW(menu, MF_STRING, usize::from(id), wide(name).as_ptr());
@@ -15467,11 +15426,26 @@ unsafe fn create_context_popup_menu(
         wide("Uprawnienia").as_ptr(),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    append_panel_command(menu, &panel_commands::REFRESH, shortcuts);
-    AppendMenuW(menu, MF_SEPARATOR, 0, null());
     append_panel_command(menu, &panel_commands::REVEAL_IN_EXPLORER, shortcuts);
-    append_panel_command(menu, &panel_commands::SYSTEM_CONTEXT, shortcuts);
-    menu
+}
+
+unsafe fn append_file_transfers(
+    menu: HMENU,
+    shortcuts: &shortcut_bindings::Bindings,
+    cloud_copy_commands: impl Iterator<Item = &'static PanelCommand>,
+    cloud_move_commands: impl Iterator<Item = &'static PanelCommand>,
+) {
+    for command in [
+        &panel_commands::COPY,
+        &panel_commands::MOVE,
+        &panel_commands::COPY_TO_FOLDER,
+        &panel_commands::MOVE_TO_FOLDER,
+        &panel_commands::PASTE_TO_FOLDER,
+    ] {
+        append_panel_command(menu, command, shortcuts);
+    }
+    append_cloud_transfer_menu(menu, "Kopiuj do chmury", cloud_copy_commands, shortcuts);
+    append_cloud_transfer_menu(menu, "Przenieś do chmury", cloud_move_commands, shortcuts);
 }
 
 unsafe fn append_cloud_transfer_menu(
@@ -16141,19 +16115,35 @@ unsafe fn show_shell_context_menu(
         let select_first = !matches!(mode, ShellMenuMode::Windows);
         let command = match mode {
             ShellMenuMode::Links(provider) => {
-                let Some(popup) = windows_actions::cloud_link_popup(menu, provider, context_menu_ptr) else {
-                    return Ok(ShellMenuSelection::NoLinks(provider));
+                let direct = if provider == cloud_folders::Provider::Dropbox {
+                    windows_actions::dropbox_copy_command(menu, context_menu_ptr)
+                } else {
+                    None
                 };
-                let command = windows_actions::track_shell_menu(owner, point, popup, null_mut(), select_first);
-                DestroyMenu(popup);
-                if command == windows_actions::PROVIDER_MENU_ID {
-                    return Ok(ShellMenuSelection::ProviderMenu(provider));
+                if let Some(command) = direct {
+                    command
+                } else {
+                    let Some(popup) = windows_actions::cloud_link_popup(menu, provider, context_menu_ptr) else {
+                        return Ok(ShellMenuSelection::NoLinks(provider));
+                    };
+                    let command = windows_actions::track_shell_menu(owner, point, popup, null_mut(), select_first);
+                    DestroyMenu(popup);
+                    if command == windows_actions::PROVIDER_MENU_ID {
+                        return Ok(ShellMenuSelection::ProviderMenu(provider));
+                    }
+                    command
                 }
-                command
             }
             ShellMenuMode::Provider(provider) => {
-                let popup = windows_actions::cloud_shell_submenu(menu, provider, context_menu_ptr).unwrap_or(menu);
-                windows_actions::track_shell_menu(owner, point, popup, context_menu_ptr, select_first)
+                if let Some(submenu) = windows_actions::cloud_shell_submenu(menu, provider, context_menu_ptr) {
+                    windows_actions::track_shell_menu(owner, point, submenu, context_menu_ptr, select_first)
+                } else if provider == cloud_folders::Provider::GoogleDrive
+                    && let Some(popup) = windows_actions::google_provider_commands(menu)
+                {
+                    windows_actions::track_shell_menu(owner, point, popup.menu, context_menu_ptr, select_first)
+                } else {
+                    windows_actions::track_shell_menu(owner, point, menu, context_menu_ptr, select_first)
+                }
             }
             ShellMenuMode::Windows => windows_actions::track_shell_menu(owner, point, menu, context_menu_ptr, select_first),
         };

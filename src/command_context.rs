@@ -63,6 +63,11 @@ impl AppState {
     ) -> Option<PanelAction> {
         if binding == Some(PanelAction::Delete) && matches!(self.panels[panel_index].location, PanelLocation::Archive(_)) {
             Some(PanelAction::DeletePermanently)
+        } else if binding == Some(PanelAction::PasteToFolder)
+            && !unsafe { self.clipboard_has_files() }
+            && self.action_unavailable(panel_index, PanelAction::MoveToFolder).is_none()
+        {
+            Some(PanelAction::MoveToFolder)
         } else if chord == KeyChord::new(VK_RETURN, Modifiers::CONTROL) && self.panels[panel_index].is_search_active()
             && binding == Some(PanelAction::QuickFileApplication)
         {
@@ -234,7 +239,7 @@ impl AppState {
             PanelAction::FileApplications if archive => "Wybierz aplikację i otwórz tymczasową kopię pliku z archiwum pod kursorem",
             PanelAction::FileApplications if remote.is_some() => "Wybierz aplikację i otwórz tymczasową kopię pliku z serwera pod kursorem",
             PanelAction::FileApplications => {
-                "Pokaż aplikacje dla pliku pod kursorem. Wybierz cyfrą lub strzałkami. Lewa strzałka lub Escape wraca do pliku. Alt+S przechodzi do pola szukania. Dodaj aplikację pokazuje wykryte programy, a Zarządzaj aplikacjami pozwala zmienić przypisania"
+                "Pokaż aplikacje dla pliku pod kursorem. Wybierz cyfrą lub strzałkami. Na liście możesz też wpisać początek nazwy lub inicjały. Lewa strzałka lub Escape wraca do pliku. Alt+S przechodzi do pola szukania. Dodaj aplikację pokazuje wykryte programy, a Zarządzaj aplikacjami pozwala zmienić przypisania"
             }
             PanelAction::QuickFileApplication if working_copy(file_apps::Purpose::Quick) => "Otwórz kopię roboczą WebDAV w szybkiej aplikacji. Zapis wraca na serwer po sprawdzeniu wersji",
             PanelAction::QuickFileApplication if archive => "Otwórz tymczasową kopię pliku z archiwum w szybkiej aplikacji",
@@ -257,7 +262,7 @@ impl AppState {
                 "Skopiuj zaznaczone pliki do wskazanego folderu lokalnego lub sieciowego. Szukaj bez polskich znaków albo wybierz cel cyfrą lub strzałkami. Po udanych transferach dostępne są najczęściej używane cele"
             }
             PanelAction::MoveToFolder => {
-                "Przenieś zaznaczone pliki do wskazanego folderu lokalnego lub sieciowego. Szukaj bez polskich znaków albo wybierz cel cyfrą lub strzałkami. Po udanych transferach dostępne są najczęściej używane cele. Jeśli przenoszenie wymaga kopii, wykrycie zmiany źródła wstrzymuje jego usunięcie"
+                "Przenieś zaznaczone pliki do wskazanego folderu lokalnego lub sieciowego. Skrót w panelu wybiera te pliki, gdy schowek nie zawiera plików. Szukaj bez polskich znaków albo wybierz cel cyfrą lub strzałkami. Po udanych transferach dostępne są najczęściej używane cele. Jeśli przenoszenie wymaga kopii, wykrycie zmiany źródła wstrzymuje jego usunięcie"
             }
             PanelAction::MediaPreview if archive => {
                 "Włącz lub wyłącz odtwarzanie w tle podczas poruszania się po nagraniach w archiwum"
@@ -273,7 +278,7 @@ impl AppState {
                 }
             }
             PanelAction::ShortcutList => "Pokaż skróty klawiaturowe",
-            PanelAction::CommandPalette => "Otwórz paletę poleceń. Wpisz nazwę, skrót lub fragment opisu. Alt+S wraca do pola szukania",
+            PanelAction::CommandPalette => "Otwórz paletę poleceń. W polu szukania wpisz nazwę, skrót lub fragment opisu. Na liście można wpisać początek nazwy lub inicjały. Alt+S wraca do pola szukania",
             PanelAction::Filter => "Filtruj aktywny panel według fragmentu nazwy, maski całej nazwy lub wyrażenia po re:",
             PanelAction::QuickFilters => "Pokaż szybkie filtry panelu i zmień ich przypisania do cyfr. Po zastosowaniu filtra program podaje jego nazwę",
             PanelAction::QuickFilterSlot(_) => "Zastosuj przypisany szybki filtr w aktywnym panelu",
@@ -281,7 +286,7 @@ impl AppState {
             PanelAction::ReadContainingFolder => "Odczytaj ścieżkę folderu wskazanego pliku",
             PanelAction::ShowResultFolder => "Przejdź do folderu wyniku wyszukiwania i wskaż plik w panelu",
             PanelAction::Favorites => {
-                "Otwórz ulubione z fokusem na pierwszej pozycji. Skrót pojawia się po nazwie wpisu. Alt+W pokazuje wszystkie wpisy, Alt+F foldery, a Alt+P pliki. Skróty przejścia i przypisania działają w panelu, podczas filtrowania i na liście ulubionych"
+                "Otwórz ulubione z fokusem na pierwszej pozycji. Na liście wpisz początek nazwy lub inicjały. Alt+S przechodzi do filtrowania. Skrót pojawia się po nazwie wpisu. Alt+W pokazuje wszystkie wpisy, Alt+F foldery, a Alt+P pliki. Skróty przejścia i przypisania działają w panelu, podczas filtrowania i na liście ulubionych"
             }
             PanelAction::ToggleFavorite => "Dodaj plik lub folder pod kursorem do ulubionych albo usuń jego zapisany wpis",
             PanelAction::FavoriteSlot(_) => "Przejdź do przypisanego ulubionego z panelu, filtra lub listy ulubionych",
@@ -295,7 +300,7 @@ impl AppState {
             PanelAction::MoveToCloud(_) => "Wybierz lokalny folder tej chmury i potwierdź przeniesienie wskazanych pozycji. Synchronizację wykonuje aplikacja chmury",
             PanelAction::CloudWindowsMenu(_) => "Otwórz polecenia dostawcy dostępne w klasycznym menu Windows. Fokus zaczyna na pierwszej dostępnej pozycji",
             PanelAction::RevealInExplorer => "Otwórz Eksplorator plików i zaznacz wskazane pozycje w ich folderze",
-            PanelAction::CloudLinks => "Otwórz udostępnianie lub wybierz polecenie łącza dla jednego pliku lub folderu w chmurze. Fokus zaczyna na pierwszej dostępnej pozycji",
+            PanelAction::CloudLinks => "Skopiuj łącze Dropbox, gdy powłoka udostępnia jedno polecenie kopiowania. W pozostałych przypadkach wybierz polecenie udostępniania lub łącza. Na Google Drive fokus trafia na kopiowanie linku, jeśli klient udostępnia tę opcję",
             PanelAction::ConfigureCloudFolders => "Przypisz lub usuń lokalny folder OneDrive, Google Drive, iCloud Drive lub Dropbox",
             PanelAction::DrivePicker(0) => "Wybierz dysk lewego panelu",
             PanelAction::DrivePicker(_) => "Wybierz dysk prawego panelu",
@@ -307,7 +312,7 @@ impl AppState {
             PanelAction::FileDetails if self.panels[panel_index].selected_entry().is_some_and(|entry| {
                 file_details::can_inspect_folder(entry, &self.panels[panel_index].location)
             }) => "Oblicz liczbę plików i podfolderów oraz ich łączny rozmiar",
-            PanelAction::FileDetails => "Odczytaj rozmiar i parametry pliku, na przykład wymiary, liczbę znaków, parametry audio lub podpis lokalnego EXE. Miejsce na dysku jest podawane, gdy jego odczytana wartość jest inna",
+            PanelAction::FileDetails => "Odczytaj rozmiar i parametry pliku, na przykład wymiary, liczbę znaków ze spacjami i wyrazów w dokumentach, parametry audio lub podpis lokalnego EXE. Miejsce na dysku jest podawane, gdy jego odczytana wartość jest inna",
             PanelAction::FileDates => "Odczytaj daty modyfikacji i utworzenia wskazanego pliku lub folderu, gdy są dostępne",
         }
     }
@@ -429,7 +434,7 @@ impl AppState {
                 Some(provider.windows_selection_required())
             }
             PanelAction::CloudLinks if self.cloud_link_provider(panel_index).is_none() => {
-                Some("Wskaż jeden plik lub folder w chmurze zarejestrowanej w Windows")
+                Some("Wskaż jeden plik lub folder na rozpoznanym dysku chmurowym")
             }
             PanelAction::RevealInExplorer => self.explorer_selection_unavailable(panel_index),
             PanelAction::NewFolder if let PanelLocation::Archive(archive) = &panel.location => {
@@ -722,7 +727,7 @@ impl AppState {
                     u32::from(id),
                     MF_BYCOMMAND | if enabled { MF_ENABLED } else { MF_GRAYED },
                 );
-                if matches!(id, IDM_QUICK_FILE_APP | IDM_DELETE_PERMANENTLY) {
+                if matches!(id, IDM_QUICK_FILE_APP | IDM_DELETE_PERMANENTLY | IDM_MOVE_TO_FOLDER | IDM_PASTE_TO_FOLDER) {
                     self.refresh_context_command_caption(menu, self.active_panel, id);
                 }
             }
@@ -925,6 +930,9 @@ impl AppState {
             self.cloud_link_provider(panel_index).is_some(),
             self.menu_command_available(panel_index, IDM_ADD_TO_FAVORITES),
         );
+        for id in [IDM_MOVE_TO_FOLDER, IDM_PASTE_TO_FOLDER] {
+            self.refresh_context_command_caption(menu, panel_index, id);
+        }
         if matches!(self.panels[panel_index].location, PanelLocation::Archive(_)) {
             use windows_sys::Win32::UI::WindowsAndMessaging::DeleteMenu;
             DeleteMenu(menu, u32::from(IDM_DELETE), MF_BYCOMMAND);
@@ -990,7 +998,8 @@ impl AppState {
     }
 
     fn command_keys(&self, panel_index: usize, action: PanelAction) -> String {
-        if matches!(action, PanelAction::FileApplications | PanelAction::ShowResultFolder | PanelAction::QuickFileApplication)
+        if matches!(action, PanelAction::FileApplications | PanelAction::ShowResultFolder | PanelAction::QuickFileApplication
+            | PanelAction::MoveToFolder | PanelAction::PasteToFolder)
             || (action == PanelAction::DeletePermanently && matches!(self.panels[panel_index].location, PanelLocation::Archive(_)))
         {
             self.contextual_bindings(panel_index)
@@ -1004,6 +1013,11 @@ impl AppState {
     fn command_name(&self, panel_index: usize, action: PanelAction) -> Option<&'static str> {
         if action == PanelAction::DeletePermanently && matches!(self.panels[panel_index].location, PanelLocation::Archive(_)) {
             Some("Usuń z archiwum…")
+        } else if action == PanelAction::PasteToFolder && self.clipboard.as_ref().is_some_and(|clipboard| {
+            clipboard.operation == ClipboardOperation::Move
+                && clipboard.clipboard_sequence == unsafe { GetClipboardSequenceNumber() }
+        }) {
+            Some("Przenieś wycięte pliki do folderu…")
         } else {
             panel_commands::menu_name_for_action(action)
         }
@@ -1648,6 +1662,36 @@ mod tests {
     }
 
     #[test]
+    fn file_menu_and_context_keep_common_commands_in_the_same_order() {
+        let app = AppState::with_settings(AppSettings::default()).unwrap();
+        let shortcuts = &app.settings.keyboard_shortcuts;
+        assert_eq!(shortcuts.action_for_key(u16::from(b'T'), Modifiers::CONTROL), Some(PanelAction::Favorites));
+        assert_eq!(shortcuts.action_for_key(u16::from(b'D'), Modifiers::CONTROL), Some(PanelAction::Favorites));
+        assert_eq!(panel_commands::FAVORITES.name, "Ulubione");
+        unsafe {
+            let file = CreatePopupMenu();
+            append_file_menu_core(file, shortcuts, panel_commands::CLOUD_COPY_COMMANDS.iter(),
+                panel_commands::CLOUD_MOVE_COMMANDS.iter(), panel_commands::CLOUD_WINDOWS_COMMANDS.iter(),
+                true, false);
+            let context = app.create_panel_context_menu(0);
+            let ids = |menu| (0..GetMenuItemCount(menu))
+                .map(|position| GetMenuItemID(menu, position))
+                .filter(|&id| id != 0 && id != u32::MAX)
+                .collect::<Vec<_>>();
+            let file_ids = ids(file);
+            let context_ids = ids(context);
+            let shared = |first: &[u32], second: &[u32]| first.iter().copied()
+                .filter(|id| second.contains(id)).collect::<Vec<_>>();
+            assert_eq!(shared(&file_ids, &context_ids), shared(&context_ids, &file_ids));
+            assert_ne!(shared(&file_ids, &context_ids).len(), 0);
+            DestroyMenu(context);
+            DestroyMenu(file);
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
     fn provider_and_explorer_actions_match_help_and_palette_for_each_selection() {
         use cloud_folders::Provider;
         let cloud = std::env::temp_dir().join("Chmura testowa");
@@ -1670,7 +1714,7 @@ mod tests {
             let menu = unsafe { app.create_panel_context_menu(index) };
             for (position, command) in [
                 panel_commands::OPEN_SELECTED, panel_commands::RENAME, panel_commands::COPY,
-                panel_commands::MOVE, panel_commands::NEW_FOLDER,
+                panel_commands::MOVE, panel_commands::COPY_TO_FOLDER, panel_commands::MOVE_TO_FOLDER,
             ].iter().enumerate() {
                 assert_eq!(unsafe { GetMenuItemID(menu, position as i32) }, u32::from(command.menu_id));
             }
@@ -1981,7 +2025,7 @@ mod tests {
                     }
                     assert_eq!(app.menu_command_available(0, IDM_FILE_PREVIEW), supported);
                     assert_eq!(palette.iter().any(|entry| entry.target == target
-                        && entry.label == "Otwórz podgląd pliku – F3"), supported);
+                        && entry.label == "Podgląd – F3"), supported);
                     assert_eq!(app.shortcut_help_entries(0).any(|entry| entry.target == Target::Panel(action)
                         && entry.label == format!("F3 – {description}")), supported);
                     let background = PanelAction::MediaPreview;
@@ -2557,7 +2601,7 @@ mod tests {
         app.panels[0].location = PanelLocation::Filesystem(directory.clone());
         app.panels[1].location = PanelLocation::Drives;
         let target = Target::Menu(command.menu_id);
-        assert_eq!(command.menu_caption(&app.settings.keyboard_shortcuts), "Cofnij operację plikową\tCtrl+Z");
+        assert_eq!(command.menu_caption(&app.settings.keyboard_shortcuts), "Cofnij\tCtrl+Z");
         assert_eq!(app.shortcut_action(b'Z' as u16, Modifiers::CONTROL), Some(command.action));
         for enabled in [false, true] {
             if enabled {
@@ -2582,7 +2626,7 @@ mod tests {
                 assert_eq!(app.menu_command_available(panel, command.menu_id), enabled);
                 assert_eq!(app.action_unavailable(panel, command.action).is_none(), enabled);
                 assert_eq!(palette.iter().any(|entry| entry.target == target
-                    && entry.label == "Cofnij operację plikową – Ctrl+Z"), enabled);
+                    && entry.label == "Cofnij – Ctrl+Z"), enabled);
                 assert_eq!(app.palette_description(panel, target), Some(description));
                 assert_eq!(app.shortcut_help_entries(panel).any(|entry| entry.target == Target::Panel(command.action)
                     && entry.label == format!("Ctrl+Z – {description}")), enabled);
@@ -2732,6 +2776,7 @@ mod tests {
         let description = app.palette_description(0, local[0].target).unwrap();
         assert!(description.contains("Zarządzaj aplikacjami"));
         assert!(description.contains("Wybierz cyfrą lub strzałkami"));
+        assert!(description.contains("początek nazwy lub inicjały"));
         assert_eq!(help.label, format!("Shift+Enter – {description}"));
         assert_eq!(remote.len(), 1);
         assert_eq!(remote[0].label, local[0].label);

@@ -37,6 +37,18 @@ pub(super) struct PdfText {
 }
 
 impl PdfText {
+    pub(super) fn text_pages(&self) -> impl Iterator<Item = &str> {
+        self.pages.iter().map(|page| page.text.as_str())
+    }
+
+    pub(super) fn has_unreadable_pages(&self) -> bool {
+        self.notice.is_some() || self.pages.iter().any(|page| page.text.trim().is_empty())
+    }
+
+    pub(super) fn uses_ocr(&self) -> bool {
+        self.pages.iter().any(|page| page.recognized)
+    }
+
     pub(super) fn has_outline(&self) -> bool {
         pdf_outline::target_pages(&self.bookmarks).into_iter().any(|page| self.has_anchor(page))
     }
@@ -89,11 +101,14 @@ fn read_pages(path: &Path) -> Result<PdfText, String> {
         document.decrypt("").map_err(pdf_error)?;
     }
     let mut pages = pdf_text_layout::read_pages(&document);
-    let notice = if pages.iter().any(|page| page.text.trim().is_empty()) {
+    let mut notice = if pages.iter().any(|page| page.text.trim().is_empty()) {
         pdf_ocr::fill_unreadable_pages(&bytes, &mut pages).err()
     } else {
         None
     };
+    if pages.len() < document.get_pages().len() && notice.is_none() {
+        notice = Some("Nie udało się odczytać wszystkich stron PDF.".into());
+    }
     if pages.iter().all(|page| page.text.trim().is_empty()) {
         return Err(notice.unwrap_or_else(|| NO_TEXT.into()));
     }

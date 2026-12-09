@@ -327,7 +327,7 @@ impl AppState {
         }
     }
 
-    pub(super) unsafe fn open_favorite_folder(
+    pub(super) unsafe fn open_named_location(
         &mut self,
         panel_index: usize,
         location: PanelLocation,

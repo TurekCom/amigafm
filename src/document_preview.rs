@@ -382,44 +382,10 @@ pub(super) fn html_to_text(markup: &str) -> String {
 
 pub(super) fn from_epub(reader: impl Read + Seek, title: &str) -> io::Result<Document> {
     let mut archive = ZipArchive::new(reader).map_err(io::Error::other)?;
-    let container = part(&mut archive, "META-INF/container.xml")?
-        .ok_or_else(|| io::Error::other("Brak spisu treści pliku EPUB."))?;
-    let container = parse_xml(&container)?;
-    let package_name = container
-        .descendants()
-        .find(|node| node.has_tag_name("rootfile"))
-        .and_then(|node| attr(node, "full-path"))
-        .ok_or_else(|| io::Error::other("EPUB nie wskazuje opisu książki."))?;
-    let package = part(&mut archive, package_name)?
-        .ok_or_else(|| io::Error::other("Brak opisu książki EPUB."))?;
-    let package = parse_xml(&package)?;
-    let root = package.root_element();
-    let manifest: HashMap<_, _> = child(root, "manifest")
-        .into_iter()
-        .flat_map(|node| node.children())
-        .filter(|node| node.has_tag_name("item"))
-        .filter_map(|node| Some((attr(node, "id")?, attr(node, "href")?)))
-        .collect();
-    let base = url::Url::parse("https://epub.invalid/")
-        .unwrap()
-        .join(package_name)
-        .map_err(io::Error::other)?;
-    if base.host_str() != Some("epub.invalid") {
-        return Err(io::Error::other("EPUB wskazuje zewnętrzny opis książki."));
-    }
     let mut chapters = Vec::new();
     let mut loaded_bytes = 0;
     let mut shortened = false;
-    for node in child(root, "spine")
-        .into_iter()
-        .flat_map(|node| node.children())
-        .filter(|node| node.has_tag_name("itemref"))
-    {
-        let Some(href) = attr(node, "idref").and_then(|id| manifest.get(id)) else {
-            continue;
-        };
-        let Ok(url) = base.join(href) else { continue };
-        let Some(path) = epub_book_path(&url)? else { continue; };
+    for (url, path) in epub_spine(&mut archive)? {
         let Some(chapter) = part(&mut archive, &path)? else {
             continue;
         };
@@ -449,6 +415,100 @@ pub(super) fn from_epub(reader: impl Read + Seek, title: &str) -> io::Result<Doc
     }
     build_document(title, &markup, None, shortened)
 }
+
+fn epub_spine<R: Read + Seek>(archive: &mut ZipArchive<R>) -> io::Result<Vec<(url::Url, String)>> {
+    let container = part(archive, "META-INF/container.xml")?
+        .ok_or_else(|| io::Error::other("Brak spisu treści pliku EPUB."))?;
+    let container = parse_xml(&container)?;
+    let package_name = container
+        .descendants()
+        .find(|node| node.has_tag_name("rootfile"))
+        .and_then(|node| attr(node, "full-path"))
+        .ok_or_else(|| io::Error::other("EPUB nie wskazuje opisu książki."))?;
+    let package = part(archive, package_name)?
+        .ok_or_else(|| io::Error::other("Brak opisu książki EPUB."))?;
+    let package = parse_xml(&package)?;
+    let root = package.root_element();
+    let manifest: HashMap<_, _> = child(root, "manifest")
+        .into_iter()
+        .flat_map(|node| node.children())
+        .filter(|node| node.has_tag_name("item"))
+        .filter_map(|node| Some((attr(node, "id")?, attr(node, "href")?)))
+        .collect();
+    let base = url::Url::parse("https://epub.invalid/")
+        .unwrap()
+        .join(package_name)
+        .map_err(io::Error::other)?;
+    if base.host_str() != Some("epub.invalid") {
+        return Err(io::Error::other("EPUB wskazuje zewnętrzny opis książki."));
+    }
+    let mut paths = Vec::new();
+    for node in child(root, "spine")
+        .into_iter()
+        .flat_map(|node| node.children())
+        .filter(|node| node.has_tag_name("itemref"))
+    {
+        let Some(href) = attr(node, "idref").and_then(|id| manifest.get(id)) else {
+            continue;
+        };
+        let Ok(url) = base.join(href) else { continue };
+        let Some(path) = epub_book_path(&url)? else { continue; };
+        paths.push((url, path));
+    }
+    Ok(paths)
+}
+
+pub(super) fn visit_epub_text(
+    reader: impl Read + Seek,
+    mut visit: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut archive = ZipArchive::new(reader).map_err(io::Error::other)?;
+    let paths = epub_spine(&mut archive)?;
+    if paths.is_empty() {
+        return Err(io::Error::other("EPUB nie zawiera rozdziałów do odczytu."));
+    }
+    let mut loaded = 0;
+    for (_, path) in paths {
+        let chapter = part(&mut archive, &path)?
+            .ok_or_else(|| io::Error::other("W EPUB brakuje rozdziału ze spisu treści."))?;
+        loaded += chapter.len();
+        if loaded > 64 * 1024 * 1024 {
+            return Err(io::Error::other("EPUB przekracza rozmiar obsługiwany przez odczyt statystyk."));
+        }
+        visit(&html_to_text(&chapter))?;
+    }
+    Ok(())
+}
+
+pub(super) fn docx_body_text(reader: impl Read + Seek) -> io::Result<String> {
+    let mut archive = ZipArchive::new(reader).map_err(io::Error::other)?;
+    let xml = part(&mut archive, "word/document.xml")?
+        .ok_or_else(|| io::Error::other("Brak głównej części dokumentu Word."))?;
+    let document = parse_xml(&xml)?;
+    let body = child(document.root_element(), "body")
+        .ok_or_else(|| io::Error::other("Brak treści dokumentu Word."))?;
+    let mut output = String::new();
+    for paragraph in body.descendants().filter(|node| node.has_tag_name("p")) {
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        for item in paragraph.descendants().filter(|node| node.is_element()) {
+            if item.ancestors().skip(1).take_while(|node| *node != paragraph)
+                .any(|node| node.has_tag_name("p") || node.has_tag_name("del"))
+            {
+                continue;
+            }
+            match item.tag_name().name() {
+                "t" => output.push_str(item.text().unwrap_or_default()),
+                "tab" => output.push('\t'),
+                "br" | "cr" => output.push('\n'),
+                _ => {}
+            }
+        }
+    }
+    Ok(output)
+}
+
 
 fn epub_book_path(url: &url::Url) -> io::Result<Option<String>> {
     if url.scheme() != "https" || url.host_str() != Some("epub.invalid") || url.port().is_some() {

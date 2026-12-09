@@ -500,7 +500,7 @@ mod tests {
         let command = ResultCommand::Undo;
         let bindings = shortcut_bindings::Bindings::default();
         assert_eq!(bindings.action_for_key(u16::from(b'Z'), Modifiers::CONTROL), Some(command.action()));
-        assert_eq!(command.label(), "Cofnij operację plikową");
+        assert_eq!(command.label(), "Cofnij");
         let mut marks = HashSet::new();
         let unavailable = file_undo::History::default().unavailable();
         for mode in [Mode::RecentFiles, Mode::DeferredFiles, Mode::WideSearchResults] {

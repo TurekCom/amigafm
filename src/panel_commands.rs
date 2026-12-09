@@ -139,7 +139,7 @@ pub(super) const RENAME: PanelCommand = PanelCommand {
 pub(super) const UNDO_FILE_OPERATION: PanelCommand = PanelCommand {
     menu_id: IDM_UNDO_FILE_OPERATION,
     action: PanelAction::UndoFileOperation,
-    name: "Cofnij operację plikową",
+    name: "Cofnij",
     key: b'Z' as u16,
     modifiers: Modifiers::CONTROL,
     shortcut: "Ctrl+Z",
@@ -155,7 +155,7 @@ pub(super) const PREVIEW: PanelCommand = PanelCommand {
 pub(super) const FILE_PREVIEW: PanelCommand = PanelCommand {
     menu_id: IDM_FILE_PREVIEW,
     action: PanelAction::FilePreview,
-    name: "Otwórz podgląd pliku",
+    name: "Podgląd",
     key: VK_F3,
     modifiers: Modifiers::NONE,
     shortcut: "F3",
@@ -411,10 +411,10 @@ pub(super) const FILTER: PanelCommand = PanelCommand {
 pub(super) const FAVORITES: PanelCommand = PanelCommand {
     menu_id: IDM_FAVORITES,
     action: PanelAction::Favorites,
-    name: "Otwórz ulubione",
-    key: b'D' as u16,
+    name: "Ulubione",
+    key: b'T' as u16,
     modifiers: Modifiers::CONTROL,
-    shortcut: "Ctrl+D",
+    shortcut: "Ctrl+T",
 };
 pub(super) const TOGGLE_FAVORITE: PanelCommand = PanelCommand {
     menu_id: IDM_TOGGLE_FAVORITE,
@@ -721,6 +721,7 @@ const MENU_COMMANDS: &[PanelCommand] = &[
 ];
 
 const PANEL_KEYS: &[(u16, Modifiers, PanelAction, &str)] = &[
+    (b'D' as u16, Modifiers::CONTROL, PanelAction::Favorites, "Ctrl+D"),
     (VK_F7, Modifiers::NONE, PanelAction::NewFolder, "F7"),
     (VK_F8, Modifiers::NONE, PanelAction::Delete, "F8"),
     (VK_F8, Modifiers::SHIFT, PanelAction::DeletePermanently, "Shift+F8"),

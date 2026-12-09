@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 const TYPING_INTERVAL: Duration = Duration::from_millis(900);
 pub(super) const FOCUS_DELAY_MS: u32 = 100;
 pub(super) const TIMER_START: usize = 403;
+pub(super) const PICKER_HELP: &str = "Na liście wpisz początek nazwy lub inicjały. Alt+S przechodzi do pola filtrowania.";
 
 #[derive(Default)]
 pub(super) struct NameJump {
@@ -141,6 +142,15 @@ impl NameJump {
         self.matched = found;
         found
     }
+}
+
+pub(super) fn name_and_initial_words(name: &str, file: bool) -> (&str, &str) {
+    let words = if file {
+        std::path::Path::new(name).file_stem().and_then(|stem| stem.to_str()).unwrap_or(name)
+    } else {
+        name
+    };
+    (name, words)
 }
 
 fn starts_with(mut chars: impl Iterator<Item = char>, query: &str) -> bool {

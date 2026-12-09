@@ -49,7 +49,7 @@ pub(super) struct MediaRequest {
     entry_path: PathBuf,
     file_path: PathBuf,
     logical_size: Option<u64>,
-    include_signature: bool,
+    manual: bool,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -87,7 +87,7 @@ impl AppState {
                 entry_path,
                 file_path,
                 logical_size,
-                include_signature: interrupt,
+                manual: interrupt,
                 cancelled: cancelled.clone(),
             };
             let dispatched = if audio {
@@ -123,7 +123,7 @@ impl AppState {
             entry_path: path.clone(),
             file_path: path,
             logical_size: None,
-            include_signature: false,
+            manual: false,
             cancelled: cancelled.clone(),
         };
         let show_hidden = self.view_options.show_hidden;
@@ -271,7 +271,7 @@ impl MediaRequest {
             return None;
         }
         let allocation = self.allocation_label();
-        let signature = self.include_signature && exe_details::is_executable(&self.file_path);
+        let signature = self.manual && exe_details::is_executable(&self.file_path);
         let content = if self.cancelled.load(Ordering::Relaxed) {
             None
         } else if !self.can_read_content() {
@@ -280,23 +280,19 @@ impl MediaRequest {
             Some(exe_details::inspect(&self.file_path, &self.cancelled))
         } else if media_window::is_text(&self.file_path) {
             fs::File::open(&self.file_path)
-                .ok()
-                .and_then(|file| count_text_chars(BufReader::new(file), &self.cancelled).ok())
-                .map(|count| {
-                    let unit = if count == 1 {
-                        "znak"
-                    } else if (2..=4).contains(&(count % 10)) && !(12..=14).contains(&(count % 100)) {
-                        "znaki"
-                    } else {
-                        "znaków"
-                    };
-                    format!("{count} {unit}.")
-                })
-        } else if is_image(&self.file_path) {
-            image_dimensions(&self.file_path)
-                .map(|(width, height)| format!("{width} na {height} pikseli."))
+                .and_then(|file| count_text(BufReader::new(file), &self.cancelled))
+                .ok().map(|counts| counts.label())
+        } else if self.manual {
+            match super::document_preview::Format::for_path(&self.file_path) {
+                Some(format @ (super::document_preview::Format::Word
+                    | super::document_preview::Format::Epub | super::document_preview::Format::Pdf)) => {
+                    Some(document_count_label(&self.file_path, format, &self.cancelled)
+                        .unwrap_or_else(|_| "Nie można odczytać całej treści do policzenia znaków i wyrazów.".into()))
+                }
+                _ => image_detail_label(&self.file_path),
+            }
         } else {
-            None
+            image_detail_label(&self.file_path)
         };
         self.finish(allocation.into_iter().chain(content))
     }
@@ -329,7 +325,7 @@ pub(super) fn inspect_list_path(path: PathBuf, cancelled: Arc<AtomicBool>, manua
     }
     let bytes = fs::metadata(&path).ok().filter(|metadata| metadata.is_file())?.len();
     let audio = is_media_extension(&path);
-    let request = MediaRequest { panel: 0, entry_path: path.clone(), file_path: path, logical_size: Some(bytes), include_signature: manual, cancelled: cancelled.clone() };
+    let request = MediaRequest { panel: 0, entry_path: path.clone(), file_path: path, logical_size: Some(bytes), manual: manual, cancelled: cancelled.clone() };
     let details = if audio { request.inspect(None) } else { request.inspect_non_audio() };
     let size = spoken_size(bytes);
     (!cancelled.load(Ordering::Acquire)).then(|| details.map_or_else(|| format!("{size}."), |details| format!("{size}. {details}")))
@@ -409,10 +405,79 @@ fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
     }
 }
 
-fn count_text_chars(mut reader: impl BufRead, canceled: &AtomicBool) -> io::Result<u64> {
+fn image_detail_label(path: &Path) -> Option<String> {
+    is_image(path).then(|| image_dimensions(path)).flatten()
+        .map(|(width, height)| format!("{width} na {height} pikseli."))
+}
+
+#[derive(Debug, Default)]
+struct TextCounts {
+    characters: u64,
+    words: u64,
+    word_in_progress: bool,
+}
+
+impl TextCounts {
+    fn push(&mut self, text: &str) {
+        for character in text.chars() {
+            self.characters += 1;
+            if character.is_whitespace() {
+                self.word_in_progress = false;
+            } else if character.is_alphanumeric() && !self.word_in_progress {
+                self.words += 1;
+                self.word_in_progress = true;
+            }
+        }
+    }
+
+    fn label(&self) -> String {
+        fn plural(count: u64, one: &str, few: &str, many: &str) -> String {
+            let unit = if count == 1 { one }
+                else if (2..=4).contains(&(count % 10)) && !(12..=14).contains(&(count % 100)) { few }
+                else { many };
+            format!("{count} {unit}")
+        }
+        format!("{} ze spacjami. {}.",
+            plural(self.characters, "znak", "znaki", "znaków"),
+            plural(self.words, "wyraz", "wyrazy", "wyrazów"))
+    }
+}
+
+fn document_count_label(path: &Path, format: super::document_preview::Format, canceled: &AtomicBool) -> io::Result<String> {
+    use super::{document_preview::{self, Format}, pdf_import};
+    let mut counts = TextCounts::default();
+    let mut qualifier = "";
+    match format {
+        Format::Word => counts.push(&document_preview::docx_body_text(fs::File::open(path)?)?),
+        Format::Epub => document_preview::visit_epub_text(fs::File::open(path)?, |text| {
+            if canceled.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            counts.word_in_progress = false;
+            counts.push(text);
+            Ok(())
+        })?,
+        Format::Pdf => {
+            let document = pdf_import::extract(path, canceled)?;
+            for page in document.text_pages() {
+                counts.word_in_progress = false;
+                counts.push(page.trim());
+            }
+            qualifier = if document.has_unreadable_pages() {
+                "W odczytanej części PDF. "
+            } else if document.uses_ocr() {
+                "Dane z rozpoznanego tekstu PDF. "
+            } else { "" };
+        }
+        _ => return Err(io::ErrorKind::Unsupported.into()),
+    }
+    Ok(format!("{qualifier}{}", counts.label()))
+}
+
+fn count_text(mut reader: impl BufRead, canceled: &AtomicBool) -> io::Result<TextCounts> {
     let mut decoder = encoding_rs::UTF_8.new_decoder();
     let mut buffer = [0; 8192];
-    let mut count = 0;
+    let mut counts = TextCounts::default();
     loop {
         if canceled.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::Interrupted.into());
@@ -421,13 +486,10 @@ fn count_text_chars(mut reader: impl BufRead, canceled: &AtomicBool) -> io::Resu
         let last = input.is_empty();
         let (result, read, written) =
             decoder.decode_to_utf8_without_replacement(input, &mut buffer, last);
-        count += buffer[..written]
-            .iter()
-            .filter(|byte| (**byte & 0xC0) != 0x80)
-            .count() as u64;
+        counts.push(std::str::from_utf8(&buffer[..written]).map_err(io::Error::other)?);
         reader.consume(read);
         match result {
-            encoding_rs::DecoderResult::InputEmpty if last => return Ok(count),
+            encoding_rs::DecoderResult::InputEmpty if last => return Ok(counts),
             encoding_rs::DecoderResult::Malformed(..) => {
                 return Err(io::ErrorKind::InvalidData.into());
             }
@@ -526,6 +588,9 @@ mod tests {
     #[test]
     fn text_character_count_supports_bom_and_split_multibyte_sequences() {
         let text = "Żółć 😀\r\n";
+        let result = count_text(BufReader::with_capacity(2, "Żółć, biało-czerwony i 3.".as_bytes()), &AtomicBool::new(false)).unwrap();
+        assert_eq!(result.words, 4);
+        assert!(result.label().ends_with("4 wyrazy."));
         let expected = text.chars().count() as u64;
         let cancel = AtomicBool::new(false);
         let utf8 = [b"\xEF\xBB\xBF".as_slice(), text.as_bytes()].concat();
@@ -533,10 +598,10 @@ mod tests {
             .into_iter()
             .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
             .collect();
-        assert_eq!(count_text_chars(BufReader::with_capacity(2, utf8.as_slice()), &cancel).unwrap(), expected);
-        assert_eq!(count_text_chars(BufReader::with_capacity(3, utf16.as_slice()), &cancel).unwrap(), expected);
-        assert_eq!(count_text_chars(&[0xC3][..], &cancel).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(count_text(BufReader::with_capacity(2, utf8.as_slice()), &cancel).unwrap().characters, expected);
+        assert_eq!(count_text(BufReader::with_capacity(3, utf16.as_slice()), &cancel).unwrap().characters, expected);
+        assert_eq!(count_text(&[0xC3][..], &cancel).unwrap_err().kind(), io::ErrorKind::InvalidData);
         cancel.store(true, Ordering::Relaxed);
-        assert_eq!(count_text_chars(text.as_bytes(), &cancel).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(count_text(text.as_bytes(), &cancel).unwrap_err().kind(), io::ErrorKind::Interrupted);
     }
 }

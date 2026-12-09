@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+use std::time::Instant;
 
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
@@ -23,6 +24,7 @@ use super::changed_files::WatchSession;
 use super::favorites::{Favorite, FavoriteAction, FavoriteKind, FavoriteView};
 use super::file_results::{ResultCommand, ResultPosition, ResultView};
 use super::indexed_recent::{self, IndexRequest, Snapshot};
+use super::name_jump::{self, NameJump};
 use super::quick_filters::{FilterSelection, Slots};
 use super::recent_files::{HISTORY_KEYS, HistoryAction};
 use super::search_pattern::{Pattern, Scope};
@@ -42,6 +44,7 @@ const FAVORITE_VIEW_ID: u16 = 3406;
 const LAST_FAVORITE_VIEW_ID: u16 = FAVORITE_VIEW_ID + FavoriteView::OPTIONS.len() as u16 - 1;
 const FILE_DETAILS_TIMER: usize = 1;
 const WATCH_SCAN_TIMER: usize = 2;
+const NAME_JUMP_TIMER: usize = 3;
 const FILE_DETAILS_READY: u32 = WM_APP + 21;
 const ACCESSIBLE_NAME_PROPERTIES: [windows::core::GUID; 2] = [PROPID_ACC_NAME, Name_Property_GUID];
 
@@ -366,6 +369,7 @@ struct Picker<'a> {
     details: Option<PendingDetails>,
     nvda: &'a NvdaController,
     visible: Vec<usize>,
+    name_jump: NameJump,
     query: HWND,
     list: HWND,
     accept: HWND,
@@ -439,6 +443,7 @@ pub(super) struct FavoritePosition {
 struct FavoriteList<'a> {
     bindings: &'a Bindings,
     favorites: &'a [Favorite],
+    names: &'a [String],
     position: &'a mut FavoritePosition,
     announce: bool,
 }
@@ -545,11 +550,12 @@ pub(super) unsafe fn show_favorites(
     nvda: &NvdaController,
     bindings: &Bindings,
     favorites: &[Favorite],
+    names: &[String],
     position: &mut FavoritePosition,
     announce: bool,
 ) -> Result<Option<Target>, String> {
     show_dialog(owner, Mode::Favorites(view), Cow::Borrowed(entries), preferred, nvda, PickerOptions {
-        favorite_list: Some(FavoriteList { bindings, favorites, position, announce }),
+        favorite_list: Some(FavoriteList { bindings, favorites, names, position, announce }),
         ..Default::default()
     })
 }
@@ -606,6 +612,7 @@ unsafe fn show_dialog<'a>(
         details: None,
         nvda,
         visible: Vec::new(),
+        name_jump: NameJump::default(),
         query: null_mut(),
         list: null_mut(),
         accept: null_mut(),
@@ -720,6 +727,14 @@ unsafe fn show_dialog<'a>(
         }
         if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
             && (message.hwnd == hwnd || IsChild(hwnd, message.hwnd) != 0)
+            && GetFocus() == state.list
+            && list_key_uses_selection(message.wParam as u16, panel_key_modifiers())
+        {
+            state.commit_name_jump(hwnd, false);
+            state.name_jump.reset();
+        }
+        if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+            && (message.hwnd == hwnd || IsChild(hwnd, message.hwnd) != 0)
             && state.handle_favorite_key(hwnd, &message, GetFocus())
         {
             continue;
@@ -731,6 +746,13 @@ unsafe fn show_dialog<'a>(
         {
             continue;
         }
+        if message.message == WM_SYSKEYDOWN && message.wParam == WPARAM::from(b'S')
+            && (message.hwnd == hwnd || IsChild(hwnd, message.hwnd) != 0)
+            && panel_key_modifiers() == Modifiers::ALT
+        {
+            SetFocus(state.query);
+            continue;
+        }
         if (message.hwnd == hwnd || IsChild(hwnd, message.hwnd) != 0)
             && mode.numbered()
             && GetFocus() == state.list
@@ -739,6 +761,8 @@ unsafe fn show_dialog<'a>(
             if message.lParam & (1 << 30) != 0 {
                 continue;
             }
+            state.name_jump.reset();
+            KillTimer(hwnd, NAME_JUMP_TIMER);
             if let Some(row) = state.visible.iter().position(|&entry| entry == index) {
                 SendMessageW(state.list, LB_SETCURSEL, row, 0);
                 state.nvda.speak(&state.label(index));
@@ -764,13 +788,18 @@ unsafe fn show_dialog<'a>(
                 VK_ESCAPE => break,
                 VK_F1 if matches!(mode, Mode::TransferDestinations { .. }) => {
                     state.nvda.speak(&format!(
-                        "Strzałki wybierają folder, Enter zatwierdza. {} Alt+S przechodzi do szukania.",
+                        "Strzałki wybierają folder, Enter zatwierdza. {} {}",
                         numbered_choices::instruction(state.entries.len(), state.require_enter),
+                        name_jump::PICKER_HELP,
                     ));
                     continue;
                 }
                 VK_F1 if let Some(help) = mode.selection_help() => {
-                    state.nvda.speak(help);
+                    state.nvda.speak(&format!("{help} {}", name_jump::PICKER_HELP));
+                    continue;
+                }
+                VK_F1 => {
+                    state.nvda.speak(name_jump::PICKER_HELP);
                     continue;
                 }
                 VK_LEFT if mode == Mode::OpenApplications && focus == state.list
@@ -842,15 +871,18 @@ unsafe fn show_dialog<'a>(
                 _ => {}
             }
         }
-        if mode.numbered()
-            && message.message == WM_CHAR
-            && message.hwnd == state.list
-            && char::from_u32(message.wParam as u32)
-                .is_some_and(|character| !character.is_control() && !character.is_ascii_digit())
+        if message.message == WM_CHAR && message.hwnd == state.list && GetFocus() == state.list
+            && let Some(ch) = char::from_u32(message.wParam as u32)
         {
-            SetFocus(state.query);
-            SendMessageW(state.query, WM_CHAR, message.wParam, message.lParam);
-            continue;
+            if ch.is_alphanumeric() && (!mode.numbered() || !ch.is_ascii_digit()) {
+                state.jump_by_name(hwnd, ch);
+                continue;
+            }
+            if mode.numbered() && !ch.is_control() && !ch.is_ascii_digit() {
+                SetFocus(state.query);
+                SendMessageW(state.query, WM_CHAR, message.wParam, message.lParam);
+                continue;
+            }
         }
         if mode.has_access_keys()
             && message.message == WM_SYSCHAR
@@ -935,6 +967,8 @@ impl Picker<'_> {
     }
 
     unsafe fn refresh_entries(&mut self, previous: Option<usize>) {
+        self.name_jump.reset();
+        KillTimer(GetParent(self.list), NAME_JUMP_TIMER);
         self.range_selection = None;
         let query = read_window_text(self.query);
         let expression = Pattern::filter_expression(&query, self.mode.pattern_scope());
@@ -983,6 +1017,50 @@ impl Picker<'_> {
             EnableWindow(self.accept, i32::from(!self.visible.is_empty()));
         }
         self.update_secondary_button();
+    }
+
+    unsafe fn jump_by_name(&mut self, hwnd: HWND, ch: char) {
+        let row = SendMessageW(self.list, LB_GETCURSEL, 0, 0) as usize;
+        let start = self.name_jump.pending_index().unwrap_or(row.min(self.visible.len().saturating_sub(1)));
+        let visible = &self.visible;
+        let entries = &self.entries;
+        let names = self.favorite_list.as_ref().map_or(&[][..], |list| list.names);
+        if let Some(found) = self.name_jump.advance(visible.len(), start, Instant::now(), ch, |row| {
+            visible.get(row).map(|&index| jump_entry_names(&entries[index], names))
+        }) {
+            self.name_jump.set_pending_index((found != row).then_some(found));
+        }
+        if self.name_jump.pending_index().is_none() {
+            KillTimer(hwnd, NAME_JUMP_TIMER);
+        } else if SetTimer(hwnd, NAME_JUMP_TIMER, name_jump::FOCUS_DELAY_MS, None) == 0 {
+            self.commit_name_jump(hwnd, true);
+        }
+    }
+
+    unsafe fn finish_name_jump(&mut self, hwnd: HWND) {
+        KillTimer(hwnd, NAME_JUMP_TIMER);
+        if GetFocus() != self.list {
+            self.name_jump.reset();
+            return;
+        }
+        let Some(remaining) = self.name_jump.focus_delay(Instant::now()) else { return; };
+        if !remaining.is_zero() && SetTimer(hwnd, NAME_JUMP_TIMER, remaining.as_millis().max(1) as u32, None) != 0 {
+            return;
+        }
+        self.commit_name_jump(hwnd, true);
+    }
+
+    unsafe fn commit_name_jump(&mut self, hwnd: HWND, announce: bool) {
+        let Some(row) = self.name_jump.take_pending_index() else { return; };
+        KillTimer(hwnd, NAME_JUMP_TIMER);
+        let Some(&entry) = self.visible.get(row) else { return; };
+        SendMessageW(self.list, LB_SETCURSEL, row, 0);
+        self.range_selection = None;
+        self.update_secondary_button();
+        if announce && GetForegroundWindow() != hwnd {
+            self.nvda.speak_non_interrupting(&self.label(entry));
+        }
+        self.schedule_details(hwnd);
     }
 
     unsafe fn selected_index(&self) -> Option<usize> {
@@ -1420,7 +1498,7 @@ impl Picker<'_> {
             }
             _ if help => {
                 if message.lParam & (1 << 30) == 0 {
-                    let mut help = self.mode.history_keys().to_owned();
+                    let mut help = format!("{} {}", self.mode.history_keys(), name_jump::PICKER_HELP);
                     if let (Some(view), Some(slots), Some(files)) = (self.result_view(), self.result_filters(), &self.files) {
                         let position = self.result_position();
                         let selected = position.files(self.mode, |index| self.result_file_path(index));
@@ -1509,7 +1587,10 @@ impl Picker<'_> {
         }
         if action == Some(PanelAction::ShortcutList) {
             if message.lParam & (1 << 30) != 0 { return true; }
-            let mut lines = vec!["Enter – przejdź do zaznaczonej pozycji. Escape – wróć do panelu.".to_owned()];
+            let mut lines = vec![
+                "Enter – przejdź do zaznaczonej pozycji. Escape – wróć do panelu.".to_owned(),
+                name_jump::PICKER_HELP.to_owned(),
+            ];
             let favorite = self.selected_index().and_then(|row| match self.entries[row].target {
                 Target::Favorite { index, .. } => list.favorites.get(index),
                 _ => None,
@@ -1657,6 +1738,36 @@ fn favorite_view_index(view: FavoriteView) -> usize {
         .iter()
         .position(|&option| option == view)
         .unwrap()
+}
+
+fn list_key_uses_selection(key: u16, modifiers: Modifiers) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        VK_BACK, VK_END, VK_F24, VK_HOME, VK_NEXT, VK_PRIOR, VK_SPACE,
+    };
+    key != VK_ESCAPE
+        && (matches!(key, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_HOME | VK_END
+            | VK_PRIOR | VK_NEXT | VK_RETURN | VK_DELETE | VK_SPACE | VK_TAB | VK_BACK)
+            || (VK_F1..=VK_F24).contains(&key)
+            || (modifiers.control && !modifiers.alt)
+            || (modifiers.alt && super::left_alt_only()))
+}
+
+fn jump_entry_names<'a>(entry: &'a Entry, favorites: &'a [String]) -> (&'a str, &'a str) {
+    if let Target::Drive(letter) = &entry.target
+        && let Ok(letter) = std::str::from_utf8(std::slice::from_ref(letter))
+    {
+        return (letter, letter);
+    }
+    let file = matches!(entry.target, Target::Favorite { kind: FavoriteKind::File, .. })
+        || entry.target.file_index().is_some()
+        || matches!(entry.target, Target::WebDavCopy { .. });
+    let name = match entry.target {
+        Target::Favorite { index, .. } => favorites.get(index).map(String::as_str)
+            .or(entry.search_name.as_deref()).unwrap_or(&entry.label),
+        _ if file => entry.search_name.as_deref().unwrap_or(&entry.label),
+        _ => &entry.label,
+    };
+    name_jump::name_and_initial_words(name, file)
 }
 
 fn matching_entries(entries: &[Entry], query: &str, mode: Mode) -> Vec<usize> {
@@ -1869,6 +1980,10 @@ unsafe extern "system" fn window_proc(
                 state.start_details(hwnd, false);
                 return 0;
             }
+            WM_TIMER if wparam == NAME_JUMP_TIMER => {
+                state.finish_name_jump(hwnd);
+                return 0;
+            }
             WM_TIMER if wparam == WATCH_SCAN_TIMER => {
                 state.poll_watch_scan(hwnd);
                 return 0;
@@ -1890,7 +2005,14 @@ unsafe extern "system" fn window_proc(
                         state.refresh()
                     }
                     (RESULT_ID, code) if code == LBN_DBLCLK as u16 => state.choose(None),
+                    (RESULT_ID, code) if code == LBN_KILLFOCUS as u16 => {
+                        state.name_jump.reset();
+                        KillTimer(hwnd, NAME_JUMP_TIMER);
+                        KillTimer(hwnd, FILE_DETAILS_TIMER);
+                    }
                     (RESULT_ID, code) if code == LBN_SELCHANGE as u16 || code == LBN_SETFOCUS as u16 => {
+                        state.name_jump.reset();
+                        KillTimer(hwnd, NAME_JUMP_TIMER);
                         state.range_selection = None;
                         state.update_secondary_button();
                         state.schedule_details(hwnd);
@@ -1911,6 +2033,29 @@ unsafe extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn favorite_and_destination_jumps_use_names_instead_of_annotations_or_paths() {
+        let favorite = Entry {
+            target: Target::Favorite { index: 0, kind: FavoriteKind::File, action: None },
+            label: "Robocze materiały.md, folder Projekty, 1".into(),
+            search_name: Some("Robocze materiały.md".into()),
+        };
+        let destination = Entry {
+            target: Target::Choice(0),
+            label: "Rozliczenia".into(),
+            search_name: Some(r"D:\Dokumenty\Rozliczenia".into()),
+        };
+        let folder = Entry {
+            target: Target::Favorite { index: 1, kind: FavoriteKind::Folder, action: None },
+            label: "Rejestr.2026, 2".into(),
+            search_name: Some("Rejestr.2026".into()),
+        };
+        assert_eq!(jump_entry_names(&favorite, &[]), ("Robocze materiały.md", "Robocze materiały"));
+        assert_eq!(jump_entry_names(&favorite, &["Mój plik roboczy".into()]), ("Mój plik roboczy", "Mój plik roboczy"));
+        assert_eq!(jump_entry_names(&destination, &[]), ("Rozliczenia", "Rozliczenia"));
+        assert_eq!(jump_entry_names(&folder, &[]), ("Rejestr.2026", "Rejestr.2026"));
+    }
 
     #[test]
     fn file_patterns_can_match_the_entire_name_or_the_displayed_folder() {

@@ -832,7 +832,7 @@ impl AppState {
             let selection = match favorite.kind {
                 FavoriteKind::Folder => {
                     remote.path = favorite.path.clone();
-                    self.open_favorite_folder(panel_index, PanelLocation::Remote(remote), name);
+                    self.open_named_location(panel_index, PanelLocation::Remote(remote), name);
                     return;
                 }
                 FavoriteKind::File if open_file => {
@@ -868,7 +868,7 @@ impl AppState {
         }
         let (directory, leaf) = match favorite.kind {
             FavoriteKind::Folder => {
-                self.open_favorite_folder(
+                self.open_named_location(
                     panel_index, PanelLocation::Filesystem(favorite.path.clone()), name,
                 );
                 return;
@@ -899,6 +899,7 @@ impl AppState {
             let list: Vec<_> = favorites.entries().collect();
             let descriptions = self.favorite_descriptions(&list.iter().collect::<Vec<_>>());
             let entries = favorites.picker_entries(&list, &descriptions, &self.settings.keyboard_shortcuts);
+            let names: Vec<_> = list.iter().map(|favorite| favorites.label(favorite)).collect();
             let preferred = last_managed
                 .as_ref()
                 .and_then(|favorite| list.iter().position(|entry| entry == favorite))
@@ -915,6 +916,7 @@ impl AppState {
                 &self.nvda,
                 &self.settings.keyboard_shortcuts,
                 &list,
+                &names,
                 &mut position,
                 self.view_options.announce_extra_actions,
             ) {
