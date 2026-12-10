@@ -156,7 +156,7 @@ Pobierz najnowszy plik `AmigaFM-Setup-*.exe` z sekcji Releases i uruchom instala
 
 ## Skróty klawiaturowe
 
-- `Tab`: przełącza panel.
+- `Tab` lub `Shift+Tab` przełącza fokus między listami plików. Nazwa pola filtra jest odczytywana przy wejściu do niego przez `Ctrl+K`.
 - `Enter`: otwiera plik, katalog, archiwum lub zasób.
 - `Backspace`: katalog nadrzędny.
 - `Space`: zaznacza lub odznacza bieżący element.

@@ -156,17 +156,12 @@ impl AppState {
         &mut self,
         panel_index: usize,
     ) -> Result<(), String> {
-        let label = if panel_index == 0 {
-            "Filtruj lewy panel"
-        } else {
-            "Filtruj prawy panel"
-        };
         let panel = &mut self.panels[panel_index];
         let instance = GetModuleHandleW(null());
         panel.filter_label_hwnd = CreateWindowExW(
             0,
             wide("STATIC").as_ptr(),
-            wide(label).as_ptr(),
+            wide("").as_ptr(),
             WS_CHILD,
             0,
             0,
@@ -219,12 +214,12 @@ impl AppState {
         let shown = panel.filter.field_visible();
         let preset = panel.filter.preset_label.as_deref().filter(|_| !panel.filter.editing());
         let show_edit = shown && preset.is_none();
-        ShowWindow(panel.filter_label_hwnd, if shown { SW_SHOWNOACTIVATE } else { SW_HIDE });
-        ShowWindow(panel.filter_hwnd, if show_edit { SW_SHOWNOACTIVATE } else { SW_HIDE });
         if shown {
             let panel_name = if panel_index == 0 { "lewy panel" } else { "prawy panel" };
             let label = preset.map_or_else(|| format!("Filtruj {panel_name}"), |name| format!("Filtr, {panel_name} — {name}"));
             SetWindowTextW(panel.filter_label_hwnd, wide(&label).as_ptr());
+            ShowWindow(panel.filter_label_hwnd, SW_SHOWNOACTIVATE);
+            ShowWindow(panel.filter_hwnd, if show_edit { SW_SHOWNOACTIVATE } else { SW_HIDE });
             MoveWindow(
                 panel.filter_label_hwnd,
                 left,
@@ -240,6 +235,11 @@ impl AppState {
                 FILTER_LABEL_HEIGHT + 5
             }
         } else {
+            ShowWindow(panel.filter_hwnd, SW_HIDE);
+            ShowWindow(panel.filter_label_hwnd, SW_HIDE);
+            if windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(panel.filter_label_hwnd) != 0 {
+                SetWindowTextW(panel.filter_label_hwnd, wide("").as_ptr());
+            }
             0
         }
     }
@@ -509,6 +509,36 @@ mod tests {
         entry.kind = EntryKind::File;
         entry.path = Some(PathBuf::from(name));
         entry
+    }
+
+    #[test]
+    fn native_panel_and_filter_keep_separate_accessibility_labels() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, GetWindow, GetWindowTextLengthW};
+
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        unsafe {
+            let parent = CreateWindowExW(
+                0, wide("STATIC").as_ptr(), null(), 0, 0, 0, 800, 600,
+                null_mut(), null_mut(), GetModuleHandleW(null()), null(),
+            );
+            assert!(!parent.is_null());
+            app.hwnd = parent;
+            app.create_controls().unwrap();
+            for index in 0..2 {
+                let panel = &app.panels[index];
+                assert_eq!(GetWindow(panel.list_hwnd, GW_HWNDPREV), panel.label_hwnd);
+                assert_eq!(GetWindow(panel.filter_hwnd, GW_HWNDPREV), panel.filter_label_hwnd);
+                let filter_label = panel.filter_label_hwnd;
+                assert_eq!(GetWindowTextLengthW(filter_label), 0);
+                app.panels[index].filter.previous_query = Some((String::new(), None));
+                app.layout();
+                assert!(GetWindowTextLengthW(filter_label) > 0);
+                app.panels[index].filter.previous_query = None;
+                app.layout();
+                assert_eq!(GetWindowTextLengthW(filter_label), 0);
+            }
+            DestroyWindow(parent);
+        }
     }
 
     #[test]

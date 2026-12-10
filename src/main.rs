@@ -4681,11 +4681,13 @@ impl AppState {
     }
 
     unsafe fn create_controls(&mut self) -> Result<(), String> {
-        self.panels[0].label_hwnd = create_static(self.hwnd, IDC_LEFT_LABEL)?;
+        // Native accessibility obtains a list's name from its preceding label.
+        // Keep the filter label next to the edit control and the location next to the list.
         self.create_filter_controls(0)?;
+        self.panels[0].label_hwnd = create_static(self.hwnd, IDC_LEFT_LABEL)?;
         self.panels[0].list_hwnd = create_listbox(self.hwnd, IDC_LEFT_LIST)?;
-        self.panels[1].label_hwnd = create_static(self.hwnd, IDC_RIGHT_LABEL)?;
         self.create_filter_controls(1)?;
+        self.panels[1].label_hwnd = create_static(self.hwnd, IDC_RIGHT_LABEL)?;
         self.panels[1].list_hwnd = create_listbox(self.hwnd, IDC_RIGHT_LIST)?;
         self.status_hwnd = create_static(self.hwnd, IDC_STATUS)?;
 

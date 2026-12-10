@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Tab i Shift+Tab przełączają listy plików z własnymi etykietami. Pole „Filtruj” ma osobną etykietę dostępną podczas filtrowania.
+
 - W konflikcie nazw „Wykonaj dla wszystkich” pozwala zastosować decyzję do kolejnych zgodnych konfliktów bieżącego transferu. Pomijanie konfliktów zachowuje działanie dla nowych plików.
 
 - Alt+F5 pozostawia fokus w panelu źródłowym. Przy zapisaniu archiwum w innym folderze zachowuje wskazany plik i odświeża widoczny folder docelowy.
