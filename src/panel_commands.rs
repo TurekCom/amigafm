@@ -12,6 +12,7 @@ use super::{
 };
 use super::{IDM_CLOUD_LINKS, IDM_COPY_PATH, IDM_OPTIONS, IDM_REVEAL_IN_EXPLORER, IDM_SYSTEM_CONTEXT, IDM_WINDOWS_SHARE};
 use super::{IDM_COPY_TO_FOLDER, IDM_MOVE_TO_FOLDER, IDM_PASTE_TO_FOLDER};
+use super::{IDM_CREATE_ARCHIVE, IDM_EXTRACT_TO_OTHER_PANEL};
 use super::{IDM_EXTEND_SELECTION_DOWN, IDM_EXTEND_SELECTION_UP};
 use super::{IDM_FILE_DATES, IDM_FILE_DETAILS, IDM_GO_TO_DOCUMENTS, IDM_GO_TO_DOWNLOADS, IDM_GO_TO_PROFILE};
 use super::{IDM_CONFIGURE_CLOUD_FOLDERS, IDM_GO_TO_GOOGLE_DRIVE, IDM_GO_TO_ICLOUD_DRIVE, IDM_GO_TO_ONEDRIVE};
@@ -21,7 +22,7 @@ use super::{IDM_DEFER_FILES, IDM_DEFERRED_FILES};
 use super::{IDM_NEXT_SAME_EXTENSION, IDM_PREVIOUS_SAME_EXTENSION, IDM_UNDO_FILE_OPERATION, SortBy};
 use super::{IDM_BACKGROUND_AUDIO_FIRST, IDM_CONVERT_DOCUMENT, IDM_QUICK_FILTERS, IDM_CLEAR_PANEL_FILTER, IDM_READ_CONTAINING_FOLDER};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    VK_APPS, VK_BACK, VK_DELETE, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F10,
+    VK_APPS, VK_BACK, VK_DELETE, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10,
     VK_F11, VK_F12, VK_HOME, VK_LEFT, VK_NEXT, VK_OEM_COMMA, VK_PRIOR, VK_RETURN, VK_RIGHT,
     VK_DOWN, VK_SPACE, VK_TAB, VK_UP,
 };
@@ -659,6 +660,24 @@ pub(super) const CLEAR_PANEL_FILTER: PanelCommand = PanelCommand {
     shortcut: "Alt+Shift+0",
 };
 
+pub(super) const CREATE_ARCHIVE: PanelCommand = PanelCommand {
+    menu_id: IDM_CREATE_ARCHIVE,
+    action: PanelAction::CreateArchive,
+    name: "Utwórz archiwum lub obraz dysku",
+    key: VK_F5,
+    modifiers: Modifiers::ALT,
+    shortcut: "Alt+F5",
+};
+
+pub(super) const EXTRACT_ARCHIVE: PanelCommand = PanelCommand {
+    menu_id: IDM_EXTRACT_TO_OTHER_PANEL,
+    action: PanelAction::ExtractArchive,
+    name: "Wypakuj do drugiego panelu",
+    key: VK_F9,
+    modifiers: Modifiers::ALT,
+    shortcut: "Alt+F9",
+};
+
 const MENU_COMMANDS: &[PanelCommand] = &[
     UNDO_FILE_OPERATION,
     OPEN_SELECTED,
@@ -687,6 +706,8 @@ const MENU_COMMANDS: &[PanelCommand] = &[
     MOVE_TO_FOLDER,
     COPY,
     MOVE,
+    CREATE_ARCHIVE,
+    EXTRACT_ARCHIVE,
     NEW_FOLDER,
     DELETE,
     DELETE_PERMANENTLY,

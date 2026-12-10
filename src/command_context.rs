@@ -17,8 +17,6 @@ pub(super) const WINDOWS_OPEN_WITH_IN_PROGRESS: &str = "Trwa systemowy wybór ap
 pub(super) const ARCHIVE_MENU_COMMANDS: &[(u16, &str, &str)] = &[
     (IDM_EXTRACT_HERE, "Wypakuj tutaj", "Wypakuj archiwum lub wskazane pozycje obok pliku archiwum."),
     (IDM_EXTRACT_TO_FOLDER, "Wypakuj do katalogu z nazwą archiwum", "Wypakuj archiwum lub wskazane pozycje do folderu o nazwie archiwum."),
-    (IDM_EXTRACT_TO_OTHER_PANEL, "Wypakuj do drugiego panelu", "Wypakuj archiwum lub zaznaczone pozycje z archiwum do lokalnego folderu drugiego panelu."),
-    (IDM_CREATE_ARCHIVE, "Utwórz archiwum lub obraz dysku", "Spakuj wybrane pliki lub foldery. W oknie wybierz format, nazwę i kompresję."),
 ];
 const LOCAL_FILE_COMMANDS: &[(u16, &str, &str)] = &[
     (IDM_WEBDAV_COPIES, remote_edit::COPIES_LABEL, remote_edit::COPIES_HELP),
@@ -316,6 +314,8 @@ impl AppState {
             }) => "Oblicz liczbę plików i podfolderów oraz ich łączny rozmiar",
             PanelAction::FileDetails => "Odczytaj rozmiar i parametry pliku, na przykład wymiary, liczbę znaków ze spacjami i wyrazów w dokumentach, parametry audio lub podpis lokalnego EXE. Miejsce na dysku jest podawane, gdy jego odczytana wartość jest inna",
             PanelAction::FileDates => "Odczytaj daty modyfikacji i utworzenia wskazanego pliku lub folderu, gdy są dostępne",
+            PanelAction::CreateArchive => "Spakuj wybrane pliki lub foldery. W oknie wybierz format, nazwę i kompresję",
+            PanelAction::ExtractArchive => "Wypakuj archiwum lub zaznaczone pozycje z archiwum do lokalnego folderu drugiego panelu",
         }
     }
 
@@ -340,6 +340,8 @@ impl AppState {
                 | PanelAction::CopyToCloud(_)
                 | PanelAction::MoveToCloud(_)
                 | PanelAction::MoveToFolder
+                | PanelAction::CreateArchive
+                | PanelAction::ExtractArchive
                 | PanelAction::ClipboardCopy
                 | PanelAction::ClipboardCut
                 | PanelAction::Delete
@@ -359,6 +361,19 @@ impl AppState {
             return Some(panel_filter::HIDDEN_MARKS_MESSAGE);
         }
         match action {
+            PanelAction::CreateArchive if !matches!(panel.location, PanelLocation::Filesystem(_)) || !targets() => {
+                Some("Wskaż lokalne pliki lub foldery do spakowania")
+            }
+            PanelAction::ExtractArchive if other.current_dir().is_none() => {
+                Some("Drugi panel musi wskazywać lokalny folder")
+            }
+            PanelAction::ExtractArchive if !self.archive_extract_destination(panel_index, ExtractMode::OtherPanel)
+                .is_ok_and(|folder| self.archive_extract_jobs(panel_index, ExtractMode::OtherPanel, &folder).is_ok_and(|jobs| !jobs.is_empty())) => {
+                Some("Wskaż lokalne archiwum lub pozycje wewnątrz archiwum")
+            }
+            PanelAction::CreateArchive | PanelAction::ExtractArchive if seven_zip_executable().is_err() => {
+                Some("Polecenie wymaga 7-Zip")
+            }
             PanelAction::FileDetails if !entry.is_some_and(|entry| {
                 entry.kind == EntryKind::File || file_details::can_inspect_folder(entry, &panel.location)
             }) => {
@@ -666,12 +681,8 @@ impl AppState {
             IDM_INVERT_MARKS => available(PanelAction::InvertMarks),
             IDM_MARK_NAME => available(PanelAction::MarkByName),
             IDM_MARK_EXTENSION => available(PanelAction::MarkByExtension),
-            IDM_EXTRACT_HERE | IDM_EXTRACT_TO_FOLDER | IDM_EXTRACT_TO_OTHER_PANEL => {
-                let mode = match id {
-                    IDM_EXTRACT_HERE => ExtractMode::Here,
-                    IDM_EXTRACT_TO_FOLDER => ExtractMode::NamedFolder,
-                    _ => ExtractMode::OtherPanel,
-                };
+            IDM_EXTRACT_HERE | IDM_EXTRACT_TO_FOLDER => {
+                let mode = if id == IDM_EXTRACT_HERE { ExtractMode::Here } else { ExtractMode::NamedFolder };
                 seven_zip_executable().is_ok()
                     && self
                         .archive_extract_destination(panel_index, mode)
@@ -680,11 +691,6 @@ impl AppState {
                             self.archive_extract_jobs(panel_index, mode, &path)
                                 .is_ok_and(|jobs| !jobs.is_empty())
                         })
-            }
-            IDM_CREATE_ARCHIVE => {
-                seven_zip_executable().is_ok()
-                    && panel.current_dir().is_some()
-                    && self.current_targets(panel_index).is_ok()
             }
             IDM_CHECKSUM_CREATE => {
                 panel.current_dir().is_some() && self.current_targets(panel_index).is_ok()
@@ -2104,6 +2110,8 @@ mod tests {
 
     #[test]
     fn archive_commands_use_the_same_names_and_availability_in_menu_help_and_palette() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F5, VK_F9};
+
         let directory = unique_temp_file_path("AmigaFmTests", "archive-commands").unwrap();
         let archive = directory.join("Archiwum.zip");
         fs::create_dir(&directory).unwrap();
@@ -2133,6 +2141,21 @@ mod tests {
             assert_eq!(app.local_file_command_help(0, id).map(|entry| entry.label),
                 available.then(|| format!("{name} – {description}")));
             assert!(app.local_file_command_help(1, id).is_none());
+        }
+        for (command, key) in [(panel_commands::CREATE_ARCHIVE, VK_F5), (panel_commands::EXTRACT_ARCHIVE, VK_F9)] {
+            let action = command.action;
+            let target = Target::Menu(command.menu_id);
+            let label = KeyChord::new(key, Modifiers::ALT).label().unwrap();
+            let description = app.description_for_panel(0, action);
+            assert_eq!(PanelAction::from_wparam(action.as_wparam()), Some(action));
+            assert_eq!(app.shortcut_action(key, Modifiers::ALT), Some(action));
+            assert_eq!(app.menu_command_available(0, command.menu_id), available);
+            assert!(!app.menu_command_available(1, command.menu_id));
+            assert_eq!(entries.iter().find(|entry| entry.target == target).map(|entry| entry.label.clone()),
+                available.then(|| format!("{} – {label}", command.name)));
+            assert!(app.shortcut_help_entries(0).any(|entry| entry.target == Target::Panel(action)
+                && entry.label == format!("{label} – {description}")) == available);
+            assert_eq!(app.palette_description(0, target), Some(description));
         }
         fs::remove_file(archive).unwrap();
         fs::remove_dir(directory).unwrap();

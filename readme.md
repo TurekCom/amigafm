@@ -86,6 +86,9 @@ Instalator zawiera aplikację, `nvdaControllerClient.dll` oraz dostępne bibliot
 
 ### Archiwa i wypakowywanie
 
+- `Alt+F5` – spakuj wskazane pliki lub foldery. W oknie wybierz nazwę, format i kompresję.
+- `Alt+F9` – wypakuj wskazane archiwum lub pozycje z otwartego archiwum do lokalnego folderu drugiego panelu. Program podaje źródło i cel przed potwierdzeniem.
+
 `F7` – utwórz pusty folder w bieżącym miejscu w zapisywalnym archiwum ZIP, 7z, TAR lub WIM. Wpisz nazwę i zatwierdź Enterem. Przy zajętej nazwie Amiga podaje przyczynę i zachowuje archiwum. Escape zamyka okno nazwy lub przerywa przygotowanie aktualizacji. Po zapisie lista wskazuje nowy folder.
 
 - `F2` – zmień nazwę pliku lub folderu w zapisywalnym ZIP, 7z, TAR albo WIM. Amiga przenosi wpisy wewnątrz folderu pod nową ścieżkę. Zajęta nazwa zatrzymuje zmianę.

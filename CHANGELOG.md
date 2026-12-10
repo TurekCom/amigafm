@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Alt+F5 otwiera okno pakowania. Alt+F9 wypakowuje do drugiego panelu po potwierdzeniu z nazwą źródła i ścieżką celu. Oba przypisania można zmienić w Ustawieniach.
+
 - Menu Plik i menu kontekstowe grupują kopiowanie i przenoszenie obok wyboru folderu i transferów do chmur. „Cofnij”, „Podgląd” i „Ulubione” mają krótkie nazwy. Ctrl+T i Ctrl+D otwierają Ulubione. Ctrl+Shift+V wybiera cel dla plików ze schowka lub dla przenoszonego wskazania, gdy schowek nie zawiera plików.
 - Menu Google Drive uwzględnia wirtualne dyski klienta Google. Alt+Shift+L bezpośrednio wywołuje jednoznaczne polecenie kopiowania łącza klienta chmury, w tym „Kopiuj link do schowka” w Google Drive i „Kopiuj łącze do Dropbox”. Gdy trzeba wybrać polecenie, pojawia się menu. Skróty przejścia do chmur odczytują nazwę dostawcy i pierwszą pozycję.
 - Strzałka w lewo podaje znaki ze spacjami i wyrazy w tekście, DOCX, EPUB oraz w tekście odczytanym z PDF.

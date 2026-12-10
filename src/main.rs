@@ -2587,6 +2587,8 @@ enum PanelAction {
     SelectFirst,
     SelectLast,
     SelectPage(bool),
+    CreateArchive,
+    ExtractArchive,
     PreviousSameExtension,
     NextSameExtension,
     BackgroundAudio(u8),
@@ -2743,6 +2745,8 @@ impl PanelAction {
             143 => Some(Self::CloudLinks),
             144..=145 => Some(Self::ExtendSelection(value == 145)),
             146..=147 => Some(Self::SelectPage(value == 147)),
+            148 => Some(Self::CreateArchive),
+            149 => Some(Self::ExtractArchive),
             _ => None,
         }
     }
@@ -2836,6 +2840,8 @@ impl PanelAction {
             Self::CloudLinks => 143,
             Self::ExtendSelection(forward) => 144 + forward as WPARAM,
             Self::SelectPage(forward) => 146 + forward as WPARAM,
+            Self::CreateArchive => 148,
+            Self::ExtractArchive => 149,
         }
     }
 }
@@ -5254,6 +5260,8 @@ impl AppState {
             PanelAction::Rename => self.rename_selected(panel_index),
             PanelAction::Copy => self.copy_or_move_selected(panel_index, false),
             PanelAction::Move => self.copy_or_move_selected(panel_index, true),
+            PanelAction::CreateArchive => self.create_archive_from_selection(panel_index),
+            PanelAction::ExtractArchive => self.extract_selected_archive_items(panel_index, ExtractMode::OtherPanel),
             PanelAction::NewFolder => self.create_folder(panel_index),
             PanelAction::Delete => self.recycle_selection(panel_index),
             PanelAction::DeletePermanently => self.delete_selected(panel_index),
@@ -8399,10 +8407,12 @@ impl AppState {
             format!("Rozmiar: {}", format_bytes(counts.bytes)),
         ];
         let accepted = if matches!(mode, ExtractMode::OtherPanel) {
-            let targets = jobs.iter().flat_map(|job| job.items.iter().cloned()).collect::<Vec<_>>();
+            let sources: Vec<_> = jobs.iter().flat_map(|job| {
+                if job.items.is_empty() { std::slice::from_ref(&job.archive_path) } else { job.items.as_slice() }
+            }).cloned().collect();
             show_transfer_prompt(
                 self.hwnd,
-                &transfer_confirmation(false, &targets, &destination.display().to_string()),
+                &format!("Wypakuj {} do {}", confirmation_items(&sources), destination.display()),
                 lines,
                 Some(&self.nvda),
             )
@@ -10225,10 +10235,6 @@ impl AppState {
             IDM_EXTRACT_TO_FOLDER => {
                 self.extract_selected_archive_items(self.active_panel, ExtractMode::NamedFolder)
             }
-            IDM_EXTRACT_TO_OTHER_PANEL => {
-                self.extract_selected_archive_items(self.active_panel, ExtractMode::OtherPanel)
-            }
-            IDM_CREATE_ARCHIVE => self.create_archive_from_selection(self.active_panel),
             IDM_JOIN_SPLIT_ARCHIVE => self.join_split_archive_from_selection(self.active_panel),
             IDM_CHECKSUM_CREATE => self.create_checksum_for_selection(self.active_panel),
             IDM_CHECKSUM_VERIFY => self.verify_checksum_for_selection(self.active_panel),
@@ -15423,6 +15429,8 @@ unsafe fn append_file_menu_core(
     for &(id, name, _) in command_context::ARCHIVE_MENU_COMMANDS {
         AppendMenuW(menu, MF_STRING, usize::from(id), wide(name).as_ptr());
     }
+    append_panel_command(menu, &panel_commands::EXTRACT_ARCHIVE, shortcuts);
+    append_panel_command(menu, &panel_commands::CREATE_ARCHIVE, shortcuts);
     AppendMenuW(
         menu,
         MF_STRING,
