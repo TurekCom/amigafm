@@ -1628,6 +1628,7 @@ impl Picker<'_> {
                 "Enter – przejdź do zaznaczonej pozycji. Escape – wróć do panelu.".to_owned(),
                 name_jump::PICKER_HELP.to_owned(),
             ];
+            lines.extend(self.mode.selection_help().map(str::to_owned));
             let favorite = self.selected_index().and_then(|row| match self.entries[row].target {
                 Target::Favorite { index, .. } => list.favorites.get(index),
                 _ => None,
