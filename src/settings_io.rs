@@ -1,9 +1,87 @@
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::path::Path;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+const MAX_PROFILE_SIZE: u64 = 8 * 1024 * 1024;
+
+pub(super) fn recovery_path(profile: &Path) -> PathBuf {
+    profile.with_file_name("settings.last-good.json")
+}
+
+pub(super) fn restore_path(profile: &Path) -> PathBuf {
+    profile.with_file_name("settings.restore.json")
+}
+
+pub(super) fn read_profile(path: &Path) -> io::Result<serde_json::Value> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(MAX_PROFILE_SIZE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PROFILE_SIZE {
+        return Err(io::Error::other("Plik ustawień jest zbyt duży"));
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let document: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|_| io::Error::other("Nieprawidłowy plik ustawień Amiga FM"))?;
+    if !document.as_object().is_some_and(|fields| {
+        ["view_options", "favorite_directories", "left_panel_location", "keyboard_shortcuts_version"]
+            .iter().any(|key| fields.contains_key(*key))
+    }) {
+        return Err(io::Error::other("Wybierz kopię konfiguracji Amiga FM"));
+    }
+    Ok(document)
+}
+
+pub(super) fn restore_legacy_fields(
+    current: &mut serde_json::Value,
+    backup: &serde_json::Value,
+) -> bool {
+    let (Some(current), Some(backup)) = (current.as_object_mut(), backup.as_object()) else { return false; };
+    if current.contains_key("keyboard_shortcuts_version") || !backup.contains_key("keyboard_shortcuts_version") {
+        return false;
+    }
+    let original = current.clone();
+    for (key, value) in backup {
+        current.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+    if let Some(view) = current.get_mut("view_options").and_then(serde_json::Value::as_object_mut)
+        && let Some(previous) = backup.get("view_options").and_then(serde_json::Value::as_object)
+    {
+        for (key, value) in previous {
+            view.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    // An older version can remove an ordinary favorite. Keep its change when recovering shortcuts.
+    if !original.contains_key("favorite_options") {
+        let paths = ["favorite_directories", "favorite_files"].into_iter()
+            .flat_map(|key| current.get(key).and_then(serde_json::Value::as_array).into_iter().flatten())
+            .cloned().collect::<Vec<_>>();
+        if let Some(options) = current.get_mut("favorite_options").and_then(serde_json::Value::as_object_mut) {
+            for slot in options.iter_mut()
+                .filter(|(key, _)| matches!(key.as_str(), "shortcuts" | "extra_shortcuts"))
+                .filter_map(|(_, value)| value.as_array_mut()).flatten()
+            {
+                if let Some(path) = slot.get("path")
+                    && slot.get("profile_id").is_none()
+                    && !paths.contains(path)
+                {
+                    *slot = serde_json::Value::Null;
+                }
+            }
+        }
+    }
+    *current != original
+}
+
+pub(super) fn apply_staged_restore(profile: &Path) -> io::Result<()> {
+    let staged = restore_path(profile);
+    match fs::read(profile) {
+        Ok(current) => write_settings(&profile.with_file_name("settings.before-restore.json"), &current)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    fs::rename(staged, profile)
+}
 
 pub(super) fn write_settings(path: &Path, contents: &[u8]) -> io::Result<()> {
     let parent = path
@@ -38,6 +116,49 @@ pub(super) fn write_settings(path: &Path, contents: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_write_restores_missing_shortcuts_and_preserves_explicit_choices() {
+        use serde_json::json;
+        let backup = json!({
+            "keyboard_shortcuts_version": 2, "keyboard_shortcuts": {"16": [{"key": 119}]},
+            "favorite_directories": ["C:/zachowany", "C:/usuniety"],
+            "favorite_options": {"shortcuts": [{"path": "C:/zachowany"}, {"path": "C:/usuniety"}]},
+            "view_options": {"show_size": false, "announce_extra_actions": false}
+        });
+        let mut current = json!({"favorite_directories": ["C:/zachowany"], "view_options": {"show_size": true}});
+        assert!(restore_legacy_fields(&mut current, &backup));
+        assert_eq!(current["keyboard_shortcuts"]["16"][0]["key"], 119);
+        assert_eq!(current["favorite_options"]["shortcuts"][0]["path"], "C:/zachowany");
+        assert!(current["favorite_options"]["shortcuts"][1].is_null());
+        assert_eq!(current["view_options"], json!({"show_size": true, "announce_extra_actions": false}));
+
+        let mut cleared = json!({"keyboard_shortcuts_version": 2, "favorite_options": {"shortcuts": []}});
+        assert!(!restore_legacy_fields(&mut cleared, &backup));
+        assert_eq!(cleared["favorite_options"]["shortcuts"], json!([]));
+    }
+
+    #[test]
+    fn staged_restore_keeps_the_previous_profile_and_rejects_unrelated_json() {
+        let sequence = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!("amigafm-restore-{}-{sequence}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let profile = directory.join("settings.json");
+        let staged = restore_path(&profile);
+        let previous = directory.join("settings.before-restore.json");
+        write_settings(&profile, br#"{"favorite_directories":["C:/Przed"]}"#).unwrap();
+        write_settings(&staged, br#"{"unrelated":1}"#).unwrap();
+        assert!(read_profile(&staged).is_err());
+        write_settings(&staged, b"\xef\xbb\xbf{\"favorite_directories\":[]}").unwrap();
+        assert!(read_profile(&staged).is_ok());
+        apply_staged_restore(&profile).unwrap();
+        assert_eq!(read_profile(&profile).unwrap()["favorite_directories"], serde_json::json!([]));
+        assert_eq!(read_profile(&previous).unwrap()["favorite_directories"][0], "C:/Przed");
+        assert!(!staged.exists());
+        fs::remove_file(previous).unwrap();
+        fs::remove_file(profile).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
 
     #[test]
     fn replacement_and_failed_rename_leave_no_partial_settings_file() {

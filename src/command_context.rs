@@ -14,6 +14,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const LEFT_ARROW: KeyChord = KeyChord::new(VK_LEFT, Modifiers::NONE);
 const RIGHT_ARROW: KeyChord = KeyChord::new(VK_RIGHT, Modifiers::NONE);
 pub(super) const WINDOWS_OPEN_WITH_IN_PROGRESS: &str = "Trwa systemowy wybór aplikacji";
+const SETTINGS_FILE_COMMANDS: &[(u16, &str, &str)] = &[
+    (IDM_EXPORT_SETTINGS, "Zapisz kopię ustawień…", "Zapisz aktualną konfigurację, w tym skróty i Ulubione, do wybranego pliku JSON"),
+    (IDM_IMPORT_SETTINGS, "Wczytaj kopię ustawień…", "Wybierz zapisaną konfigurację. Amiga FM wczyta ją po ponownym uruchomieniu"),
+];
+
+pub(super) fn settings_file_command(id: u16) -> Option<(&'static str, &'static str)> {
+    SETTINGS_FILE_COMMANDS.iter().find(|row| row.0 == id).map(|row| (row.1, row.2))
+}
 pub(super) const ARCHIVE_MENU_COMMANDS: &[(u16, &str, &str)] = &[
     (IDM_EXTRACT_HERE, "Wypakuj tutaj", "Wypakuj archiwum lub wskazane pozycje obok pliku archiwum."),
     (IDM_EXTRACT_TO_FOLDER, "Wypakuj do katalogu z nazwą archiwum", "Wypakuj archiwum lub wskazane pozycje do folderu o nazwie archiwum."),
@@ -914,7 +922,7 @@ impl AppState {
                     });
                 }
             }
-            entries.extend(LOCAL_FILE_COMMANDS.iter().chain(ARCHIVE_MENU_COMMANDS).chain(wide_search::MENU_COMMANDS).filter_map(|&(id, _, _)| {
+            entries.extend(LOCAL_FILE_COMMANDS.iter().chain(ARCHIVE_MENU_COMMANDS).chain(wide_search::MENU_COMMANDS).chain(SETTINGS_FILE_COMMANDS).filter_map(|&(id, _, _)| {
                 self.local_file_command_help(panel_index, id)
             }));
             for line in NATIVE_HELP {
@@ -973,7 +981,7 @@ impl AppState {
 
     fn palette_description(&self, panel_index: usize, target: Target) -> Option<&'static str> {
         if let Target::Menu(id) = target
-            && let Some(&(_, _, description)) = LOCAL_FILE_COMMANDS.iter().chain(ARCHIVE_MENU_COMMANDS).chain(wide_search::MENU_COMMANDS).find(|entry| entry.0 == id)
+            && let Some(&(_, _, description)) = LOCAL_FILE_COMMANDS.iter().chain(ARCHIVE_MENU_COMMANDS).chain(wide_search::MENU_COMMANDS).chain(SETTINGS_FILE_COMMANDS).find(|entry| entry.0 == id)
         {
             return self
                 .menu_command_available(panel_index, id)
@@ -988,7 +996,7 @@ impl AppState {
     }
 
     fn local_file_command_help(&self, panel_index: usize, id: u16) -> Option<Entry> {
-        let &(_, name, _) = LOCAL_FILE_COMMANDS.iter().chain(ARCHIVE_MENU_COMMANDS).chain(wide_search::MENU_COMMANDS).find(|entry| entry.0 == id)?;
+        let &(_, name, _) = LOCAL_FILE_COMMANDS.iter().chain(ARCHIVE_MENU_COMMANDS).chain(wide_search::MENU_COMMANDS).chain(SETTINGS_FILE_COMMANDS).find(|entry| entry.0 == id)?;
         let description = self.palette_description(panel_index, Target::Menu(id))?;
         Some(Entry {
             search_name: None,

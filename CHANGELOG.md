@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Dodano zapis i wczytanie kopii ustawień JSON oraz ochronę skrótów i Ulubionych po ponownym zapisie przez starszą wersję. F11 wyjaśnia, skąd pochodzą aktualizacje.
+
+## Unreleased
+
 ## 0.3.0
 
 - Lista lokalizacji pokazuje partycje dysków, także ukryte i bez przypisanej litery. Partycje otwierają się w panelu. Tab i Shift+Tab przełączają panele bez utraty pozycji i zaznaczenia.

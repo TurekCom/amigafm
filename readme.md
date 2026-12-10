@@ -474,6 +474,12 @@ Wykaz przechowuje do 200 wpisów dla maksymalnie 8 folderów. Przy bardzo dużym
 
 ## Aktualizacja Amiga FM
 
+`F11` sprawdza oficjalne wydania repozytorium TurekCom/amigafm w zakładce Releases. Po opublikowaniu nowszej wersji z instalatorem i manifestem Amiga FM zaproponuje aktualizację. Zmiany w gałęzi, tagi bez pakietu i pull requesty są dostępne w kodzie repozytorium.
+
+Menu **Opcje** i paleta `Ctrl+Shift+K` zawierają polecenia **Zapisz kopię ustawień…** i **Wczytaj kopię ustawień…**. Kopia JSON obejmuje Ulubione, skróty i pozostałe ustawienia. Wczytanie następuje po ponownym uruchomieniu, a poprzednia konfiguracja zostaje w `settings.before-restore.json`. Poświadczenia chronione przez Windows można odczytać na tym samym koncie Windows.
+
+Przy zwykłym zapisie Amiga FM zachowuje ostatnią działającą kopię w `settings.last-good.json`. Po powrocie ze starszej wersji uzupełnia z niej ustawienia, których starszy program nie zapisał. Aktualne wartości i celowo usunięte przypisania pozostają zachowane.
+
 `F11` lub polecenie „Sprawdź aktualizację Amiga FM” w Pomocy rozpoczyna sprawdzanie w tle. Dla nowszej wersji okno pokazuje obie wersje i opis zmian. „Pobierz aktualizację” otwiera okno postępu z możliwością anulowania. Po zgodności rozmiaru i sumy SHA-256 wybierz „Uruchom instalator”. Przed uruchomieniem Amiga FM ponownie sprawdzi pakiet i zapisze kopię bieżących ustawień w `%APPDATA%\AmigaFmNative\settings.before-update.json`. Amiga FM zamknie swoje okno po uruchomieniu instalatora. Kreator na końcu oferuje ponowne otwarcie programu. W razie błędu zapisu kopii lub odmowy uruchomienia instalatora można ponowić próbę z pobranego pliku.
 
 Przy otwartych kopiach WebDAV okno przypomina o zapisaniu i zamknięciu dokumentów w edytorach. Podczas synchronizacji wybierz „Ponów uruchomienie” po jej zakończeniu. Amiga FM zachowa pobrany pakiet. Zmiany zapisane lokalnie zostają w kopii roboczej. Otwarcie oryginału na serwerze po aktualizacji wznawia synchronizację.
