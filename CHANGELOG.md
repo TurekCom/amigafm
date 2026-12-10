@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.3.0
+
+- Lista lokalizacji pokazuje partycje dysków, także ukryte i bez przypisanej litery. Partycje otwierają się w panelu. Tab i Shift+Tab przełączają panele bez utraty pozycji i zaznaczenia.
+- Czytnik ext4 poprawnie otwiera katalogi indeksowane z sumami kontrolnymi. Na zgodnych, niezamontowanych woluminach ext4 może dodawać nowe pliki i katalogi bez sterownika. Nie nadpisuje ani nie usuwa danych.
+- Instalator na Windows x64 oferuje opcjonalny Ext4Windows z WinFsp. Po zamontowaniu zgodnego woluminu do zapisu można korzystać ze zwykłych operacji w Amiga FM.
+
+## 0.2.0 - 2026-12-10
+
 - Alt+F5 otwiera okno pakowania. Alt+F9 wypakowuje do drugiego panelu po potwierdzeniu z nazwą źródła i ścieżką celu. Oba przypisania można zmienić w Ustawieniach.
 
 - Menu Plik i menu kontekstowe grupują kopiowanie i przenoszenie obok wyboru folderu i transferów do chmur. „Cofnij”, „Podgląd” i „Ulubione” mają krótkie nazwy. Ctrl+T i Ctrl+D otwierają Ulubione. Ctrl+Shift+V wybiera cel dla plików ze schowka lub dla przenoszonego wskazania, gdy schowek nie zawiera plików.

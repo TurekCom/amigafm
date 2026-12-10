@@ -1,15 +1,11 @@
-# Amiga FM 0.1.3
+# Amiga FM 0.3.0
 
-## Co się zmieniło
-
-- **Sortowanie.** W menu Widok wybierz nazwę, datę utworzenia, datę modyfikacji, typ albo rozmiar, a następnie „Rosnąco” lub „Malejąco”. Opcja „Wyświetlaj katalogi na początku listy plików” działa niezależnie od kierunku. Program zapamiętuje oba wybory.
-- **Duże katalogi i wyszukiwanie.** Zmiana sortowania nie wymaga ponownego pobrania gotowej listy. Wyszukiwanie sprawdza nazwę przed wczytaniem szczegółów pliku i przerywa pracę po wyjściu z wyników.
-- **Klawiatura i terminal.** Lewy `Alt` lub `F10` otwiera menu główne. `Shift+F10` lub `Ctrl+M` otwiera tylko menu kontekstowe. „Otwórz w terminalu” uruchamia PowerShell dla lokalnego katalogu lub udziału Windows, a dla SFTP sesję SSH, jeśli serwer udostępnia powłokę.
-- **Podgląd multimediów.** Przy włączonym `F3` zmiana pliku zatrzymuje też proces potomny odtwarzacza. Po przejściu na plik niemultimedialny odtwarzanie milknie.
-- **Transfery i NVDA.** Postęp jest aktualizowany podczas przesyłania danych. Przy kopiowaniu między serwerami pobranie i wysłanie to dwie połowy tej samej operacji. NVDA zgłasza pełne procenty, a po zakończeniu odczytuje wynik albo błąd bez czekania na zaległe komunikaty.
+- **Partycje dysków, także ukryte.** Wybierz partycję z listy lokalizacji lub przez `Alt+F1` / `Alt+F2`. Pliki pojawiają się w wybranym panelu. `Tab` i `Shift+Tab` przenoszą fokus między panelami bez zmiany katalogu ani utraty zaznaczenia.
+- **Obsługa ext4.** Czytnik otwiera też katalogi indeksowane z sumami kontrolnymi. `Ctrl+C` kopiuje ze wskazania lub zaznaczenia. Na zgodnej, niezamontowanej partycji ext4 `Ctrl+V` i `F7` mogą dodawać nowe elementy bez sterownika. Tryb jest testowy, wymaga potwierdzenia i nie nadpisuje ani nie usuwa istniejących danych.
+- **Opcjonalny Ext4Windows z WinFsp (Windows x64).** Zaznacz go w instalatorze, jeśli chcesz montować ext4 jako dysk Windows. Po zamontowaniu do zapisu wybierz przydzieloną literę w Amiga FM. To umożliwia również zmianę nazw, przenoszenie i usuwanie plików. Amiga FM nie montuje partycji automatycznie.
 
 ## Instalacja
 
-Pobierz i uruchom **AmigaFM-Setup-0.1.3.exe** (Windows 10 lub nowszy, 64-bit). Nie odinstalowuj poprzedniej wersji: instalator aktualizuje ją w miejscu, zachowuje ustawienia użytkownika i tworzy skróty na pulpicie oraz w menu Start. Windows może poprosić o zgodę administratora.
+Uruchom **AmigaFM-Setup-0.3.0.exe**. Instalator domyślnie aktualizuje Amiga FM w Program Files, zachowuje ustawienia i tworzy skróty w menu Start oraz na pulpicie. Nie trzeba odinstalowywać poprzedniej wersji.
 
-NVDA jest opcjonalny. Do obsługi archiwów potrzebny jest osobno zainstalowany 7-Zip, a do terminala SFTP klient OpenSSH.
+Opcja sterownika jest domyślnie odznaczona. Po jej wybraniu instalator sprawdza sumę SHA-256 pakietu Ext4Windows przed uruchomieniem. **Przed zapisem na partycji Linuksa zrób kopię zapasową i całkowicie wyłącz Linuksa, bez hibernacji.**

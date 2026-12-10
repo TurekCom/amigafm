@@ -95,6 +95,7 @@ pub(super) enum Target {
     SearchLibraryItem { index: usize, action: HistoryAction },
 }
 
+
 impl Target {
     fn file_index(self) -> Option<usize> {
         match self {
@@ -139,6 +140,7 @@ pub(super) enum Mode {
     QuickFilterAssignment,
     WebDavCopies,
     Drives(usize),
+    Partitions,
     CloudFolders(super::cloud_folders::Provider),
     CloudDestination { provider: super::cloud_folders::Provider, move_mode: bool },
     CloudFolderSettings,
@@ -183,6 +185,7 @@ impl Mode {
             Self::WebDavCopies => crate::remote_edit::COPIES_LABEL,
             Self::Drives(0) => "Wybierz dysk lewego panelu",
             Self::Drives(_) => "Wybierz dysk prawego panelu",
+            Self::Partitions => crate::partitions::TITLE,
             Self::CloudFolders(provider) => provider.name(),
             Self::CloudDestination { provider, move_mode } => {
                 if move_mode { provider.move_name() } else { provider.copy_name() }
@@ -218,6 +221,7 @@ impl Mode {
             Self::QuickFilters | Self::FileResultFilters { .. } | Self::QuickFilterDigits | Self::QuickFilterAssignment => "Szukaj filtru lub przypisania",
             Self::WebDavCopies => "Szukaj kopii roboczej",
             Self::Drives(_) => "Szukaj dysku",
+            Self::Partitions => "Filtruj listę",
             Self::CloudFolders(_) | Self::CloudDestination { .. } => "Szukaj folderu chmury",
             Self::CloudFolderSettings => "Szukaj nazwy chmury",
             Self::OpenApplications
@@ -233,6 +237,7 @@ impl Mode {
         match self {
             Self::Favorites(_) => "Przejdź do",
             Self::FavoriteAssignments => "&Wybierz",
+            Self::Partitions => "&Wybierz",
             Self::OpenApplications => "&Otwórz",
             Self::AddApplication => "&Dodaj",
             Self::ChooseEditor | Self::ChooseQuickApplication => "&Otwórz i zapamiętaj",
@@ -424,6 +429,7 @@ impl Drop for PendingDetails {
 
 #[derive(Default)]
 struct PickerOptions<'a> {
+    title: Option<&'a str>,
     palette_search: Option<Vec<PaletteSearch>>,
     favorite_list: Option<FavoriteList<'a>>,
     quiet_history: bool,
@@ -469,6 +475,15 @@ pub(super) unsafe fn show_at(
     nvda: &NvdaController,
 ) -> Result<Option<Target>, String> {
     show_history_at(owner, mode, entries, preferred, nvda, true)
+}
+
+pub(super) unsafe fn partition_choice(owner: HWND, title: &str, labels: &[String], preferred: usize, nvda: &NvdaController) -> Result<Option<usize>, String> {
+    let entries = labels.iter().enumerate().map(|(index, label)| Entry {
+        target: Target::Choice(index), label: label.clone(), search_name: None,
+    }).collect();
+    let result = show_dialog(owner, Mode::Partitions, Cow::Owned(entries), Some(Target::Choice(preferred)), nvda,
+        PickerOptions { title: Some(title), ..Default::default() })?;
+    Ok(match result { Some(Target::Choice(i)) => Some(i), _ => None })
 }
 
 pub(super) unsafe fn show_history_at(
@@ -626,7 +641,7 @@ unsafe fn show_dialog<'a>(
     let hwnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
         wide(CLASS).as_ptr(),
-        wide(mode.title()).as_ptr(),
+        wide(options.title.unwrap_or_else(|| mode.title())).as_ptr(),
         WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -2033,6 +2048,7 @@ unsafe extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
 
     #[test]
     fn favorite_and_destination_jumps_use_names_instead_of_annotations_or_paths() {

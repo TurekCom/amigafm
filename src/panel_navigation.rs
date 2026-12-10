@@ -185,13 +185,14 @@ impl AppState {
 
     pub(super) unsafe fn show_drive_picker(&mut self, panel_index: usize) {
         let drives = GetLogicalDrives();
-        let entries: Vec<_> = drive_letters(drives)
+        let mut entries: Vec<_> = drive_letters(drives)
             .map(|letter| Entry {
                 search_name: None,
                 target: Target::Drive(letter),
                 label: format!("Dysk {}", char::from(letter)),
             })
             .collect();
+        entries.push(Entry { search_name: None, target: Target::Choice(0), label: crate::partitions::TITLE.into() });
         let preferred = self.panels[panel_index]
             .current_dir()
             .and_then(|path| {
@@ -211,6 +212,7 @@ impl AppState {
             preferred,
             &self.nvda,
         ) {
+            Ok(Some(Target::Choice(0))) => self.show_partitions(panel_index),
             Ok(Some(Target::Drive(letter))) => {
                 self.open_local_location(
                     panel_index,

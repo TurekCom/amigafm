@@ -1,7 +1,8 @@
 param(
     [string]$Version,
     [string]$Configuration = "release",
-    [string]$DisplayName = "Amiga FM"
+    [string]$DisplayName = "Amiga FM",
+    [string]$TargetDirectory = "target"
 )
 
 $ErrorActionPreference = "Stop"
@@ -32,9 +33,11 @@ try {
     if ($Version -and $Version -ne $package.version) { throw "Expected package version $($package.version), got $Version" }
     $Version = $package.version
     $env:AMIGAFM_BUILD_LABEL = $DisplayName
-    cargo build --release --locked --target-dir target
+    $targetPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDirectory)
+    cargo build --release --locked --target-dir $targetPath
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
-    & $iscc "/DMyAppVersion=$Version" "/DMyAppDisplayName=$DisplayName" "installer\amigafm.iss"
+    $binaryPath = Join-Path $targetPath "release"
+    & $iscc "/DMyAppVersion=$Version" "/DMyAppDisplayName=$DisplayName" "/DMyBinaryDir=$binaryPath" "installer\amigafm.iss"
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
     $installer = Join-Path $repoRoot "installer\output\AmigaFM-Setup-$Version.exe"
     if (-not (Test-Path $installer)) {

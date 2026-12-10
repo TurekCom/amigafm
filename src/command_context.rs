@@ -332,6 +332,28 @@ impl AppState {
         let has_rows = || panel.visible_entries().any(|entry| entry.is_markable());
         let writable = writable_directory(&panel.location);
         let archive = matches!(panel.location, PanelLocation::Archive(_));
+        if action == PanelAction::Copy && matches!(other.location, PanelLocation::Partition(_))
+            && matches!(panel.location, PanelLocation::Filesystem(_)) {
+            if !other.partition_writable() { return Some("Partycja docelowa jest tylko do odczytu"); }
+            return (!targets()).then_some("Wybierz plik lub katalog do skopiowania");
+        }
+        if matches!(panel.location, PanelLocation::Partition(_)) {
+            match action {
+                PanelAction::ExitSearch => return None,
+                PanelAction::NewFolder | PanelAction::ClipboardPaste =>
+                    return (!panel.partition_writable()).then_some("Ten katalog jest tylko do odczytu lub trwa ładowanie"),
+                PanelAction::Copy | PanelAction::ClipboardCopy => {
+                    if panel.only_hidden_marks() { return Some(panel_filter::HIDDEN_MARKS_MESSAGE); }
+                    if panel.marked.is_empty() && !has_item() { return Some("Wybierz plik lub katalog"); }
+                    return (action == PanelAction::Copy && !writable_directory(&other.location) && !other.partition_writable())
+                        .then_some("Drugi panel musi wskazywać dostępny cel");
+                }
+                PanelAction::ClipboardCut | PanelAction::Delete | PanelAction::DeletePermanently
+                | PanelAction::Rename | PanelAction::Move =>
+                    return Some("Do tej operacji otwórz literę dysku zamontowaną przez sterownik"),
+                _ => {}
+            }
+        }
         if matches!(
             action,
             PanelAction::Copy

@@ -84,6 +84,20 @@ Po otwarciu menu poleceń chmury lub łączy NVDA odczytuje pierwszą dostępną
 
 Instalator zawiera aplikację, `nvdaControllerClient.dll` oraz dostępne biblioteki `bass*.dll`. 7-Zip nie jest dołączony do instalatora.
 
+### Partycje bez litery i systemy uniksowe
+
+Na liście lokalizacji lub po `Alt+F1` / `Alt+F2` wybierz **Partycje dysków, także ukryte**. W oknie wyboru wskaż partycję i naciśnij Enter. Jej pliki pojawią się w wybranym panelu głównego okna. **Tab** zmienia panel bez opuszczania katalogu ani gubienia zaznaczeń. Przyciski „Wybierz” i „Zamknij” należą tylko do okna wyboru. „Dane Linuksa” oznacza typ partycji, a nie rozpoznany system plików.
+
+- **Odczyt i zapis przez sterownik**: Enter otwiera wolumin danych w wybranym panelu. Kopiowanie, przenoszenie, tworzenie i usuwanie działają tak samo jak na innym lokalnym dysku, z uprawnieniami nadanymi przez Windows i sterownik.
+- **Przeglądanie bez sterownika**: panel pokazuje format, bieżącą ścieżkę i tryb dostępu. Obsługiwane rodziny to m.in. ext2/3/4, HFS+/HFSX, APFS i UFS1/UFS2; dostępność zależy od cech woluminu. Ustaw fokus **na** pliku lub folderze, naciśnij `Ctrl+C`, a potem `Ctrl+V` w Windows lub drugim panelu. `F5` kopiuje do drugiego panelu. Spacja zaznacza lub odznacza; `Ctrl+A` zaznacza wszystkie pliki i katalogi. Jeśli niczego nie zaznaczono, skrót działa na pozycji z fokusem. Escape i Backspace wracają poziom wyżej. Kopiowanie nie podąża za dowiązaniami.
+- **Pełne operacje na ext4 w Windows x64**: zaznacz opcję **Zainstaluj bezpłatny Ext4Windows z WinFsp** w instalatorze Amiga FM. Pakiet [Ext4Windows 1.3.0](https://github.com/Mateuscruz19/Ext4Windows/releases/tag/v1.3.0) jest sprawdzany przez SHA-256. Jeśli oryginalny instalator leży obok instalatora Amiga FM, nie potrzeba internetu; w przeciwnym razie plik zostanie pobrany od dostawcy. Na liście partycji wybierz **Sterownik ext4 w Windows**, otwórz Ext4Windows i wskaż właściwą partycję. Domyślnie używaj odczytu. Do zapisu najpierw wykonaj kopię danych i całkowicie wyłącz Linuksa (bez hibernacji). Po zamontowaniu wybierz **przydzieloną literę** na liście dysków w Amiga FM. Możesz wtedy również zmieniać nazwy, przenosić i usuwać pliki. Przed restartem lub odłączeniem dysku odmontuj go w Ext4Windows. Amiga FM nie montuje automatycznie pierwszej znalezionej partycji, nie wyłącza zabezpieczeń Windows i nie usuwa wspólnego WinFsp przy odinstalowaniu. Przy wykryciu zewnętrznego sterownika wyłącza niezależny zapis surowy.
+- **Dodawanie bez sterownika na ext4 (testowe)**: wejdź do katalogu docelowego. `Ctrl+V` wkleja kopie plików i folderów ze schowka; `F7` tworzy nowy katalog. Po sprawdzeniu celu wybierz **Zapisz**. Program nie nadpisuje istniejących nazw i nie usuwa źródeł. Operacja jest najpierw przygotowywana w pliku tymczasowym na Windows i odczytywana niezależnym czytnikiem; konflikt lub anulowanie na tym etapie nie zmienia partycji. Po rozpoczęciu zatwierdzania nie odłączaj dysku. Dziennik tymczasowy jednej operacji może mieć do 4 GiB; przy większym transferze użyj sterownika. Nowe elementy mają właściciela i grupę katalogu docelowego oraz prywatne uprawnienia (pliki `0600`, katalogi `0700`).
+- Ten tryb zapisu wymaga uprawnień administratora, całkowicie wyłączonego Linuksa (bez hibernacji), niezamontowanej partycji danych GPT i wyłącznej blokady Windows. Przygotuj kopię zapasową. Obsługiwane są czyste ext4 z blokami 4 KiB, wewnętrznym dziennikiem, sumami metadanych i obsługiwanymi flagami. Brak blokady, żądanie odtworzenia dziennika, szyfrowanie lub nieobsługiwana cecha uniemożliwiają zapis. Amiga FM nie wymusza odmontowania ani nie naprawia systemu plików.
+- **EFI i odzyskiwanie**: dostęp wyłącznie przez czytnik, bez zapisu. Partycje zarezerwowane, wymiany i rozpoznane kontenery bez samodzielnego systemu plików są opisane, ale nie można do nich wejść.
+- **WSL**: ostatnia pozycja pozwala przejść do plików już uruchomionej dystrybucji. Obowiązują uprawnienia jej użytkownika i tryb zamontowania systemu plików. Nie daje to automatycznie dostępu do osobnej partycji Linuksa na dysku startowym Windows.
+
+Do zmiany istniejących plików, przenoszenia lub usuwania na ext4 oraz do zapisu na pozostałych formatach potrzebny jest zgodny sterownik lub dostęp przez system, w którym wolumin jest zamontowany do zapisu. **Nie formatuj partycji**, jeżeli Windows uzna ją za nierozpoznaną. [Ograniczenia podłączania dysków do WSL](https://learn.microsoft.com/windows/wsl/wsl2-mount-disk).
+
 ### Archiwa i wypakowywanie
 
 - `Alt+F5` – spakuj wskazane pliki lub foldery. W oknie wybierz nazwę, format i kompresję.
@@ -496,5 +510,7 @@ Instalator i manifest `AmigaFM-update.json` powstaną w `installer\output`. Ofic
 Biblioteki BASS pochodzą z Un4seen Developments. BASS jest darmowy do użytku niekomercyjnego; dystrybucja komercyjna wymaga właściwej licencji BASS. Szczegóły są w `THIRD_PARTY_BASS.md`.
 
 Obsługa archiwów korzysta z zewnętrznego programu 7-Zip dostępnego w systemie użytkownika lub w folderze narzędzi Amiga FM.
+
+Wbudowana obsługa partycji korzysta z bibliotek [inodex](https://docs.rs/inodex/0.1.5/inodex/), [ext4-view](https://docs.rs/ext4-view/1.0.0/ext4_view/) i [rust-fs-ext4](https://docs.rs/rust-fs-ext4/0.8.0/fs_ext4/). Informacje licencyjne: `LICENSE-inodex.txt`.
 
 Podgląd multimediów korzysta z biblioteki BASS ładowanej dynamicznie w czasie działania programu. Dla formatów video niedostępnych w BASS może zostać użyty zewnętrzny `ffplay` albo `mpv`.

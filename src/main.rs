@@ -35,6 +35,13 @@ mod panel_commands;
 mod panel_filter;
 mod quick_filters;
 mod panel_navigation;
+mod partition_browser;
+mod ext4_overlay;
+mod partition_write;
+#[cfg(test)]
+mod partition_vhd_tests;
+mod partition_reader;
+mod partitions;
 mod range_selection;
 mod panel_sort;
 mod pdf_export;
@@ -462,6 +469,7 @@ impl Default for ViewOptions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PanelLocation {
     Filesystem(PathBuf),
+    Partition(partition_browser::Location),
     Remote(RemoteLocation),
     Archive(ArchiveLocation),
     Drives,
@@ -483,6 +491,7 @@ enum EntryKind {
     SearchEmpty,
     EmptyFolder,
     GoToDrives,
+    Partitions,
     NetworkResource,
     FavoritesRoot,
     Parent,
@@ -498,6 +507,7 @@ struct PanelEntry {
     path: Option<PathBuf>,
     link_target: Option<PathBuf>,
     network_resource: Option<NetworkResource>,
+    partition_row: Option<Arc<partition_browser::Row>>,
     kind: EntryKind,
     size_bytes: Option<u64>,
     type_label: Option<String>,
@@ -1420,7 +1430,7 @@ impl PersistedNetworkResource {
 impl PersistedPanelLocation {
     fn from_runtime(location: &PanelLocation) -> io::Result<Self> {
         match location {
-            PanelLocation::Drives => Ok(Self::Drives),
+            PanelLocation::Drives | PanelLocation::Partition(_) => Ok(Self::Drives),
             PanelLocation::NetworkResources => Ok(Self::NetworkResources),
             PanelLocation::FavoriteDirectories => Ok(Self::FavoriteDirectories),
             PanelLocation::FavoriteFiles => Ok(Self::FavoriteFiles),
@@ -1826,6 +1836,7 @@ impl PanelEntry {
             path: None,
             link_target: None,
             network_resource: None,
+            partition_row: None,
             kind: EntryKind::Loading,
             size_bytes: None,
             type_label: None,
@@ -1840,6 +1851,7 @@ impl PanelEntry {
             path: None,
             link_target: None,
             network_resource: None,
+            partition_row: None,
             kind: EntryKind::SearchLoading,
             size_bytes: None,
             type_label: None,
@@ -1854,6 +1866,7 @@ impl PanelEntry {
             path: None,
             link_target: None,
             network_resource: None,
+            partition_row: None,
             kind: EntryKind::SearchEmpty,
             size_bytes: None,
             type_label: None,
@@ -1872,6 +1885,7 @@ impl PanelEntry {
             path: None,
             link_target: None,
             network_resource: None,
+            partition_row: None,
             kind: EntryKind::GoToDrives,
             size_bytes: None,
             type_label: None,
@@ -1886,6 +1900,7 @@ impl PanelEntry {
             path: None,
             link_target: None,
             network_resource: None,
+            partition_row: None,
             kind: EntryKind::FavoritesRoot,
             size_bytes: None,
             type_label: Some("ulubione pliki".to_string()),
@@ -1900,6 +1915,7 @@ impl PanelEntry {
             path: Some(path),
             link_target: None,
             network_resource: None,
+            partition_row: None,
             kind: EntryKind::Parent,
             size_bytes: None,
             type_label: None,
@@ -1914,6 +1930,7 @@ impl PanelEntry {
             path: Some(path),
             link_target: None,
             network_resource: None,
+            partition_row: None,
             kind: EntryKind::Drive,
             size_bytes: None,
             type_label: Some("dysk".to_string()),
@@ -1928,6 +1945,7 @@ impl PanelEntry {
             path: None,
             link_target: None,
             network_resource: None,
+            partition_row: None,
             kind: EntryKind::NetworkPlaceholder,
             size_bytes: None,
             type_label: Some("zasób sieciowy".to_string()),
@@ -1954,6 +1972,7 @@ impl PanelEntry {
             path: Some(file.path().to_path_buf()),
             link_target,
             network_resource: None,
+            partition_row: None,
             kind,
             size_bytes: (kind == EntryKind::File).then_some(metadata.size),
             type_label: if metadata.is_symlink() {
@@ -2009,6 +2028,7 @@ impl PanelEntry {
             path: Some(path),
             link_target,
             network_resource: None,
+            partition_row: None,
             kind,
             size_bytes: (kind == EntryKind::File).then_some(metadata.len()),
             type_label: if shortcut {
@@ -2040,6 +2060,7 @@ impl PanelEntry {
             path: None,
             link_target: None,
             network_resource: Some(resource.clone()),
+            partition_row: None,
             kind: EntryKind::NetworkResource,
             size_bytes: None,
             type_label: Some(resource.protocol.inferred_type_label().to_string()),
@@ -2049,7 +2070,11 @@ impl PanelEntry {
     }
 
     fn is_markable(&self) -> bool {
-        matches!(self.kind, EntryKind::Directory | EntryKind::File)
+        matches!(self.kind, EntryKind::Directory | EntryKind::File) && self.partition_row.as_ref().is_none_or(|r| r.markable())
+    }
+
+    fn mark_key(&self) -> Option<&PathBuf> {
+        self.partition_row.as_ref().map(|r| &r.mark).or(self.path.as_ref())
     }
 
     fn is_operable(&self) -> bool {
@@ -2122,7 +2147,7 @@ impl PanelEntry {
             EntryKind::SearchLoading => "trwa wyszukiwanie".to_string(),
             EntryKind::SearchEmpty => "brak wyników".to_string(),
             EntryKind::EmptyFolder => self.name.clone(),
-            EntryKind::GoToDrives | EntryKind::FavoritesRoot => self.name.clone(),
+            EntryKind::GoToDrives | EntryKind::FavoritesRoot | EntryKind::Partitions => self.name.clone(),
             EntryKind::NetworkResource => self
                 .network_resource
                 .as_ref()
@@ -2160,7 +2185,7 @@ impl PanelEntry {
             EntryKind::SearchLoading => "[SZUK] Trwa wyszukiwanie".to_string(),
             EntryKind::SearchEmpty => "[BRAK] Brak wyników".to_string(),
             EntryKind::EmptyFolder => self.name.clone(),
-            EntryKind::GoToDrives | EntryKind::FavoritesRoot => self.name.clone(),
+            EntryKind::GoToDrives | EntryKind::FavoritesRoot | EntryKind::Partitions => self.name.clone(),
             EntryKind::NetworkResource => format!(
                 "[NET] {}",
                 self.network_resource
@@ -2218,6 +2243,7 @@ struct PanelModel {
     filter_hwnd: HWND,
     loading: bool,
     remote_listing: Option<RemoteListing>,
+    partition_status: Option<partition_browser::Status>,
     load_generation: u64,
     load_cancel: Arc<AtomicBool>,
     pending_select: Option<PathBuf>,
@@ -2257,6 +2283,7 @@ impl PanelModel {
             filter_hwnd: null_mut(),
             loading: false,
             remote_listing: None,
+            partition_status: None,
             load_generation: 0,
             load_cancel: Arc::new(AtomicBool::new(false)),
             pending_select: None,
@@ -2282,6 +2309,7 @@ impl PanelModel {
     fn base_entries(location: &PanelLocation) -> Vec<PanelEntry> {
         match location {
             PanelLocation::Drives => Vec::new(),
+            PanelLocation::Partition(location) => vec![location.parent_entry()],
             PanelLocation::NetworkResources => vec![PanelEntry::go_to_drives()],
             PanelLocation::Filesystem(path) => {
                 if let Some(parent) = path.parent() {
@@ -2325,7 +2353,7 @@ impl PanelModel {
     fn current_dir(&self) -> Option<&Path> {
         match &self.location {
             PanelLocation::Filesystem(path) => Some(path.as_path()),
-            PanelLocation::Remote(_) | PanelLocation::Archive(_) => None,
+            PanelLocation::Remote(_) | PanelLocation::Archive(_) | PanelLocation::Partition(_) => None,
             PanelLocation::Drives
             | PanelLocation::NetworkResources
             | PanelLocation::FavoriteDirectories
@@ -2346,6 +2374,7 @@ impl PanelModel {
 
     fn location_label(&self) -> String {
         match &self.location {
+            PanelLocation::Partition(location) => format!("{}: {}", self.title, location.label(self.partition_status.as_ref())),
             PanelLocation::Filesystem(path) => {
                 if let Some(search) = &self.search_state {
                     format!(
@@ -2481,7 +2510,7 @@ impl PanelModel {
 
     fn only_hidden_marks(&self) -> bool {
         self.filter.active() && !self.marked.is_empty()
-            && !self.visible_entries().filter_map(|entry| entry.path.as_ref()).any(|path| self.marked.contains(path))
+            && !self.visible_entries().filter_map(PanelEntry::mark_key).any(|path| self.marked.contains(path))
     }
 
     fn is_search_active(&self) -> bool {
@@ -2546,8 +2575,7 @@ impl PanelModel {
             .selected_entry()
             .map(|entry| {
                 let marked = entry
-                    .path
-                    .as_ref()
+                    .mark_key()
                     .map(|path| self.marked.contains(path))
                     .unwrap_or(false);
                 entry.accessible_label(marked, view_options, self.result_folder(entry, view_options))
@@ -3185,6 +3213,7 @@ impl ProgressDialogOptions {
 struct PanelLoadMessage {
     panel_index: usize,
     generation: u64,
+    partition_status: Option<partition_browser::Status>,
     entries: Vec<PanelEntry>,
     first_chunk: bool,
     last_chunk: bool,
@@ -4848,7 +4877,7 @@ impl AppState {
         let current_listing = panel.current_remote_listing();
         let retain_remote_rows = current_listing.is_some();
         let stale = reuse_entries && current_listing.is_some_and(|listing| listing.stale);
-        let cached = (reuse_entries && (!panel.loading || retain_remote_rows)).then(|| {
+        let cached = (reuse_entries && !matches!(location, PanelLocation::Partition(_)) && (!panel.loading || retain_remote_rows)).then(|| {
             if retain_remote_rows {
                 panel.entries.clone()
             } else {
@@ -4856,6 +4885,7 @@ impl AppState {
             }
         });
         panel.loading = true;
+        panel.partition_status = None;
         panel.search_in_progress = search.is_some();
         if retain_remote_rows {
             SetWindowTextW(panel.label_hwnd, wide(&panel.location_label()).as_ptr());
@@ -4883,6 +4913,7 @@ impl AppState {
         let hwnd = self.hwnd as usize;
         thread::spawn(move || {
             let sortable = location.can_sort();
+            let mut partition_status = None;
             let result = if let Some(mut rows) = cached {
                 rows.retain(PanelEntry::is_operable);
                 Ok(rows)
@@ -4899,6 +4930,10 @@ impl AppState {
                         ))
                     }
                     PanelLocation::Archive(archive) => read_archive_entries(archive),
+                    PanelLocation::Partition(folder) => folder.read().map(|(status, rows)| {
+                        partition_status = Some(status);
+                        rows
+                    }),
                     PanelLocation::Remote(remote) => read_remote_entries(remote),
                     PanelLocation::Filesystem(path) => {
                         read_filesystem_entries(path, search.as_ref(), show_hidden, &cancel)
@@ -4911,6 +4946,7 @@ impl AppState {
                         .send(PanelLoadMessage {
                             panel_index,
                             generation,
+                            partition_status: if first_chunk { partition_status.clone() } else { None },
                             entries,
                             first_chunk,
                             last_chunk,
@@ -5029,6 +5065,7 @@ impl AppState {
             let search = panel.is_search_active();
             let named_location = panel.pending_location_name.is_some();
             if message.first_chunk {
+                panel.partition_status = message.partition_status;
                 panel.remote_listing = None;
                 panel.selected = 0;
                 panel.entries = if search {
@@ -5062,7 +5099,7 @@ impl AppState {
                     let paths: HashSet<_> = panel
                         .entries
                         .iter()
-                        .filter_map(|entry| entry.path.as_deref())
+                        .filter_map(|entry| entry.mark_key().map(PathBuf::as_path))
                         .collect();
                     panel.marked.retain(|path| paths.contains(path.as_path()));
                 }
@@ -5177,8 +5214,7 @@ impl AppState {
         for index in panel.filter.indices(panel.entries.len()).skip_while(|&index| index < start) {
             let entry = &panel.entries[index];
             let marked = entry
-                .path
-                .as_ref()
+                .mark_key()
                 .map(|path| panel.marked.contains(path))
                 .unwrap_or(false);
             let text = wide(&entry.visual_label(marked, self.view_options, panel.result_folder(entry, self.view_options)));
@@ -5245,6 +5281,7 @@ impl AppState {
             }
             return;
         }
+        if self.partition_operation(panel_index, action) { return; }
         match action {
             PanelAction::Open => self.open_selected(panel_index),
             PanelAction::Up => self.go_up(panel_index),
@@ -5636,6 +5673,10 @@ impl AppState {
     }
 
     unsafe fn open_selected(&mut self, panel_index: usize) {
+        if let PanelLocation::Partition(location) = self.panels[panel_index].location.clone() {
+            self.partition_open(panel_index, location);
+            return;
+        }
         let entry = match self.panels[panel_index].selected_entry().cloned() {
             Some(entry) => entry,
             None => {
@@ -5700,13 +5741,14 @@ impl AppState {
                 }
             }
             EntryKind::FavoritesRoot => self.show_favorites(panel_index),
+            EntryKind::Partitions => self.show_partitions(panel_index),
             EntryKind::Parent => {
                 if let Some(path) = entry.path {
                     let child = match &self.panels[panel_index].location {
                         PanelLocation::Filesystem(current) => Some(current.clone()),
                         PanelLocation::Remote(current) => Some(current.path.clone()),
                         PanelLocation::Archive(current) => Some(current.inside_path.clone()),
-                        PanelLocation::Drives
+                        PanelLocation::Partition(_) | PanelLocation::Drives
                         | PanelLocation::NetworkResources
                         | PanelLocation::FavoriteDirectories
                         | PanelLocation::FavoriteFiles => None,
@@ -5962,6 +6004,7 @@ impl AppState {
     unsafe fn go_up(&mut self, panel_index: usize) {
         let location = self.panels[panel_index].location.clone();
         match location {
+            PanelLocation::Partition(location) => self.partition_up(panel_index, location),
             PanelLocation::Drives => {
                 let restore = self.panels[panel_index].last_filesystem_path.clone();
                 self.panels[panel_index].location = PanelLocation::Filesystem(restore.clone());
@@ -6081,7 +6124,7 @@ impl AppState {
             self.notify(entry.accessible_label(false, self.view_options, None));
             return;
         }
-        let Some(path) = entry.path.clone() else {
+        let Some(path) = entry.mark_key().cloned() else {
             self.notify(entry.accessible_label(false, self.view_options, None));
             return;
         };
@@ -6122,12 +6165,12 @@ impl AppState {
         let entries = &panel.entries;
         let entry_at = |row| panel.filter.entry_index(row, entries.len()).and_then(|index| entries.get(index));
         let changed = range_selection::extend(&mut panel.range_selection, &mut panel.marked, row, next, |row| {
-            entry_at(row).filter(|entry| entry.is_markable()).and_then(|entry| entry.path.as_deref())
+            entry_at(row).filter(|entry| entry.is_markable()).and_then(|entry| entry.mark_key().map(PathBuf::as_path))
         });
         let top = SendMessageW(panel.list_hwnd, LB_GETTOPINDEX, 0, 0);
         for row in changed.into_iter().flatten() {
             if let Some(entry) = entry_at(row) {
-                let marked = entry.path.as_ref().is_some_and(|path| panel.marked.contains(path));
+                let marked = entry.mark_key().is_some_and(|path| panel.marked.contains(path));
                 let label = wide(&entry.visual_label(marked, self.view_options, panel.result_folder(entry, self.view_options)));
                 SendMessageW(panel.list_hwnd, LB_DELETESTRING, row, 0);
                 SendMessageW(panel.list_hwnd, LB_INSERTSTRING, row, label.as_ptr() as LPARAM);
@@ -6145,7 +6188,7 @@ impl AppState {
         let mut count = 0;
         for index in panel.filter.indices(panel.entries.len()) {
             let entry = &panel.entries[index];
-            if entry.is_markable() && let Some(path) = &entry.path {
+            if entry.is_markable() && let Some(path) = entry.mark_key() {
                 panel.marked.insert(path.clone());
                 count += 1;
             }
@@ -6160,7 +6203,7 @@ impl AppState {
         let filtered = panel.filter.active();
         if filtered {
             for index in panel.filter.indices(panel.entries.len()) {
-                if let Some(path) = &panel.entries[index].path { panel.marked.remove(path); }
+                if let Some(path) = panel.entries[index].mark_key() { panel.marked.remove(path); }
             }
         } else {
             panel.marked.clear();
@@ -6174,7 +6217,7 @@ impl AppState {
         let panel = &mut self.panels[panel_index];
         let visible_paths = panel.visible_entries()
             .filter(|entry| entry.is_markable())
-            .filter_map(|entry| entry.path.clone())
+            .filter_map(|entry| entry.mark_key().cloned())
             .collect::<Vec<_>>();
         for path in visible_paths {
             if !panel.marked.insert(path.clone()) {
@@ -6182,7 +6225,7 @@ impl AppState {
             }
         }
         let count = panel.visible_entries()
-            .filter_map(|entry| entry.path.as_ref())
+            .filter_map(PanelEntry::mark_key)
             .filter(|path| panel.marked.contains(*path))
             .count();
         self.rebuild_panel(panel_index);
@@ -6321,10 +6364,10 @@ impl AppState {
             if entry.kind != EntryKind::File {
                 continue;
             }
-            let Some(path) = &entry.path else {
+            let Some(path) = entry.mark_key() else {
                 continue;
             };
-            let entry_extension = path
+            let entry_extension = Path::new(&entry.name)
                 .extension()
                 .map(|item| item.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
@@ -6376,7 +6419,7 @@ impl AppState {
             if !entry.is_markable() {
                 continue;
             }
-            let Some(path) = &entry.path else {
+            let Some(path) = entry.mark_key() else {
                 continue;
             };
             if query.matches(&entry.name) {
@@ -6737,6 +6780,14 @@ impl AppState {
     ) -> HashSet<PathBuf> {
         let mut cloud_folder = None;
         let (destination_panel_index, destination_remote, destination_dir) = match destination {
+            transfer_destinations::Destination::Panel(index) if matches!(self.panels[index].location, PanelLocation::Partition(_)) => {
+                if move_mode || source_remote.is_some() {
+                    self.notify("Użyj Ctrl+C i Ctrl+V. Czytnik partycji nie usuwa źródeł.");
+                } else {
+                    self.copy_into_partition(index, targets);
+                }
+                return HashSet::new();
+            }
             transfer_destinations::Destination::Panel(index) => {
                 let remote = self.remote_location_for_panel(index);
                 let directory = if let Some(remote) = &remote {
@@ -16505,6 +16556,7 @@ fn is_unc_path(path: &Path) -> bool {
 
 fn panel_location_available_for_startup(location: &PanelLocation) -> bool {
     match location {
+        PanelLocation::Partition(_) => false,
         PanelLocation::Filesystem(path) => is_unc_path(path) || path.is_dir(),
         PanelLocation::Archive(archive) => archive.archive_path.exists(),
         PanelLocation::Remote(_) => true,
@@ -17231,6 +17283,7 @@ fn read_drive_entries() -> Vec<PanelEntry> {
             entries.push(PanelEntry::drive(path));
         }
     }
+    entries.push(PanelEntry { name: partitions::TITLE.into(), kind: EntryKind::Partitions, ..PanelEntry::go_to_drives() });
     entries.push(PanelEntry::network_placeholder());
     entries.push(PanelEntry::favorites_root());
     entries
@@ -17753,6 +17806,7 @@ fn read_sftp_entries_via_sudo(remote: &RemoteLocation) -> io::Result<Vec<PanelEn
             path: Some(path),
             link_target: None,
             network_resource: None,
+            partition_row: None,
             kind: if kind.is_navigable_directory() {
                 EntryKind::Directory
             } else {
@@ -19912,6 +19966,7 @@ fn read_archive_entries(archive: &ArchiveLocation) -> io::Result<Vec<PanelEntry>
             path: Some(item.path),
             link_target: None,
             network_resource: None,
+            partition_row: None,
             kind: if item.is_dir {
                 EntryKind::Directory
             } else {
@@ -23346,7 +23401,10 @@ mod tests {
     #[test]
     fn locations_list_puts_drives_before_a_single_favorites_entry() {
         let entries = read_drive_entries();
-        assert!(entries[..entries.len() - 2].iter().all(|entry| entry.kind == EntryKind::Drive));
+        assert!(entries[..entries.len() - 3].iter().all(|entry| entry.kind == EntryKind::Drive));
+        let partitions = &entries[entries.len() - 3];
+        assert_eq!(partitions.kind, EntryKind::Partitions);
+        assert!(partitions.path.is_none() && !partitions.is_markable());
         assert_eq!(entries[entries.len() - 2].kind, EntryKind::NetworkPlaceholder);
         assert_eq!(entries.last().unwrap().kind, EntryKind::FavoritesRoot);
     }
