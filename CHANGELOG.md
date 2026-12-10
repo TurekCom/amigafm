@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Dodano zapis i wczytanie kopii ustawień JSON oraz ochronę skrótów i Ulubionych po ponownym zapisie przez starszą wersję. F11 wyjaśnia, skąd pochodzą aktualizacje.
+- W Ulubionych (`Ctrl+D` lub `Ctrl+T`) wpisanie liter prowadzi bezpośrednio do folderu, jeśli jest jedynym pasującym wpisem na widocznej liście.
 
 ## Unreleased
 

@@ -260,7 +260,7 @@ Wpisy z przypisaniami są na początku listy, w kolejności klawiszy 1–9, 0, m
 - `Alt+W` – pokaż wszystkie wpisy.
 - `Alt+F` – pokaż foldery.
 - `Alt+P` – pokaż pliki.
-- `Ctrl+T` lub `Ctrl+D` – otwórz Ulubione. Na liście wpisz początek nazwy lub inicjały.
+- `Ctrl+T` lub `Ctrl+D` – otwórz Ulubione. Wpisz początek nazwy lub inicjały. Jeśli jedynym pasującym wpisem w bieżącym widoku jest folder, Amiga FM przechodzi do niego po krótkiej pauzie w pisaniu, około 100 ms. Przy kilku dopasowaniach powtórz literę, dopisz kolejne lub wybierz wpis Enterem. Ulubiony plik nadal wybierasz Enterem.
 - `Alt+S` – wpisz fragment nazwy w wybranym widoku.
 - `F2` – zmień nazwę wskazanego wpisu na liście ulubionych.
 - `Delete` – od razu usuń wskazany wpis i zwolnij przypisany mu klawisz. Plik lub folder pozostaje na dysku. W widoku „Wszystkie” miejsce po przypisaniu staje się wolne. Lista zachowuje filtr.

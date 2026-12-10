@@ -294,7 +294,7 @@ impl AppState {
             PanelAction::ReadContainingFolder => "Odczytaj ścieżkę folderu wskazanego pliku",
             PanelAction::ShowResultFolder => "Przejdź do folderu wyniku wyszukiwania i wskaż plik w panelu",
             PanelAction::Favorites => {
-                "Otwórz ulubione z fokusem na pierwszej pozycji. Na liście wpisz początek nazwy lub inicjały. Alt+S przechodzi do filtrowania. Skrót pojawia się po nazwie wpisu. Alt+W pokazuje wszystkie wpisy, Alt+F foldery, a Alt+P pliki. Skróty przejścia i przypisania działają w panelu, podczas filtrowania i na liście ulubionych"
+                "Otwórz ulubione z fokusem na pierwszej pozycji. Wpisz początek nazwy lub inicjały, aby od razu przejść do jednoznacznie dopasowanego folderu. Alt+S przechodzi do filtrowania. Skrót pojawia się po nazwie wpisu. Alt+W pokazuje wszystkie wpisy, Alt+F foldery, a Alt+P pliki. Skróty przejścia i przypisania działają w panelu, podczas filtrowania i na liście ulubionych"
             }
             PanelAction::ToggleFavorite => "Dodaj plik lub folder pod kursorem do ulubionych albo usuń jego zapisany wpis",
             PanelAction::FavoriteSlot(_) => "Przejdź do przypisanego ulubionego z panelu, filtra lub listy ulubionych",

@@ -25,6 +25,7 @@ use super::favorites::{Favorite, FavoriteAction, FavoriteKind, FavoriteView};
 use super::file_results::{ResultCommand, ResultPosition, ResultView};
 use super::indexed_recent::{self, IndexRequest, Snapshot};
 use super::name_jump::{self, NameJump};
+use super::panel_commands;
 use super::quick_filters::{FilterSelection, Slots};
 use super::recent_files::{HISTORY_KEYS, HistoryAction};
 use super::search_pattern::{Pattern, Scope};
@@ -280,6 +281,10 @@ impl Mode {
         }
     }
 
+    fn opens_unique_favorite_folder(self) -> bool {
+        matches!(self, Self::Favorites(FavoriteView::All | FavoriteView::Folders))
+    }
+
     fn has_access_keys(self) -> bool {
         matches!(self, Self::Palette | Self::FileResultCommands | Self::AudioActions | Self::AudioClipCommands | Self::AudioClipFormats | Self::PdfActions | Self::WatchedFolders | Self::WideSearchScope | Self::QuickFilters | Self::FileResultFilters { .. } | Self::QuickFilterDigits | Self::QuickFilterAssignment | Self::WebDavCopies)
             || self.file_history() || self.numbered() || self.favorite_view().is_some()
@@ -302,6 +307,7 @@ impl Mode {
 
     fn selection_help(self) -> Option<&'static str> {
         match self {
+            mode if mode.opens_unique_favorite_folder() => Some(panel_commands::FAVORITE_LETTER_HELP),
             Self::QuickFilters => Some("Strzałki wybierają filtr, Enter go stosuje. Zmień przypisania cyfr otwiera ustawienia filtrów. Escape wraca do panelu."),
             Self::FavoriteAssignments => Some("Strzałki wybierają klawisz. Enter przypisuje wskazany klawisz lub usuwa bieżące przypisanie. Escape wraca do ulubionych."),
             Self::FileResultFilters { .. } => Some("Strzałki wybierają filtr, Enter go stosuje. Zmień przypisania cyfr otwiera ustawienia filtrów. Escape wraca do wyników."),
@@ -1043,7 +1049,9 @@ impl Picker<'_> {
         if let Some(found) = self.name_jump.advance(visible.len(), start, Instant::now(), ch, |row| {
             visible.get(row).map(|&index| jump_entry_names(&entries[index], names))
         }) {
-            self.name_jump.set_pending_index((found != row).then_some(found));
+            let folder = self.mode.opens_unique_favorite_folder()
+                && matches!(entries[visible[found]].target, Target::Favorite { kind: FavoriteKind::Folder, .. });
+            self.name_jump.set_pending_index((found != row || folder).then_some(found));
         }
         if self.name_jump.pending_index().is_none() {
             KillTimer(hwnd, NAME_JUMP_TIMER);
@@ -1069,6 +1077,20 @@ impl Picker<'_> {
         let Some(row) = self.name_jump.take_pending_index() else { return; };
         KillTimer(hwnd, NAME_JUMP_TIMER);
         let Some(&entry) = self.visible.get(row) else { return; };
+        if announce && self.mode.opens_unique_favorite_folder()
+            && matches!(self.entries[entry].target, Target::Favorite { kind: FavoriteKind::Folder, .. })
+        {
+            let names = self.favorite_list.as_ref().map_or(&[][..], |list| list.names);
+            let visible_names = self.visible.iter().enumerate()
+                .map(|(row, &index)| (row, jump_entry_names(&self.entries[index], names)));
+            if self.name_jump.unique_match(visible_names) == Some(row) {
+                self.choose_entry(entry, None);
+                return;
+            }
+        }
+        if SendMessageW(self.list, LB_GETCURSEL, 0, 0) as usize == row {
+            return;
+        }
         SendMessageW(self.list, LB_SETCURSEL, row, 0);
         self.range_selection = None;
         self.update_secondary_button();
@@ -1679,33 +1701,37 @@ impl Picker<'_> {
         if self.mode != Mode::Help
             && let Some(index) = self.selected_index()
         {
-            let target = self.entries[index].target;
-            if target == Target::RefreshIndexedFiles {
-                self.start_index_refresh(GetParent(self.list));
-                return;
-            }
-            if target == Target::CheckWatchedFolders {
-                self.request_watch_scan(GetParent(self.list));
-                return;
-            }
-            if matches!(target, Target::IndexedStatus | Target::WatchedStatus) {
-                self.nvda.speak(&self.entries[index].label);
-                return;
-            }
-            if favorite_action.is_some() && let Some(list) = self.favorite_list.as_mut() {
-                list.position.query = read_window_text(self.query);
-                list.position.row = Some(SendMessageW(self.list, LB_GETCURSEL, 0, 0) as usize);
-            }
-            self.result = Some(match target {
-                Target::Favorite { index, kind, .. } => Target::Favorite {
-                    index,
-                    kind,
-                    action: favorite_action.zip(self.mode.favorite_view()).map(|(action, view)| (view, action)),
-                },
-                target => target,
-            });
-            self.done = true;
+            self.choose_entry(index, favorite_action);
         }
+    }
+
+    unsafe fn choose_entry(&mut self, index: usize, favorite_action: Option<FavoriteAction>) {
+        let target = self.entries[index].target;
+        if target == Target::RefreshIndexedFiles {
+            self.start_index_refresh(GetParent(self.list));
+            return;
+        }
+        if target == Target::CheckWatchedFolders {
+            self.request_watch_scan(GetParent(self.list));
+            return;
+        }
+        if matches!(target, Target::IndexedStatus | Target::WatchedStatus) {
+            self.nvda.speak(&self.entries[index].label);
+            return;
+        }
+        if favorite_action.is_some() && let Some(list) = self.favorite_list.as_mut() {
+            list.position.query = read_window_text(self.query);
+            list.position.row = Some(SendMessageW(self.list, LB_GETCURSEL, 0, 0) as usize);
+        }
+        self.result = Some(match target {
+            Target::Favorite { index, kind, .. } => Target::Favorite {
+                index,
+                kind,
+                action: favorite_action.zip(self.mode.favorite_view()).map(|(action, view)| (view, action)),
+            },
+            target => target,
+        });
+        self.done = true;
     }
 }
 
@@ -2135,6 +2161,19 @@ mod tests {
         assert_eq!(matching_palette_entries(&search, "EDYTUJ F4"), vec![0]);
         assert_eq!(matching_palette_entries(&search, "  "), vec![0, 1, 2]);
         assert!(matching_palette_entries(&search, "programu F4").is_empty());
+    }
+
+    #[test]
+    fn favorite_letter_help_is_available_in_the_views_that_open_folders() {
+        for view in [FavoriteView::All, FavoriteView::Folders] {
+            let mode = Mode::Favorites(view);
+            assert!(mode.opens_unique_favorite_folder());
+            assert_eq!(mode.selection_help(), Some(panel_commands::FAVORITE_LETTER_HELP));
+        }
+        for mode in [Mode::Favorites(FavoriteView::Files), Mode::FavoriteAssignments, Mode::RecentFiles] {
+            assert!(!mode.opens_unique_favorite_folder());
+            assert_ne!(mode.selection_help(), Some(panel_commands::FAVORITE_LETTER_HELP));
+        }
     }
 
     #[test]

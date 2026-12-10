@@ -417,6 +417,7 @@ pub(super) const FAVORITES: PanelCommand = PanelCommand {
     modifiers: Modifiers::CONTROL,
     shortcut: "Ctrl+T",
 };
+pub(super) const FAVORITE_LETTER_HELP: &str = "Gdy wpisane litery pasują tylko do jednego widocznego wpisu i jest to folder, otwiera się od razu. Przy kilku dopasowaniach powtórz literę, dopisz kolejne lub wybierz wpis Enterem.";
 pub(super) const TOGGLE_FAVORITE: PanelCommand = PanelCommand {
     menu_id: IDM_TOGGLE_FAVORITE,
     action: PanelAction::ToggleFavorite,
