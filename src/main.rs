@@ -148,8 +148,8 @@ use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock,
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows_sys::Win32::System::Time::FileTimeToSystemTime;
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
-    OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
     EM_SETSEL, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
@@ -4405,13 +4405,37 @@ impl AppState {
         }
     }
 
+    unsafe fn settings_copy_path(&mut self, title: &str, accept: &'static str) -> Option<PathBuf> {
+        let suggested = panel_navigation::windows_folder(&windows::Win32::UI::Shell::FOLDERID_Documents)
+            .ok().or_else(|| self.panels[self.active_panel].current_dir_owned()).unwrap_or_default()
+            .join("AmigaFM-ustawienia.json");
+        let text = show_input_dialog_with_labels(self.hwnd, InputDialogLabels {
+            title,
+            field: "Ścieżka do pliku kopii",
+            instructions: Some("Wpisz lub wklej pełną ścieżkę pliku JSON."),
+            accept,
+            cancel: "&Anuluj",
+        }, &suggested.to_string_lossy(), Some(&self.nvda))?;
+        let path = PathBuf::from(text.trim().trim_matches('"'));
+        if !path.is_absolute() {
+            self.notify("Podaj pełną ścieżkę do pliku kopii");
+            return None;
+        }
+        Some(path)
+    }
+
     unsafe fn export_settings(&mut self) {
-        let Some(destination) = choose_file_dialog_mode(self.hwnd, "Zapisz kopię ustawień", "AmigaFM-ustawienia.json", true) else { return; };
+        let Some(destination) = self.settings_copy_path("Zapisz kopię ustawień", "&Zapisz") else { return; };
         let profile = settings_file_path();
         let same_directory = destination.parent().and_then(|path| path.canonicalize().ok())
             == profile.parent().and_then(|path| path.canonicalize().ok());
         if same_directory {
             self.notify("Wybierz folder poza katalogiem bieżącej konfiguracji Amiga FM");
+            return;
+        }
+        if destination.exists() && !show_operation_prompt(self.hwnd, "Zastąp kopię ustawień", vec![
+            format!("Zastąpić plik {}?", destination.display()),
+        ], Some(&self.nvda)) {
             return;
         }
         let result = self.save_settings().and_then(|()| fs::read(&profile))
@@ -4423,7 +4447,7 @@ impl AppState {
     }
 
     unsafe fn import_settings(&mut self) {
-        let Some(source) = choose_file_dialog(self.hwnd, "Wczytaj kopię ustawień Amiga FM", "") else { return; };
+        let Some(source) = self.settings_copy_path("Wczytaj kopię ustawień Amiga FM", "&Wczytaj") else { return; };
         let document = match read_settings_document(&source) {
             Ok(document) => document,
             Err(error) => return self.report_error(error),
@@ -23265,10 +23289,6 @@ fn path_wide(path: &Path) -> Vec<u16> {
 }
 
 unsafe fn choose_file_dialog(owner: HWND, title: &str, initial: &str) -> Option<PathBuf> {
-    choose_file_dialog_mode(owner, title, initial, false)
-}
-
-unsafe fn choose_file_dialog_mode(owner: HWND, title: &str, initial: &str, save_json: bool) -> Option<PathBuf> {
     let mut file_buffer = vec![0u16; 32768];
     let initial_path = initial.trim();
     if !initial_path.is_empty() {
@@ -23277,8 +23297,7 @@ unsafe fn choose_file_dialog_mode(owner: HWND, title: &str, initial: &str, save_
         file_buffer[..len].copy_from_slice(&existing[..len]);
     }
 
-    let filter = wide(if save_json { "Kopia ustawień JSON\0*.json\0\0" } else { "Wszystkie pliki\0*.*\0\0" });
-    let extension = wide("json");
+    let filter = wide("Wszystkie pliki\0*.*\0\0");
     let title = wide(title);
     let initial_dir = Path::new(initial_path)
         .parent()
@@ -23296,16 +23315,10 @@ unsafe fn choose_file_dialog_mode(owner: HWND, title: &str, initial: &str, save_
         .map(|value| value.as_ptr())
         .unwrap_or_else(null);
     dialog.lpstrTitle = title.as_ptr();
-    dialog.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    let chosen = if save_json {
-        dialog.lpstrDefExt = extension.as_ptr();
-        dialog.Flags |= OFN_OVERWRITEPROMPT;
-        GetSaveFileNameW(&mut dialog)
-    } else {
-        dialog.Flags |= OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
-        GetOpenFileNameW(&mut dialog)
-    };
-    if chosen == 0 {
+    dialog.Flags =
+        OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+
+    if GetOpenFileNameW(&mut dialog) == 0 {
         return None;
     }
 

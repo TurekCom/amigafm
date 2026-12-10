@@ -476,7 +476,7 @@ Wykaz przechowuje do 200 wpisów dla maksymalnie 8 folderów. Przy bardzo dużym
 
 `F11` sprawdza oficjalne wydania repozytorium TurekCom/amigafm w zakładce Releases. Po opublikowaniu nowszej wersji z instalatorem i manifestem Amiga FM zaproponuje aktualizację. Zmiany w gałęzi, tagi bez pakietu i pull requesty są dostępne w kodzie repozytorium.
 
-Menu **Opcje** i paleta `Ctrl+Shift+K` zawierają polecenia **Zapisz kopię ustawień…** i **Wczytaj kopię ustawień…**. Kopia JSON obejmuje Ulubione, skróty i pozostałe ustawienia. Wczytanie następuje po ponownym uruchomieniu, a poprzednia konfiguracja zostaje w `settings.before-restore.json`. Poświadczenia chronione przez Windows można odczytać na tym samym koncie Windows.
+Menu **Opcje** i paleta `Ctrl+Shift+K` zawierają polecenia **Zapisz kopię ustawień…** i **Wczytaj kopię ustawień…**. Podaj pełną ścieżkę pliku JSON lub użyj podpowiedzianej nazwy w Dokumentach. Kopia obejmuje Ulubione, skróty i pozostałe ustawienia. Wczytanie następuje po ponownym uruchomieniu, a poprzednia konfiguracja zostaje w `settings.before-restore.json`. Poświadczenia chronione przez Windows można odczytać na tym samym koncie Windows.
 
 Przy zwykłym zapisie Amiga FM zachowuje ostatnią działającą kopię w `settings.last-good.json`. Po powrocie ze starszej wersji uzupełnia z niej ustawienia, których starszy program nie zapisał. Aktualne wartości i celowo usunięte przypisania pozostają zachowane.
 
