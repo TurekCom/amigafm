@@ -11,7 +11,7 @@ use std::{env, fs, path::{Path, PathBuf}, thread};
 use url::Url;
 use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 
-use super::{CREATE_NO_WINDOW_FLAG, document_preview::{self, ConversionTarget, Document, Format, preview_working_file},
+use super::{CREATE_NO_WINDOW_FLAG, document_preview::{self, ConversionTarget, Document, preview_working_file},
     media_window, worker_process};
 
 pub(super) const ENGINE_REQUIRED: &str = "Konwersja do Worda i EPUB wymaga lokalnego programu Pandoc.";
@@ -28,9 +28,11 @@ impl Engine {
     pub(super) fn discover() -> Option<Self> {
         let paths = env::var_os("PATH").unwrap_or_default();
         let local = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let portable = env::current_exe().ok().and_then(|path| path.parent()
+            .map(|directory| directory.join("tools").join("pandoc")));
         let windows_installs = [local.as_ref().map(|directory| directory.join("Pandoc")),
             env::var_os("ProgramFiles").map(|directory| PathBuf::from(directory).join("Pandoc")),
-            local.map(|directory| directory.join("AmigaFmNative").join("tools").join("pandoc"))];
+            local.map(|directory| directory.join("AmigaFmNative").join("tools").join("pandoc")), portable];
         env::split_paths(&paths).chain(windows_installs.into_iter().flatten())
             .filter(|directory| directory.is_absolute())
             .map(|directory| directory.join("pandoc.exe"))
@@ -53,7 +55,7 @@ impl Engine {
         )
     }
 
-    pub(super) fn export_pdf_text(
+    pub(super) fn export_html(
         &self, html: &str, title: &str, staged: &Path, target: ConversionTarget, canceled: &AtomicBool,
     ) -> io::Result<()> {
         let title = Path::new(title).file_stem().and_then(|name| name.to_str()).unwrap_or("Dokument");
@@ -105,10 +107,6 @@ impl Engine {
         run(&mut command, canceled)?;
         check_output(staged, target)
     }
-}
-
-pub(super) fn supported_source(format: Format) -> bool {
-    matches!(format, Format::Markdown | Format::Pdf)
 }
 
 enum Replacement {

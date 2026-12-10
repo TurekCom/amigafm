@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- W konflikcie nazw „Wykonaj dla wszystkich” pozwala zastosować decyzję do kolejnych zgodnych konfliktów bieżącego transferu. Pomijanie konfliktów zachowuje działanie dla nowych plików.
+
+- Alt+F5 pozostawia fokus w panelu źródłowym. Przy zapisaniu archiwum w innym folderze zachowuje wskazany plik i odświeża widoczny folder docelowy.
+- Alt+Shift+K konwertuje TXT i HTML do DOCX i EPUB z Pandocem. Obsługuje także konwersję między DOCX i EPUB oraz zapis z obu tych formatów do TXT.
+- Delete na liście Ulubionych odczytuje potwierdzenie usunięcia i pozostawia fokus na sąsiedniej pozycji tej samej listy.
+
+- Przypisanie skrótu z listy ulubionych pozostawia fokus na wskazanym wpisie i odczytuje potwierdzenie. Enter i skrót przejścia otwierają lokalizację.
+
+- Po kopiowaniu, przenoszeniu i wypakowaniu do drugiego panelu fokus pozostaje w panelu źródłowym. Po przeniesieniu wskazanej pozycji kursor pozostaje przy najbliższej widocznej pozycji źródłowej.
+
 ## 0.3.0
 
 - Lista lokalizacji pokazuje partycje dysków, także ukryte i bez przypisanej litery. Partycje otwierają się w panelu. Tab i Shift+Tab przełączają panele bez utraty pozycji i zaznaczenia.

@@ -83,7 +83,10 @@ impl AppState {
         let mut result = results.try_recv().unwrap_or_default();
         if !result.moved.is_empty() {
             self.file_undo.record(file_undo::Kind::ArchiveMove, std::mem::take(&mut result.undo), result.moved.len() + 1);
-            if let Err(error) = self.refresh_after_deletion(panel, &result.moved) {
+            let source = &mut self.panels[panel];
+            source.marked.retain(|path| !result.moved.contains(path));
+            let preferred = source.preferred_path_after_removal(&result.moved);
+            if let Err(error) = self.refresh_panel_after_mutation(panel, preferred) {
                 self.report_error(error);
             }
         } else if result.saved != 0 {
@@ -94,8 +97,6 @@ impl AppState {
                 .map(|name| display_destination.join(name));
             if let Err(error) = self.refresh_panel_after_mutation(other, preferred) {
                 self.report_error(error);
-            } else if !result.moved.is_empty() {
-                self.focus_panel(other, false);
             }
         }
         match outcome {

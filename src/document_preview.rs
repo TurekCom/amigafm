@@ -92,7 +92,8 @@ impl Format {
     pub(super) fn conversion_targets(self) -> &'static [ConversionTarget] {
         use ConversionTarget::{Html, Markdown, PlainText};
         match self {
-            Self::PlainText | Self::Word | Self::Epub => &[Html, Markdown],
+            Self::PlainText => &[Html, Markdown],
+            Self::Word | Self::Epub => &[Html, Markdown, PlainText],
             Self::Html => &[PlainText, Markdown],
             Self::Markdown => &[Html, PlainText],
             Self::Pdf => &[PlainText, Html, Markdown],
@@ -279,6 +280,14 @@ fn build_document(
         has_pdf_outline: false,
         has_pdf_page_links: false,
     })
+}
+
+pub(super) fn html_for_offline_conversion(markup: &str) -> String {
+    let mut sanitizer = html_sanitizer();
+    for tag in ["img", "source", "video", "audio"] {
+        sanitizer.rm_tag_attributes(tag, ["src", "srcset", "poster"]);
+    }
+    sanitizer.clean(markup).to_string()
 }
 
 fn clean_html(markup: &str) -> ammonia::Document {
