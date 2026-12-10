@@ -584,7 +584,10 @@ impl AppState {
                 show_info_prompt(
                     self.hwnd,
                     "Aktualizacja Amiga FM",
-                    vec![format!("Amiga FM {CURRENT_VERSION} jest aktualny.")],
+                    vec![
+                        format!("Amiga FM {CURRENT_VERSION} jest aktualny."),
+                        "F11 sprawdza oficjalne wydania z instalatorem w repozytorium TurekCom/amigafm.".to_string(),
+                    ],
                     Some(&self.nvda),
                 );
             }

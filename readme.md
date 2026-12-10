@@ -260,7 +260,7 @@ Wpisy z przypisaniami są na początku listy, w kolejności klawiszy 1–9, 0, m
 - `Alt+W` – pokaż wszystkie wpisy.
 - `Alt+F` – pokaż foldery.
 - `Alt+P` – pokaż pliki.
-- `Ctrl+T` lub `Ctrl+D` – otwórz Ulubione. Na liście wpisz początek nazwy lub inicjały.
+- `Ctrl+T` lub `Ctrl+D` – otwórz Ulubione. Wpisz początek nazwy lub inicjały. Jeśli jedynym pasującym wpisem w bieżącym widoku jest folder, Amiga FM przechodzi do niego po krótkiej pauzie w pisaniu, około 100 ms. Przy kilku dopasowaniach powtórz literę, dopisz kolejne lub wybierz wpis Enterem. Ulubiony plik nadal wybierasz Enterem.
 - `Alt+S` – wpisz fragment nazwy w wybranym widoku.
 - `F2` – zmień nazwę wskazanego wpisu na liście ulubionych.
 - `Delete` – od razu usuń wskazany wpis i zwolnij przypisany mu klawisz. Plik lub folder pozostaje na dysku. W widoku „Wszystkie” miejsce po przypisaniu staje się wolne. Lista zachowuje filtr.
@@ -473,6 +473,12 @@ Na karcie Dostępność w ustawieniach pod Ctrl+przecinek odznacz „Odczytuj ko
 Wykaz przechowuje do 200 wpisów dla maksymalnie 8 folderów. Przy bardzo dużym drzewie wskaż węższy zakres. Zmiany wykrywane są przy otwarciu widoku i po F5. W razie braku dostępu „Wynik ostatniego sprawdzenia…” podaje, który folder pominięto.
 
 ## Aktualizacja Amiga FM
+
+`F11` sprawdza oficjalne wydania repozytorium TurekCom/amigafm w zakładce Releases. Po opublikowaniu nowszej wersji z instalatorem i manifestem Amiga FM zaproponuje aktualizację. Zmiany w gałęzi, tagi bez pakietu i pull requesty są dostępne w kodzie repozytorium.
+
+Menu **Opcje** i paleta `Ctrl+Shift+K` zawierają polecenia **Zapisz kopię ustawień…** i **Wczytaj kopię ustawień…**. Podaj pełną ścieżkę pliku JSON lub użyj podpowiedzianej nazwy w Dokumentach. Kopia obejmuje Ulubione, skróty i pozostałe ustawienia. Wczytanie następuje po ponownym uruchomieniu, a poprzednia konfiguracja zostaje w `settings.before-restore.json`. Poświadczenia chronione przez Windows można odczytać na tym samym koncie Windows.
+
+Przy zwykłym zapisie Amiga FM zachowuje ostatnią działającą kopię w `settings.last-good.json`. Po powrocie ze starszej wersji uzupełnia z niej ustawienia, których starszy program nie zapisał. Aktualne wartości i celowo usunięte przypisania pozostają zachowane.
 
 `F11` lub polecenie „Sprawdź aktualizację Amiga FM” w Pomocy rozpoczyna sprawdzanie w tle. Dla nowszej wersji okno pokazuje obie wersje i opis zmian. „Pobierz aktualizację” otwiera okno postępu z możliwością anulowania. Po zgodności rozmiaru i sumy SHA-256 wybierz „Uruchom instalator”. Przed uruchomieniem Amiga FM ponownie sprawdzi pakiet i zapisze kopię bieżących ustawień w `%APPDATA%\AmigaFmNative\settings.before-update.json`. Amiga FM zamknie swoje okno po uruchomieniu instalatora. Kreator na końcu oferuje ponowne otwarcie programu. W razie błędu zapisu kopii lub odmowy uruchomienia instalatora można ponowić próbę z pobranego pliku.
 

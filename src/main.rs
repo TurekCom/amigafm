@@ -301,6 +301,8 @@ const IDM_REVEAL_IN_EXPLORER: u16 = 2128;
 const IDM_CLOUD_LINKS: u16 = 2129;
 const IDM_EXTEND_SELECTION_UP: u16 = 2130;
 const IDM_EXTEND_SELECTION_DOWN: u16 = 2131;
+const IDM_EXPORT_SETTINGS: u16 = 2191;
+const IDM_IMPORT_SETTINGS: u16 = 2192;
 
 const ID_DIALOG_EDIT: i32 = 3001;
 const ID_DIALOG_OK: i32 = 3002;
@@ -3293,6 +3295,7 @@ struct AppState {
     active_panel: usize,
     status_hwnd: HWND,
     status_line: String,
+    settings_startup_notice: Option<&'static str>,
     keyboard_help: bool,
     nvda: NvdaController,
     font: HFONT,
@@ -4306,7 +4309,10 @@ fn prepare_media_preview_source(
 
 impl AppState {
     fn new() -> io::Result<Self> {
-        Self::with_settings(load_settings())
+        let (settings, notice) = load_settings();
+        let mut app = Self::with_settings(settings)?;
+        app.settings_startup_notice = notice;
+        Ok(app)
     }
 
     fn with_settings(mut settings: AppSettings) -> io::Result<Self> {
@@ -4362,6 +4368,7 @@ impl AppState {
             active_panel: 0,
             status_hwnd: null_mut(),
             status_line,
+            settings_startup_notice: None,
             keyboard_help: false,
             nvda,
             font,
@@ -4398,6 +4405,69 @@ impl AppState {
         }
     }
 
+    unsafe fn settings_copy_path(&mut self, title: &str, accept: &'static str) -> Option<PathBuf> {
+        let suggested = panel_navigation::windows_folder(&windows::Win32::UI::Shell::FOLDERID_Documents)
+            .ok().or_else(|| self.panels[self.active_panel].current_dir_owned()).unwrap_or_default()
+            .join("AmigaFM-ustawienia.json");
+        let text = show_input_dialog_with_labels(self.hwnd, InputDialogLabels {
+            title,
+            field: "Ścieżka do pliku kopii",
+            instructions: Some("Wpisz lub wklej pełną ścieżkę pliku JSON."),
+            accept,
+            cancel: "&Anuluj",
+        }, &suggested.to_string_lossy(), Some(&self.nvda))?;
+        let path = PathBuf::from(text.trim().trim_matches('"'));
+        if !path.is_absolute() {
+            self.notify("Podaj pełną ścieżkę do pliku kopii");
+            return None;
+        }
+        Some(path)
+    }
+
+    unsafe fn export_settings(&mut self) {
+        let Some(destination) = self.settings_copy_path("Zapisz kopię ustawień", "&Zapisz") else { return; };
+        let profile = settings_file_path();
+        let same_directory = destination.parent().and_then(|path| path.canonicalize().ok())
+            == profile.parent().and_then(|path| path.canonicalize().ok());
+        if same_directory {
+            self.notify("Wybierz folder poza katalogiem bieżącej konfiguracji Amiga FM");
+            return;
+        }
+        if destination.exists() && !show_operation_prompt(self.hwnd, "Zastąp kopię ustawień", vec![
+            format!("Zastąpić plik {}?", destination.display()),
+        ], Some(&self.nvda)) {
+            return;
+        }
+        let result = self.save_settings().and_then(|()| fs::read(&profile))
+            .and_then(|bytes| settings_io::write_settings(&destination, &bytes));
+        match result {
+            Ok(()) => self.notify("Zapisano kopię ustawień"),
+            Err(error) => self.report_error(format!("Nie można zapisać kopii ustawień. {error}")),
+        }
+    }
+
+    unsafe fn import_settings(&mut self) {
+        let Some(source) = self.settings_copy_path("Wczytaj kopię ustawień Amiga FM", "&Wczytaj") else { return; };
+        let document = match read_settings_document(&source) {
+            Ok(document) => document,
+            Err(error) => return self.report_error(error),
+        };
+        if !show_operation_prompt(self.hwnd, "Wczytaj kopię ustawień", vec![
+            "Wybrane ustawienia zostaną wczytane po ponownym uruchomieniu Amiga FM.".into(),
+            "Zachowamy kopię dotychczasowych ustawień.".into(),
+        ], Some(&self.nvda)) {
+            return;
+        }
+        let result = self.save_settings().and_then(|()| {
+            let bytes = serde_json::to_vec_pretty(&document).map_err(io::Error::other)?;
+            settings_io::write_settings(&settings_io::restore_path(&settings_file_path()), &bytes)
+        });
+        match result {
+            Ok(()) => self.notify("Kopia jest gotowa. Uruchom Amiga FM ponownie"),
+            Err(error) => self.report_error(format!("Nie można przygotować kopii ustawień. {error}")),
+        }
+    }
+
     unsafe fn initialize_window(&mut self, hwnd: HWND) -> Result<(), String> {
         self.hwnd = hwnd;
         self.media_preview = Some(MediaPreviewController::start(hwnd));
@@ -4407,6 +4477,9 @@ impl AppState {
         self.update_status_control();
         SetFocus(self.panels[0].list_hwnd);
         self.announce_selection();
+        if let Some(notice) = self.settings_startup_notice.take() {
+            self.notify_non_interrupting(notice);
+        }
         Ok(())
     }
 
@@ -4585,6 +4658,10 @@ impl AppState {
             wide("Wyświetlaj katalogi na początku listy plików").as_ptr(),
         );
         append_panel_command(options_menu, &panel_commands::PREFERENCES, shortcuts);
+        for id in [IDM_EXPORT_SETTINGS, IDM_IMPORT_SETTINGS] {
+            let (name, _) = command_context::settings_file_command(id).unwrap();
+            AppendMenuW(options_menu, MF_STRING, usize::from(id), wide(name).as_ptr());
+        }
         append_panel_command(favorites_menu, &panel_commands::FAVORITES, shortcuts);
         append_panel_command(navigation_menu, &panel_commands::GO_TO_PATH, shortcuts);
         append_panel_command(navigation_menu, &panel_commands::GO_TO_PROFILE, shortcuts);
@@ -10251,6 +10328,8 @@ impl AppState {
         }
 
         match id as u16 {
+            IDM_EXPORT_SETTINGS => self.export_settings(),
+            IDM_IMPORT_SETTINGS => self.import_settings(),
             IDM_TERMINAL => {
                 if let Some(mut cmd) = self.terminal_command(self.active_panel) {
                     if let Err(error) = cmd.spawn() {
@@ -16591,14 +16670,55 @@ fn last_filesystem_path_for_startup(saved: Option<&PanelLocation>, fallback_dir:
         .unwrap_or_else(|| fallback_dir.to_path_buf())
 }
 
-fn load_settings() -> AppSettings {
+fn load_settings() -> (AppSettings, Option<&'static str>) {
     let path = settings_file_path();
-    match fs::read_to_string(path) {
-        Ok(contents) => serde_json::from_str::<PersistedAppSettings>(&contents)
-            .map(PersistedAppSettings::into_runtime)
-            .unwrap_or_default(),
-        Err(_) => AppSettings::default(),
+    let staged = settings_io::restore_path(&path);
+    let mut notice = None;
+    if staged.exists() {
+        if read_settings_document(&staged).is_ok() && settings_io::apply_staged_restore(&path).is_ok() {
+            let snapshot = fs::read(&path).and_then(|bytes| settings_io::write_settings(&settings_io::recovery_path(&path), &bytes));
+            notice = Some(if snapshot.is_ok() {
+                "Wczytano konfigurację z pliku"
+            } else {
+                "Wczytano konfigurację z pliku. Zapis kopii odzyskiwania się nie powiódł"
+            });
+        } else {
+            notice = Some("Nie udało się wczytać wybranej konfiguracji");
+        }
     }
+    let backup = || read_settings_document(&settings_io::recovery_path(&path));
+    let document = match read_settings_document(&path) {
+        Ok(current) => {
+            if notice.is_none() && current.get("keyboard_shortcuts_version").is_none()
+                && let Ok(previous) = backup()
+            {
+                let mut merged = current.clone();
+                if settings_io::restore_legacy_fields(&mut merged, &previous)
+                    && let Ok(recovered) = serde_json::from_value::<PersistedAppSettings>(merged)
+                {
+                    return (recovered.into_runtime(), Some("Odzyskano ustawienia pominięte przez starszą wersję Amiga FM"));
+                }
+            }
+            current
+        }
+        Err(_) => match backup() {
+            Ok(previous) => {
+                notice = notice.or(Some("Wczytano ostatnią działającą kopię ustawień"));
+                previous
+            }
+            Err(_) => return (AppSettings::default(), notice.or_else(|| path.exists().then_some("Nie można odczytać ustawień Amiga FM"))),
+        },
+    };
+    let settings = serde_json::from_value::<PersistedAppSettings>(document)
+        .map(PersistedAppSettings::into_runtime).unwrap_or_default();
+    (settings, notice)
+}
+
+fn read_settings_document(path: &Path) -> io::Result<serde_json::Value> {
+    let document = settings_io::read_profile(path)?;
+    serde_json::from_value::<PersistedAppSettings>(document.clone())
+        .map_err(|_| io::Error::other("Nieprawidłowe dane w konfiguracji Amiga FM"))?;
+    Ok(document)
 }
 
 impl PersistedAppSettings {
@@ -16658,7 +16778,8 @@ fn save_settings_file(settings: &AppSettings) -> io::Result<()> {
     let persisted = persist_app_settings(settings)?;
     let contents = serde_json::to_string_pretty(&persisted)
         .map_err(|error| io::Error::other(error.to_string()))?;
-    settings_io::write_settings(&path, contents.as_bytes())
+    settings_io::write_settings(&path, contents.as_bytes())?;
+    settings_io::write_settings(&settings_io::recovery_path(&path), contents.as_bytes())
 }
 
 fn persist_app_settings(settings: &AppSettings) -> io::Result<PersistedAppSettings> {
