@@ -1,9 +1,9 @@
 use std::cmp::Reverse;
-use std::time::SystemTime;
+use std::{path::Path, time::SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use super::{EntryKind, PanelEntry};
+use super::{EntryKind, PanelEntry, IDM_SORT_EXTENSION, IDM_SORT_FIRST, IDM_SORT_TOGGLE_FIRST};
 
 #[cfg(test)]
 mod tests {
@@ -39,6 +39,7 @@ mod tests {
             (SortBy::Modified, "A.zip"),
             (SortBy::Size, "b.txt"),
             (SortBy::Type, "b.txt"),
+            (SortBy::Extension, "b.txt"),
         ] {
             for descending in [false, true] {
                 let mut entries = vec![b.clone(), a.clone()];
@@ -72,6 +73,29 @@ mod tests {
         let opts: crate::ViewOptions = serde_json::from_str(r#"{"show_size":true}"#).unwrap();
         assert!(opts.sort.folders_first && !opts.sort.descending && opts.sort.by == SortBy::Name);
     }
+
+    #[test]
+    fn extension_is_distinct_from_type_and_missing_extensions_stay_last() {
+        let mut a = row("a.ZIP", false, None, 1, 1);
+        a.type_label = Some("Aplikacja".to_owned());
+        let mut b = row("z.ArC", false, None, 0, 0);
+        b.type_label = Some("Dokument".to_owned());
+        let plain = row("bez rozszerzenia", false, None, 0, 0);
+        let folder = row("Katalog.ZIP", true, None, 0, 0);
+        let mut files = vec![a, b, plain, folder];
+        let sort = PanelSort::default().cycle(SortBy::Extension);
+        assert!(!sort.descending);
+        sort.apply(&mut files);
+        assert_eq!(files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(),
+            ["Katalog.ZIP", "z.ArC", "a.ZIP", "bez rozszerzenia"]);
+        let sort = sort.cycle(SortBy::Extension);
+        assert!(sort.descending);
+        sort.apply(&mut files);
+        assert_eq!(files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(),
+            ["Katalog.ZIP", "a.ZIP", "z.ArC", "bez rozszerzenia"]);
+        sort.cycle(SortBy::Type).apply(&mut files);
+        assert_eq!(files[1].name, "a.ZIP");
+    }
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -91,7 +115,8 @@ impl std::fmt::Display for EntryDate {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub(super) enum SortBy {
     #[default]
     Name,
@@ -99,19 +124,55 @@ pub(super) enum SortBy {
     Modified,
     Type,
     Size,
+    Extension,
 }
 
 impl SortBy {
-    pub(super) const MENU: [(Self, &'static str); 5] = [
-        (Self::Name, "Sortowanie według nazwy"),
-        (Self::Created, "Sortowanie według daty utworzenia"),
-        (Self::Modified, "Sortowanie według daty modyfikacji"),
-        (Self::Type, "Sortowanie według typu pliku"),
-        (Self::Size, "Sortowanie według rozmiaru"),
+    const BY_ID: [Self; 6] = [Self::Name, Self::Created, Self::Modified, Self::Type, Self::Size, Self::Extension];
+    pub(super) const MENU_ORDER: [Self; 6] = [
+        Self::Name, Self::Extension, Self::Created, Self::Modified, Self::Type, Self::Size,
     ];
+
+    pub(super) const fn command_name(self) -> &'static str {
+        match self {
+            Self::Name => "Sortuj według nazwy",
+            Self::Extension => "Sortuj według rozszerzenia",
+            Self::Created => "Sortuj według daty utworzenia",
+            Self::Modified => "Sortuj według daty modyfikacji",
+            Self::Type => "Sortuj według typu pliku",
+            Self::Size => "Sortuj według rozmiaru",
+        }
+    }
+
+    pub(super) fn criterion(self) -> &'static str {
+        self.command_name().strip_prefix("Sortuj ").unwrap_or(self.command_name())
+    }
+
+    pub(super) const fn toggle_menu_id(self) -> u16 {
+        IDM_SORT_TOGGLE_FIRST + self as u16
+    }
+
+    pub(super) const fn direction_menu_id(self, descending: bool) -> u16 {
+        let first = match self {
+            Self::Extension => IDM_SORT_EXTENSION,
+            _ => IDM_SORT_FIRST + 2 * self as u16,
+        };
+        first + descending as u16
+    }
+
+    pub(super) fn from_direction_menu_id(id: u16) -> Option<(Self, bool)> {
+        Self::BY_ID.into_iter().find_map(|by| {
+            [false, true].into_iter().find(|&descending| by.direction_menu_id(descending) == id)
+                .map(|descending| (by, descending))
+        })
+    }
+
+    pub(super) const fn from_index(index: usize) -> Option<Self> {
+        if index < Self::BY_ID.len() { Some(Self::BY_ID[index]) } else { None }
+    }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct PanelSort {
     pub(super) by: SortBy,
@@ -130,6 +191,14 @@ impl Default for PanelSort {
 }
 
 impl PanelSort {
+    pub(super) fn cycle(self, by: SortBy) -> Self {
+        Self { by, descending: self.by == by && !self.descending, ..self }
+    }
+
+    pub(super) fn direction_label(descending: bool) -> &'static str {
+        if descending { "Malejąco" } else { "Rosnąco" }
+    }
+
     pub(super) fn apply(self, entries: &mut [PanelEntry]) {
         match self.by {
             SortBy::Name => self.sort(entries, |_| Some(())),
@@ -137,6 +206,14 @@ impl PanelSort {
             SortBy::Modified => self.sort(entries, |entry| entry.modified_label.clone()),
             SortBy::Type => self.sort(entries, |entry| entry.type_label.clone()),
             SortBy::Size => self.sort(entries, |entry| entry.size_bytes),
+            SortBy::Extension => self.sort(entries, |entry| {
+                if entry.kind == EntryKind::File {
+                    Path::new(&entry.name).extension().and_then(|extension| extension.to_str())
+                        .map(str::to_lowercase)
+                } else {
+                    None
+                }
+            }),
         }
     }
 

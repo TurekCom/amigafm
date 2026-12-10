@@ -1,0 +1,491 @@
+use super::*;
+use command_picker::{Entry, Mode, Target};
+use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+
+const HISTORY_LIMIT: usize = 64;
+
+#[derive(Clone)]
+pub(super) enum Position {
+    Path(PathBuf),
+    Named(EntryKind, String),
+}
+
+impl Position {
+    fn at(entry: &PanelEntry) -> Self {
+        entry
+            .path
+            .clone()
+            .map_or_else(|| Self::Named(entry.kind, entry.name.clone()), Self::Path)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Visit {
+    location: PanelLocation,
+    selection: Option<Position>,
+}
+
+impl Visit {
+    pub fn to_location(location: PanelLocation, selection: Option<Position>) -> Self {
+        Self {
+            location,
+            selection,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PanelHistory {
+    visits: Vec<Visit>,
+    cursor: Option<usize>,
+    pending: Option<usize>,
+}
+
+impl PanelHistory {
+    fn follow_local_moves(&mut self, changes: &file_undo::Changes) {
+        for visit in &mut self.visits {
+            visit.location.follow_local_moves(changes);
+            if !matches!(visit.location, PanelLocation::Remote(_))
+                && let Some(Position::Path(path)) = &mut visit.selection
+            {
+                changes.follow_moves(path);
+            }
+        }
+    }
+
+    pub fn save_cursor(&mut self, entry: Option<&PanelEntry>) {
+        if let (Some(cursor), Some(entry)) = (self.cursor, entry) {
+            self.visits[cursor].selection = Some(Position::at(entry));
+        }
+    }
+
+    fn next_index(&self, forward: bool) -> Option<usize> {
+        let cursor = self.cursor?;
+        if forward {
+            (cursor + 1 < self.visits.len()).then_some(cursor + 1)
+        } else {
+            cursor.checked_sub(1)
+        }
+    }
+
+    pub fn can_step(&self, forward: bool) -> bool {
+        self.pending.is_none() && self.next_index(forward).is_some()
+    }
+
+    pub fn retarget(&mut self, location: &PanelLocation) {
+        if self
+            .pending
+            .is_some_and(|target| self.visits[target].location != *location)
+        {
+            self.pending = None;
+        }
+    }
+
+    fn start_step(&mut self, forward: bool) -> Option<Visit> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let target = self.next_index(forward)?;
+        self.pending = Some(target);
+        Some(self.visits[target].clone())
+    }
+
+    pub fn cancel_failed_step(&mut self) -> Option<Visit> {
+        self.pending.take()?;
+        self.cursor.map(|cursor| self.visits[cursor].clone())
+    }
+
+    pub fn loaded(&mut self, location: &PanelLocation, entry: Option<&PanelEntry>) {
+        let selection = entry.map(Position::at);
+        if let Some(target) = self.pending.take()
+            && self.visits[target].location == *location
+        {
+            self.cursor = Some(target);
+            self.visits[target].selection = selection;
+            return;
+        }
+        if let Some(cursor) = self.cursor {
+            if self.visits[cursor].location == *location {
+                self.visits[cursor].selection = selection;
+                return;
+            }
+            self.visits.truncate(cursor + 1);
+        }
+        self.visits.push(Visit {
+            location: location.clone(),
+            selection,
+        });
+        if self.visits.len() > HISTORY_LIMIT {
+            self.visits.remove(0);
+        }
+        self.cursor = Some(self.visits.len() - 1);
+    }
+}
+
+impl PanelLocation {
+    pub(super) fn follow_local_moves(&mut self, changes: &file_undo::Changes) -> bool {
+        match self {
+            Self::Filesystem(path) => changes.follow_moves(path),
+            Self::Archive(archive) => changes.follow_moves(&mut archive.archive_path),
+            _ => false,
+        }
+    }
+}
+
+pub(super) fn windows_folder(id: &windows::core::GUID) -> windows::core::Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
+
+    let path = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None)? };
+    let folder = unsafe { PathBuf::from(OsString::from_wide(path.as_wide())) };
+    unsafe { CoTaskMemFree(Some(path.0.cast())) };
+    Ok(folder)
+}
+
+impl AppState {
+    pub(super) unsafe fn retarget_local_panels(&mut self, changes: &file_undo::Changes) -> [bool; 2] {
+        let mut reloaded = [false; 2];
+        if !changes.iter().any(|change| matches!(change, file_undo::PathChange::Moved { .. })) {
+            return reloaded;
+        }
+        for (index, reloaded) in reloaded.iter_mut().enumerate() {
+            let panel = &mut self.panels[index];
+            panel.history.follow_local_moves(changes);
+            panel.filter.follow_local_moves(changes);
+            changes.follow_moves(&mut panel.last_filesystem_path);
+            if !panel.location.follow_local_moves(changes) {
+                continue;
+            }
+            if let PanelLocation::Filesystem(path) = &panel.location {
+                panel.last_filesystem_path = path.clone();
+            }
+            for entry in &mut panel.entries {
+                if let Some(path) = &mut entry.path {
+                    changes.follow_moves(path);
+                }
+            }
+            panel.marked = panel.marked.drain().map(|mut path| {
+                changes.follow_moves(&mut path);
+                path
+            }).collect();
+            panel.range_selection = None;
+            let preferred = panel.pending_select.take().map(|mut path| {
+                changes.follow_moves(&mut path);
+                path
+            }).or_else(|| panel.selected_entry().and_then(|entry| entry.path.clone()));
+            *reloaded = true;
+            if let Err(error) = self.refresh_panel_after_mutation(index, preferred) {
+                self.report_error(error);
+            }
+        }
+        reloaded
+    }
+
+    pub(super) unsafe fn show_drive_picker(&mut self, panel_index: usize) {
+        let drives = GetLogicalDrives();
+        let entries: Vec<_> = drive_letters(drives)
+            .map(|letter| Entry {
+                search_name: None,
+                target: Target::Drive(letter),
+                label: format!("Dysk {}", char::from(letter)),
+            })
+            .collect();
+        let preferred = self.panels[panel_index]
+            .current_dir()
+            .and_then(|path| {
+                let std::path::Component::Prefix(prefix) = path.components().next()? else {
+                    return None;
+                };
+                let std::path::Prefix::Disk(letter) = prefix.kind() else {
+                    return None;
+                };
+                Some(Target::Drive(letter))
+            })
+            .or_else(|| entries.first().map(|entry| entry.target));
+        match command_picker::show_at(
+            self.hwnd,
+            Mode::Drives(panel_index),
+            &entries,
+            preferred,
+            &self.nvda,
+        ) {
+            Ok(Some(Target::Drive(letter))) => {
+                self.open_local_location(
+                    panel_index,
+                    PathBuf::from(format!("{}:\\", char::from(letter))),
+                    None,
+                );
+            }
+            Ok(_) => {}
+            Err(error) => self.report_error(error),
+        }
+    }
+
+    pub(super) unsafe fn go_to_path(&mut self, panel_index: usize) {
+        let base = self.panels[panel_index].current_dir_owned();
+        let mut initial = base
+            .as_deref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        loop {
+            let Some(value) = show_input_dialog(
+                self.hwnd,
+                "Przejdź do ścieżki",
+                "Ścieżka pliku lub folderu",
+                &initial,
+                Some(&self.nvda),
+            ) else {
+                return;
+            };
+            let result = typed_path(&value, base.as_deref()).and_then(|path| {
+                let info = fs::metadata(&path)
+                    .map_err(|error| format!("Nie można odczytać ścieżki. {error}"))?;
+                if info.is_dir() {
+                    Ok((path, None))
+                } else if info.is_file() {
+                    let parent = path
+                        .parent()
+                        .ok_or_else(|| "Nie można ustalić folderu pliku".to_string())?
+                        .to_path_buf();
+                    Ok((parent, Some(path)))
+                } else {
+                    Err("Podaj ścieżkę pliku lub folderu".to_string())
+                }
+            });
+            match result {
+                Ok((directory, file)) => {
+                    self.open_local_location(panel_index, directory, file);
+                    return;
+                }
+                Err(error) => {
+                    // Report the problem before reopening with the same text selected.
+                    self.notify(error);
+                    initial = value;
+                }
+            }
+        }
+    }
+
+    pub(super) unsafe fn open_windows_folder(
+        &mut self,
+        panel_index: usize,
+        id: &windows::core::GUID,
+        label: &str,
+    ) {
+        match windows_folder(id) {
+            Ok(directory) => self.open_local_location(panel_index, directory, None),
+            Err(error) => self.report_error(format!("Folder {label} jest niedostępny. {error}")),
+        }
+    }
+
+    pub(super) unsafe fn open_local_location(
+        &mut self,
+        panel_index: usize,
+        directory: PathBuf,
+        file: Option<PathBuf>,
+    ) {
+        if file.is_some()
+            && self.panels[panel_index].filter.active()
+            && self.panels[panel_index].current_dir() == Some(directory.as_path())
+        {
+            self.clear_panel_filter(panel_index);
+        }
+        self.open_visit(
+            panel_index,
+            Visit {
+                location: PanelLocation::Filesystem(directory),
+                selection: file.map(Position::Path),
+            },
+        );
+    }
+
+    pub(super) unsafe fn step_panel_history(&mut self, panel_index: usize, forward: bool) {
+        if let Some(visit) = self.panels[panel_index].history.start_step(forward) {
+            self.open_visit(panel_index, visit);
+        }
+    }
+
+    pub(super) unsafe fn open_visit(&mut self, panel_index: usize, visit: Visit) {
+        self.request_visit(panel_index, visit);
+        self.focus_panel(panel_index, false);
+    }
+
+    pub(super) unsafe fn request_visit(&mut self, panel_index: usize, visit: Visit) {
+        self.set_visited_location(panel_index, visit.location);
+        let path = match &visit.selection {
+            Some(Position::Path(path)) => Some(path.as_path()),
+            _ => None,
+        };
+        if let Err(error) = self.refresh_and_keep(panel_index, path) {
+            self.report_error(error);
+            return;
+        }
+        if let Some(Position::Named(kind, name)) = visit.selection {
+            self.panels[panel_index].pending_key = Some((kind, name));
+        }
+    }
+
+    pub(super) unsafe fn open_named_location(
+        &mut self,
+        panel_index: usize,
+        location: PanelLocation,
+        name: String,
+    ) {
+        self.set_visited_location(panel_index, location);
+        self.request_panel_entries(panel_index, None, false, Some(name));
+        self.focus_panel(panel_index, false);
+    }
+
+    fn set_visited_location(&mut self, panel_index: usize, location: PanelLocation) {
+        let panel = &mut self.panels[panel_index];
+        panel.location = location;
+        panel.search_state = None;
+        if let PanelLocation::Filesystem(path) = &panel.location {
+            panel.last_filesystem_path = path.clone();
+        }
+    }
+}
+
+fn drive_letters(mask: u32) -> impl Iterator<Item = u8> {
+    (0..26u8)
+        .filter(move |&index| mask & (1u32 << index) != 0)
+        .map(|index| b'A' + index)
+}
+
+pub(super) fn typed_path(text: &str, base: Option<&Path>) -> Result<PathBuf, String> {
+    let text = text.trim();
+    let text = text
+        .strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))
+        .unwrap_or(text);
+    if text.is_empty() {
+        return Err("Wpisz ścieżkę pliku lub folderu".to_string());
+    }
+    if let [letter, b':'] = text.as_bytes()
+        && letter.is_ascii_alphabetic()
+    {
+        return Ok(PathBuf::from(format!("{text}\\")));
+    }
+    let path = Path::new(text);
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    if matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
+    ) {
+        return Err("Wpisz pełną ścieżkę z dyskiem".to_string());
+    }
+    base.map(|directory| directory.join(path))
+        .ok_or_else(|| "Wpisz pełną ścieżkę pliku lub folderu".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_paths_accept_drives_unc_and_local_relative_paths() {
+        let base = Path::new(r"D:\Dokumenty");
+        assert_eq!(typed_path("C:", Some(base)).unwrap(), PathBuf::from(r"C:\"));
+        assert_eq!(
+            typed_path(r#""\\serwer\muzyka\A B.wav""#, None).unwrap(),
+            PathBuf::from(r"\\serwer\muzyka\A B.wav")
+        );
+        assert_eq!(
+            typed_path("plan.md", Some(base)).unwrap(),
+            base.join("plan.md")
+        );
+        assert!(typed_path("C:plan.md", Some(base)).is_err());
+        assert!(typed_path("plan.md", None).is_err());
+    }
+
+    #[test]
+    fn history_has_a_back_and_forward_path_and_keeps_current_on_failure() {
+        let mut history = PanelHistory::default();
+        let first = PanelLocation::Drives;
+        let second = PanelLocation::Filesystem(PathBuf::from(r"C:\"));
+        let third = PanelLocation::Filesystem(PathBuf::from(r"D:\"));
+        history.loaded(&first, None);
+        history.loaded(&second, None);
+        assert!(
+            history
+                .start_step(false)
+                .is_some_and(|visit| visit.location == first)
+        );
+        assert!(
+            history
+                .cancel_failed_step()
+                .is_some_and(|visit| visit.location == second)
+        );
+        assert!(history.start_step(false).is_some());
+        history.loaded(&first, None);
+        assert!(
+            history
+                .start_step(true)
+                .is_some_and(|visit| visit.location == second)
+        );
+        history.loaded(&second, None);
+        assert!(history.start_step(false).is_some());
+        history.loaded(&first, None);
+        history.loaded(&third, None);
+        assert!(!history.can_step(true));
+        assert!(
+            history
+                .start_step(false)
+                .is_some_and(|visit| visit.location == first)
+        );
+    }
+
+    #[test]
+    fn history_rebases_a_pending_visit_and_keeps_the_forward_visit() {
+        let from = PathBuf::from(r"D:\Projekty");
+        let to = PathBuf::from(r"C:\Nowe\Projekty");
+        let inside = PanelLocation::Filesystem(from.join("Dane"));
+        let unrelated = PanelLocation::Filesystem(PathBuf::from(r"D:\Obok"));
+        let mut history = PanelHistory::default();
+        history.loaded(&inside, None);
+        history.visits[0].selection = Some(Position::Path(from.join(r"Dane\Plan.md")));
+        history.loaded(&unrelated, None);
+        assert!(history.start_step(false).is_some());
+
+        let mut changes = file_undo::Changes::default();
+        changes.record_move(&from, &to);
+        history.follow_local_moves(&changes);
+        let moved = PanelLocation::Filesystem(to.join("Dane"));
+        assert_eq!(history.visits[0].location, moved);
+        assert!(matches!(&history.visits[0].selection, Some(Position::Path(path))
+            if *path == to.join(r"Dane\Plan.md")));
+        history.retarget(&moved);
+        history.loaded(&moved, None);
+        assert!(history.start_step(true).is_some_and(|visit| visit.location == unrelated));
+    }
+
+    #[test]
+    fn archive_location_rebases_the_container_and_keeps_the_internal_folder() {
+        let from = PathBuf::from(r"D:\Projekty");
+        let to = PathBuf::from(r"C:\Nowe\Projekty");
+        let inside_path = PathBuf::from(r"Dokumenty\Plany");
+        let mut location = PanelLocation::Archive(ArchiveLocation {
+            archive_path: from.join("Kopie.zip"),
+            inside_path: inside_path.clone(),
+        });
+        let mut changes = file_undo::Changes::default();
+        changes.record_move(&from, &to);
+        assert!(location.follow_local_moves(&changes));
+        assert_eq!(location, PanelLocation::Archive(ArchiveLocation {
+            archive_path: to.join("Kopie.zip"), inside_path,
+        }));
+    }
+
+    #[test]
+    fn drive_picker_uses_assigned_letters_only() {
+        assert_eq!(
+            drive_letters((1 << 2) | (1 << 5) | (1 << 25)).collect::<Vec<_>>(),
+            b"CFZ"
+        );
+        assert_eq!(drive_letters(0).count(), 0);
+    }
+}

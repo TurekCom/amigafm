@@ -1,0 +1,1190 @@
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::Accessibility::{
+    CLSID_AccPropServices, IAccPropServices, Name_Property_GUID, PROPID_ACC_NAME,
+};
+use windows::core::PCWSTR;
+use windows_sys::Win32::Graphics::Gdi::DEFAULT_GUI_FONT;
+use windows_sys::Win32::UI::Controls::{
+    BST_CHECKED, ICC_TAB_CLASSES, NMHDR, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW,
+    TCM_SETCURSEL, TCN_SELCHANGE,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    IsWindowEnabled, VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LSHIFT, VK_RCONTROL, VK_RETURN, VK_RSHIFT,
+    VK_TAB,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    BM_CLICK, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, CB_GETDROPPEDSTATE,
+    CB_SHOWDROPDOWN, CBN_CLOSEUP, CBN_DROPDOWN, CBN_SELENDCANCEL, CHILDID_SELF, CREATESTRUCTW,
+    EN_CHANGE, EN_SETFOCUS, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, HWND_BOTTOM,
+    IsChild, IsDialogMessageW, IsWindow, OBJID_CLIENT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetWindowPos, WM_NOTIFY, WM_SETFONT, WM_SYSCHAR, WM_SYSKEYDOWN, WS_GROUP,
+};
+
+use super::*;
+use file_apps::ExtensionGroups;
+use indexed_recent::ExcludedFolders;
+use progress_io::ProgressSpeech;
+use shortcut_bindings::{Bindings, KeyChord};
+
+const CLASS: &str = "AmigaFmPreferences";
+const SEARCH: u16 = 3801;
+const COMMANDS: u16 = 3802;
+const CHANGE: u16 = 3803;
+const REMOVE: u16 = 3804;
+const RESTORE: u16 = 3805;
+const RESTORE_ALL: u16 = 3806;
+const SAVE: u16 = 3807;
+const CANCEL: u16 = 3808;
+const PROGRESS: u16 = 3809;
+const EXTENSIONS: u16 = 3810;
+const RECENT_EXCLUSIONS: u16 = 3811;
+const WM_RESTORE_PROGRESS_SELECTION: u32 = WM_APP + 1;
+const GENERAL_PAGE: u8 = 0;
+const SHORTCUTS_PAGE: u8 = 1;
+const APPLICATIONS_PAGE: u8 = 2;
+const ACCESSIBILITY_PAGE: u8 = 3;
+const AUDIO_PAGE: u8 = 4;
+const FILE_OPERATIONS_PAGE: u8 = 5;
+const HISTORY_PAGE: u8 = 6;
+const PAGES: [&str; 7] = ["Ogólne", "Skróty klawiszowe", "Aplikacje według rozszerzenia", "Dostępność", "Audio", "Operacje plikowe", "Historia plików"];
+const EXTENSIONS_LABEL: &str = "Rozszerzenia we wspólnych listach";
+const EXTENSIONS_HINT: &str = "Wpisz jedną grupę w każdym wierszu, np. .md, .markdown, .txt. Pierwsze rozszerzenie wskazuje listę aplikacji i przypisania dla całej grupy. Puste pole pozostawia osobną listę dla każdego rozszerzenia.";
+const EXCLUSIONS_LABEL: &str = "Wykluczone foldery";
+const EXCLUSIONS_HINT: &str = "Wpisz jedną pełną ścieżkę w każdym wierszu. Foldery i ich podfoldery będą pomijane w nowych i zmienionych plikach z indeksu Windows.";
+
+const GENERAL_OPTION_COUNT: usize = 11;
+const AUDIO_OPTIONS_START: usize = 20;
+const FILE_OPTIONS_START: usize = 23;
+const CHECK_OPTIONS: [&str; 25] = [
+    "Podawaj rozmiar pliku",
+    "Podawaj typ pliku",
+    "Podawaj datę utworzenia",
+    "Podawaj datę modyfikacji",
+    "Wyświetlaj katalogi na początku listy",
+    "Pokazuj ukryte pliki i foldery",
+    "Odczytuj nazwę panelu przy przełączaniu",
+    "Otwieraj od razu ulubiony plik przypisany do cyfry",
+    "Sprawdzaj aktualizacje przy uruchomieniu",
+    "Otwieraj nowy plik tekstowy po utworzeniu",
+    "Pomijaj foldery systemu i aplikacji w nowych i zmienionych plikach",
+    "Odczytuj krótki komunikat po zmianie zaznaczenia",
+    "Pokazuj krótki komunikat brajlowski po zmianie zaznaczenia",
+    "Potwierdzaj wybór cyfrą klawiszem Enter",
+    "Odczytuj komunikat przy otwieraniu widoków historii plików",
+    "Odczytuj dodatkowe komunikaty o wykonanych operacjach",
+    "Odczytuj ścieżkę folderu w historii plików i wynikach wyszukiwania",
+    "Odczytuj parametry pliku w historii i wynikach wyszukiwania",
+    "Odczytuj liczbę elementów po wejściu do folderu lub odświeżeniu listy",
+    "Otwieraj tekst PDF automatycznie po naciśnięciu F3",
+    "Rozpoczynaj odtwarzanie po naciśnięciu F3",
+    "Zapamiętuj miejsce odtwarzania lokalnych plików",
+    media_window::AUDIO_ANNOUNCEMENTS_LABEL,
+    "Potwierdzaj przenoszenie plików do Kosza Windows",
+    "Potwierdzaj trwałe usuwanie plików",
+];
+const PROGRESS_LABEL: &str = "Odczyt procentów pozostałych operacji";
+const PROGRESS_OPTIONS: [(ProgressSpeech, &str); 5] = [
+    (ProgressSpeech::One, "Co 1 punkt procentowy"),
+    (ProgressSpeech::Five, "Co 5 punktów procentowych"),
+    (
+        ProgressSpeech::Ten,
+        "Co 10 punktów procentowych",
+    ),
+    (ProgressSpeech::TwentyFive, "Co 25 punktów procentowych"),
+    (ProgressSpeech::ResultOnly, "Bez odczytu postępu (domyślnie)"),
+];
+const ACCESSIBLE_NAME_PROPERTIES: [windows::core::GUID; 2] = [PROPID_ACC_NAME, Name_Property_GUID];
+
+#[derive(Clone)]
+struct Draft {
+    view: ViewOptions,
+    open_favorites: bool,
+    auto_update: bool,
+    progress_speech: ProgressSpeech,
+    shortcuts: Bindings,
+    extension_groups: ExtensionGroups,
+    excluded_recent_folders: ExcludedFolders,
+}
+
+impl Draft {
+    fn checks(&self) -> [bool; CHECK_OPTIONS.len()] {
+        [
+            self.view.show_size,
+            self.view.show_type,
+            self.view.show_created,
+            self.view.show_modified,
+            self.view.sort.folders_first,
+            self.view.show_hidden,
+            self.view.announce_panel_switches,
+            self.open_favorites,
+            self.auto_update,
+            self.view.open_new_text_file,
+            self.view.omit_application_folders_from_recent,
+            self.view.speak_mark_changes,
+            self.view.braille_mark_changes,
+            self.view.confirm_numbered_choice_with_enter,
+            self.view.announce_history_views,
+            self.view.announce_extra_actions,
+            self.view.announce_collection_folder,
+            self.view.announce_collection_details,
+            self.view.announce_folder_item_count,
+            self.view.open_pdf_text_in_preview,
+            self.view.audio_autoplay,
+            self.view.audio_resume,
+            self.view.audio_announcements,
+            self.view.confirm_recycle,
+            self.view.confirm_permanent_delete,
+        ]
+    }
+
+    fn update_checks(&mut self, values: [bool; CHECK_OPTIONS.len()]) {
+        let [
+            size,
+            kind,
+            created,
+            modified,
+            folders,
+            show_hidden,
+            announce_panel_switches,
+            open_favorites,
+            auto_update,
+            open_new_text_file,
+            omit_application_folders_from_recent,
+            speak_mark_changes,
+            braille_mark_changes,
+            confirm_numbered_choice_with_enter,
+            announce_history_views,
+            announce_extra_actions,
+            announce_collection_folder,
+            announce_collection_details,
+            announce_folder_item_count,
+            open_pdf_text_in_preview,
+            audio_autoplay,
+            audio_resume,
+            audio_announcements,
+            confirm_recycle,
+            confirm_permanent_delete,
+        ] = values;
+        self.view.show_size = size;
+        self.view.show_type = kind;
+        self.view.show_created = created;
+        self.view.show_modified = modified;
+        self.view.sort.folders_first = folders;
+        self.view.show_hidden = show_hidden;
+        self.view.announce_panel_switches = announce_panel_switches;
+        self.open_favorites = open_favorites;
+        self.auto_update = auto_update;
+        self.view.open_new_text_file = open_new_text_file;
+        self.view.omit_application_folders_from_recent = omit_application_folders_from_recent;
+        self.view.speak_mark_changes = speak_mark_changes;
+        self.view.braille_mark_changes = braille_mark_changes;
+        self.view.confirm_numbered_choice_with_enter = confirm_numbered_choice_with_enter;
+        self.view.announce_history_views = announce_history_views;
+        self.view.announce_extra_actions = announce_extra_actions;
+        self.view.announce_collection_folder = announce_collection_folder;
+        self.view.announce_collection_details = announce_collection_details;
+        self.view.announce_folder_item_count = announce_folder_item_count;
+        self.view.open_pdf_text_in_preview = open_pdf_text_in_preview;
+        self.view.audio_autoplay = audio_autoplay;
+        self.view.audio_resume = audio_resume;
+        self.view.audio_announcements = audio_announcements;
+        self.view.confirm_recycle = confirm_recycle;
+        self.view.confirm_permanent_delete = confirm_permanent_delete;
+    }
+}
+
+struct Row {
+    action: PanelAction,
+    name: String,
+}
+
+struct Capture {
+    action: PanelAction,
+    pending: Option<KeyChord>,
+}
+
+struct Dialog<'a> {
+    draft: Draft,
+    rows: &'a [Row],
+    visible: Vec<usize>,
+    nvda: &'a NvdaController,
+    tabs: HWND,
+    page: u8,
+    checks: [HWND; CHECK_OPTIONS.len()],
+    progress_label: HWND,
+    progress_combo: HWND,
+    progress_before_drop: Option<usize>,
+    search_label: HWND,
+    search: HWND,
+    list_label: HWND,
+    list: HWND,
+    change: HWND,
+    remove: HWND,
+    restore: HWND,
+    restore_all: HWND,
+    status: HWND,
+    extension_hint: HWND,
+    extension_label: HWND,
+    extension_groups: HWND,
+    extension_status: HWND,
+    exclusions_hint: HWND,
+    exclusions_label: HWND,
+    exclusions: HWND,
+    exclusions_status: HWND,
+    save: HWND,
+    cancel: HWND,
+    capture: Option<Capture>,
+    event: u16,
+}
+
+pub(super) unsafe fn register() -> Result<(), String> {
+    let mut controls = INITCOMMONCONTROLSEX {
+        dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_TAB_CLASSES,
+    };
+    if InitCommonControlsEx(&mut controls) == 0 {
+        return Err(last_error_message(
+            "Nie udało się przygotować kart ustawień",
+        ));
+    }
+    register_class(CLASS, Some(window_proc))
+}
+
+impl AppState {
+    pub(super) unsafe fn show_preferences(&mut self) {
+        self.show_preferences_at(GENERAL_PAGE);
+    }
+
+    pub(super) unsafe fn show_recent_file_preferences(&mut self) {
+        self.show_preferences_at(HISTORY_PAGE);
+    }
+
+    unsafe fn show_preferences_at(&mut self, mut page: u8) {
+        let mut rows: Vec<_> = shortcut_bindings::actions()
+            .filter(|&action| shortcut_bindings::editable(action))
+            .map(|action| {
+                let name = match action {
+                    PanelAction::FavoriteSlot(digit) => {
+                        format!("Przejdź do ulubionego, klawisz {}", favorites::slot_label(digit))
+                    }
+                    PanelAction::AssignFavoriteSlot(digit) => {
+                        format!("Przypisz do ulubionego, klawisz {}", favorites::slot_label(digit))
+                    }
+                    PanelAction::QuickFilterSlot(digit) => format!("Zastosuj szybki filtr przypisany do cyfry {digit}"),
+                    _ => panel_commands::menu_name_for_action(action)
+                        .unwrap_or_else(|| self.action_description(action))
+                        .trim_end_matches('…')
+                        .to_string(),
+                };
+                Row { action, name }
+            })
+            .collect();
+        rows.sort_by_cached_key(|row| row.name.to_lowercase());
+        let mut draft = Draft {
+            view: self.view_options,
+            open_favorites: self.settings.favorites.options.open_file_on_shortcut,
+            auto_update: self.settings.check_updates_on_start,
+            progress_speech: self.settings.progress_speech,
+            shortcuts: self.settings.keyboard_shortcuts.clone(),
+            extension_groups: self.settings.file_application_groups.clone(),
+            excluded_recent_folders: self.settings.excluded_recent_folders.clone(),
+        };
+        loop {
+            let result = show(self.hwnd, &rows, &self.nvda, draft, page);
+            let (next, selected_page) = match result {
+                Ok(Some(values)) => values,
+                Ok(None) => return,
+                Err(error) => {
+                    self.report_error(error);
+                    return;
+                }
+            };
+            draft = next;
+            page = selected_page;
+            let old_view = self.view_options;
+            let old_settings = self.settings.clone();
+            let reload_local = old_view.show_hidden != draft.view.show_hidden;
+            let changed_view = ViewOptions {
+                announce_panel_switches: draft.view.announce_panel_switches,
+                speak_mark_changes: draft.view.speak_mark_changes,
+                braille_mark_changes: draft.view.braille_mark_changes,
+                open_new_text_file: draft.view.open_new_text_file,
+                omit_application_folders_from_recent: draft.view.omit_application_folders_from_recent,
+                confirm_numbered_choice_with_enter: draft.view.confirm_numbered_choice_with_enter,
+                announce_history_views: draft.view.announce_history_views,
+                announce_extra_actions: draft.view.announce_extra_actions,
+                announce_collection_details: draft.view.announce_collection_details,
+                announce_folder_item_count: draft.view.announce_folder_item_count,
+                open_pdf_text_in_preview: draft.view.open_pdf_text_in_preview,
+                audio_autoplay: draft.view.audio_autoplay,
+                audio_resume: draft.view.audio_resume,
+                audio_announcements: draft.view.audio_announcements,
+                confirm_recycle: draft.view.confirm_recycle,
+                confirm_permanent_delete: draft.view.confirm_permanent_delete,
+                ..old_view
+            } != draft.view;
+            self.view_options = draft.view;
+            self.settings.favorites.options.open_file_on_shortcut = draft.open_favorites;
+            self.settings.check_updates_on_start = draft.auto_update;
+            self.settings.progress_speech = draft.progress_speech;
+            self.settings.keyboard_shortcuts = draft.shortcuts.clone();
+            self.settings.file_application_groups = draft.extension_groups.clone();
+            self.settings.excluded_recent_folders = draft.excluded_recent_folders.clone();
+            match self.save_settings() {
+                Ok(()) => {
+                    if changed_view {
+                        if let Err(error) = self.refresh_view_options(reload_local) {
+                            self.report_error(error);
+                        }
+                    } else {
+                        self.create_menu();
+                    }
+                    self.notify("Zapisano ustawienia");
+                    return;
+                }
+                Err(error) => {
+                    self.settings = old_settings;
+                    self.view_options = old_view;
+                    self.report_error(format!("Nie udało się zapisać ustawień. {error}"));
+                }
+            }
+        }
+    }
+}
+
+unsafe fn show(
+    owner: HWND,
+    rows: &[Row],
+    nvda: &NvdaController,
+    draft: Draft,
+    page: u8,
+) -> Result<Option<(Draft, u8)>, String> {
+    let previous_focus = GetFocus();
+    let mut dialog = Dialog {
+        draft,
+        rows,
+        visible: Vec::new(),
+        nvda,
+        page,
+        tabs: null_mut(),
+        checks: [null_mut(); CHECK_OPTIONS.len()],
+        progress_label: null_mut(),
+        progress_combo: null_mut(),
+        progress_before_drop: None,
+        search_label: null_mut(),
+        search: null_mut(),
+        list_label: null_mut(),
+        list: null_mut(),
+        change: null_mut(),
+        remove: null_mut(),
+        restore: null_mut(),
+        restore_all: null_mut(),
+        status: null_mut(),
+        extension_hint: null_mut(),
+        extension_label: null_mut(),
+        extension_groups: null_mut(),
+        extension_status: null_mut(),
+        exclusions_hint: null_mut(),
+        exclusions_label: null_mut(),
+        exclusions: null_mut(),
+        exclusions_status: null_mut(),
+        save: null_mut(),
+        cancel: null_mut(),
+        capture: None,
+        event: 0,
+    };
+    EnableWindow(owner, 0);
+    let hwnd = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+        wide(CLASS).as_ptr(),
+        wide("Ustawienia Amiga FM").as_ptr(),
+        WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        778,
+        525,
+        owner,
+        null_mut(),
+        GetModuleHandleW(null()),
+        (&mut dialog as *mut Dialog<'_>).cast(),
+    );
+    if hwnd.is_null() {
+        EnableWindow(owner, 1);
+        SetFocus(previous_focus);
+        return Err(last_error_message("Nie udało się otworzyć ustawień"));
+    }
+    let _apartment = ComApartment::new();
+    let accessibility: Option<IAccPropServices> =
+        CoCreateInstance(&CLSID_AccPropServices, None, CLSCTX_INPROC_SERVER).ok();
+    let named_controls = [
+        (
+            windows::Win32::Foundation::HWND(dialog.progress_combo),
+            PROGRESS_LABEL,
+        ),
+        (
+            windows::Win32::Foundation::HWND(dialog.extension_groups),
+            EXTENSIONS_LABEL,
+        ),
+        (windows::Win32::Foundation::HWND(dialog.exclusions), EXCLUSIONS_LABEL),
+    ];
+    if let Some(services) = &accessibility {
+        for (control, name) in named_controls {
+            let label = wide(name);
+            for property in ACCESSIBLE_NAME_PROPERTIES {
+                let _ = services.SetHwndPropStr(
+                    control,
+                    OBJID_CLIENT as u32,
+                    CHILDID_SELF,
+                    property,
+                    PCWSTR(label.as_ptr()),
+                );
+            }
+        }
+    }
+    ShowWindow(hwnd, SW_SHOW);
+    SetFocus(if page == HISTORY_PAGE { dialog.exclusions } else { dialog.tabs });
+
+    let mut message: MSG = std::mem::zeroed();
+    let saved = loop {
+        match GetMessageW(&mut message, null_mut(), 0, 0) {
+            -1 => break false,
+            0 => {
+                PostQuitMessage(message.wParam as i32);
+                break false;
+            }
+            _ => {}
+        }
+        let consumed_key = matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+            && (message.hwnd == hwnd || IsChild(hwnd, message.hwnd) != 0)
+            && dialog.key(hwnd, &message);
+        let consumed_access_key = dialog.capture.is_none()
+            && message.message == WM_SYSCHAR
+            && IsDialogMessageW(hwnd, &mut message) != 0;
+        if !consumed_key && !consumed_access_key {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        match std::mem::take(&mut dialog.event) {
+            SAVE => {
+                if dialog.read_edit_settings() {
+                    break true;
+                }
+            }
+            CANCEL => break false,
+            0 => {}
+            event => dialog.manage(hwnd, event),
+        }
+    };
+    if saved {
+        let selected = SendMessageW(dialog.progress_combo, CB_GETCURSEL, 0, 0);
+        if let Some(&(mode, _)) = PROGRESS_OPTIONS.get(selected as usize) {
+            dialog.draft.progress_speech = mode;
+        }
+    }
+    if let Some(services) = &accessibility {
+        for (control, _) in named_controls {
+            let _ = services.ClearHwndProps(
+                control,
+                OBJID_CLIENT as u32,
+                CHILDID_SELF,
+                &ACCESSIBLE_NAME_PROPERTIES,
+            );
+        }
+    }
+    EnableWindow(owner, 1);
+    DestroyWindow(hwnd);
+    let focus = if !previous_focus.is_null() && IsWindow(previous_focus) != 0 {
+        previous_focus
+    } else {
+        owner
+    };
+    SetFocus(focus);
+    Ok(saved.then_some((dialog.draft, dialog.page)))
+}
+
+impl Dialog<'_> {
+    unsafe fn read_edit_settings(&mut self) -> bool {
+        self.draft.update_checks(self.checks.map(|hwnd| SendMessageW(hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED as isize));
+        let groups = match ExtensionGroups::from_text(&read_window_text(self.extension_groups)) {
+            Ok(groups) => groups,
+            Err(error) => {
+                self.edit_error(APPLICATIONS_PAGE, self.extension_groups, self.extension_status, &error);
+                return false;
+            }
+        };
+        let exclusions = match ExcludedFolders::from_text(&read_window_text(self.exclusions), self.draft.view) {
+            Ok(exclusions) => exclusions,
+            Err(error) => {
+                self.edit_error(HISTORY_PAGE, self.exclusions, self.exclusions_status, &error);
+                return false;
+            }
+        };
+        self.draft.extension_groups = groups;
+        self.draft.excluded_recent_folders = exclusions;
+        true
+    }
+
+    unsafe fn edit_error(&mut self, page: u8, edit: HWND, status: HWND, error: &str) {
+        self.select_page(page);
+        SetWindowTextW(status, wide(error).as_ptr());
+        SetFocus(edit);
+        self.nvda.speak_non_interrupting(error);
+    }
+
+    unsafe fn key(&mut self, hwnd: HWND, message: &MSG) -> bool {
+        let key = message.wParam as u16;
+        let modifiers = panel_key_modifiers();
+        let focused = GetFocus();
+        if super::is_repeated_dialog_action(message)
+            && (key == VK_ESCAPE || (focused != self.extension_groups && focused != self.exclusions))
+        {
+            return true;
+        }
+        if self.capture.is_some() {
+            if matches!(key, VK_ESCAPE | VK_RETURN) && modifiers == Modifiers::NONE {
+                if key == VK_ESCAPE {
+                    self.capture = None;
+                    self.set_status("Anulowano zmianę skrótu");
+                    SetFocus(self.list);
+                } else if let Some(Capture {
+                    action,
+                    pending: Some(chord),
+                }) = self.capture.as_ref()
+                {
+                    let (action, chord) = (*action, *chord);
+                    self.capture = None;
+                    self.change_bindings(hwnd, action, vec![chord]);
+                } else {
+                    self.set_status("Najpierw naciśnij nową kombinację klawiszy");
+                }
+                return true;
+            }
+            if message.lParam & (1 << 30) != 0
+                || matches!(
+                    key,
+                    VK_CONTROL
+                        | VK_SHIFT
+                        | VK_MENU
+                        | VK_LCONTROL
+                        | VK_RCONTROL
+                        | VK_LSHIFT
+                        | VK_RSHIFT
+                        | VK_LMENU
+                        | VK_RMENU
+                )
+            {
+                return true;
+            }
+            let chord = KeyChord::new(key, modifiers);
+            let capture = self.capture.as_mut().unwrap();
+            if !chord.can_assign() || (modifiers.control && modifiers.alt && !left_alt_only()) {
+                capture.pending = None;
+                self.set_status("Ta kombinacja jest zarezerwowana. Wybierz inny skrót.");
+                return true;
+            }
+            capture.pending = Some(chord);
+            let label = chord.label().unwrap_or_default();
+            self.set_status(&format!("{label}. Enter zatwierdza, Escape anuluje."));
+            return true;
+        }
+        if focused == self.progress_combo
+            && modifiers == Modifiers::NONE
+            && matches!(key, VK_ESCAPE | VK_RETURN)
+        {
+            if SendMessageW(focused, CB_GETDROPPEDSTATE, 0, 0) != 0 {
+                if key == VK_ESCAPE {
+                    let previous = self.progress_before_drop.take();
+                    SendMessageW(focused, CB_SHOWDROPDOWN, 0, 0);
+                    if let Some(previous) = previous {
+                        SendMessageW(focused, CB_SETCURSEL, previous, 0);
+                    }
+                    return true;
+                }
+                return false;
+            }
+            if key == VK_RETURN {
+                SendMessageW(focused, CB_SHOWDROPDOWN, 1, 0);
+                return true;
+            }
+        }
+        match key {
+            VK_ESCAPE => self.event = CANCEL,
+            VK_TAB if ctrl_pressed() => {
+                let step = if modifiers.shift { PAGES.len() - 1 } else { 1 };
+                self.select_page(((usize::from(self.page) + step) % PAGES.len()) as u8);
+                SetFocus(self.tabs);
+                self.announce_page();
+            }
+            VK_TAB => {
+                let mut order = vec![self.tabs];
+                match self.page {
+                    GENERAL_PAGE => {
+                        order.extend_from_slice(&self.checks[..GENERAL_OPTION_COUNT]);
+                        order.push(self.progress_combo);
+                    }
+                    SHORTCUTS_PAGE => order.extend([
+                        self.search,
+                        self.list,
+                        self.change,
+                        self.remove,
+                        self.restore,
+                        self.restore_all,
+                    ]),
+                    APPLICATIONS_PAGE => order.push(self.extension_groups),
+                    ACCESSIBILITY_PAGE => order.extend_from_slice(&self.checks[GENERAL_OPTION_COUNT..AUDIO_OPTIONS_START]),
+                    AUDIO_PAGE => order.extend_from_slice(&self.checks[AUDIO_OPTIONS_START..FILE_OPTIONS_START]),
+                    FILE_OPERATIONS_PAGE => order.extend_from_slice(&self.checks[FILE_OPTIONS_START..]),
+                    HISTORY_PAGE => order.push(self.exclusions),
+                    _ => {}
+                }
+                order.extend([self.save, self.cancel]);
+                order.retain(|&control| IsWindowEnabled(control) != 0);
+                focus_in_order(&order, focused, modifiers.shift);
+            }
+            VK_DOWN if focused == self.search && !self.visible.is_empty() => {
+                SetFocus(self.list);
+            }
+            VK_RETURN if focused == self.list && !self.visible.is_empty() => self.event = CHANGE,
+            VK_RETURN if focused == self.search && !self.visible.is_empty() => {
+                SetFocus(self.list);
+            }
+            VK_RETURN if focused == self.extension_groups || focused == self.exclusions => return false,
+            VK_RETURN if focused != self.tabs && focused != self.search && focused != self.list => {
+                SendMessageW(focused, BM_CLICK, 0, 0);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    unsafe fn set_status(&self, message: &str) {
+        SetWindowTextW(self.status, wide(message).as_ptr());
+        self.nvda.speak_non_interrupting(message);
+    }
+
+    unsafe fn manage(&mut self, hwnd: HWND, event: u16) {
+        self.capture = None;
+        if event == RESTORE_ALL {
+            if confirm_yes_no(
+                hwnd,
+                "Przywróć domyślne skróty",
+                "Przywrócić domyślne przypisania wszystkich skrótów?".into(),
+                self.nvda,
+            ) {
+                self.draft.shortcuts = Bindings::default();
+                self.rebuild_list();
+                self.set_status(
+                    "Przywrócono domyślne skróty. Zapisz ustawienia, aby zastosować zmiany.",
+                );
+                self.focus_results();
+            }
+            return;
+        }
+        let Some(row) = self.selection().map(|index| &self.rows[index]) else {
+            return;
+        };
+        let action = row.action;
+        match event {
+            CHANGE => {
+                self.capture = Some(Capture {
+                    action,
+                    pending: None,
+                });
+                let label = self.draft.shortcuts.labels(action);
+                let label = if label.is_empty() {
+                    "brak przypisanego skrótu"
+                } else {
+                    &label
+                };
+                self.set_status(&format!(
+                    "{}, {label}. Naciśnij nową kombinację. Escape anuluje.",
+                    row.name
+                ));
+                SetFocus(self.change);
+            }
+            REMOVE => self.change_bindings(hwnd, action, Vec::new()),
+            RESTORE => self.change_bindings(hwnd, action, Bindings::default_chords(action)),
+            _ => {}
+        }
+    }
+
+    unsafe fn change_bindings(&mut self, hwnd: HWND, action: PanelAction, chords: Vec<KeyChord>) {
+        let conflicts = self.draft.shortcuts.conflicts(action, &chords);
+        if conflicts
+            .iter()
+            .any(|&item| !shortcut_bindings::editable(item))
+        {
+            self.set_status("Ta kombinacja służy do poruszania się po panelach");
+        } else {
+            let names = conflicts
+                .iter()
+                .filter_map(|&item| self.rows.iter().find(|row| row.action == item))
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if names.is_empty()
+                || confirm_yes_no(
+                    hwnd,
+                    "Zastąp przypisanie skrótu",
+                    format!(
+                        "Skrót jest używany w panelach przez: {names}. Zastąpić to przypisanie?"
+                    ),
+                    self.nvda,
+                )
+            {
+                self.draft.shortcuts.replace(action, chords);
+                self.rebuild_list();
+                self.set_status("Zmieniono przypisanie. Zapisz ustawienia, aby zastosować zmiany.");
+            } else {
+                self.set_status("Zachowano dotychczasowe przypisania");
+            }
+        }
+        self.focus_results();
+    }
+
+    unsafe fn focus_results(&self) {
+        SetFocus(if self.visible.is_empty() {
+            self.search
+        } else {
+            self.list
+        });
+    }
+
+    unsafe fn selection(&self) -> Option<usize> {
+        let index = SendMessageW(self.list, LB_GETCURSEL, 0, 0);
+        self.visible.get(index as usize).copied()
+    }
+
+    unsafe fn rebuild_list(&mut self) {
+        let prior = self.selection();
+        self.visible.clear();
+        let filter = read_window_text(self.search).to_lowercase();
+        SendMessageW(self.list, LB_RESETCONTENT, 0, 0);
+        for (index, row) in self.rows.iter().enumerate() {
+            let labels = self.draft.shortcuts.labels(row.action);
+            let name = row_label(row, &labels, self.draft.shortcuts.has_override(row.action));
+            let matching = name.to_lowercase();
+            if filter
+                .split_whitespace()
+                .all(|word| matching.contains(word))
+            {
+                self.visible.push(index);
+                SendMessageW(self.list, LB_ADDSTRING, 0, wide(&name).as_ptr() as LPARAM);
+            }
+        }
+        if self.visible.is_empty() {
+            SendMessageW(
+                self.list,
+                LB_ADDSTRING,
+                0,
+                wide("Brak wyników").as_ptr() as LPARAM,
+            );
+        } else {
+            let selected = prior
+                .and_then(|index| self.visible.iter().position(|&item| item == index))
+                .unwrap_or(0);
+            SendMessageW(self.list, LB_SETCURSEL, selected, 0);
+        }
+        self.set_button_availability();
+    }
+
+    unsafe fn set_button_availability(&self) {
+        let action = self.selection().map(|index| self.rows[index].action);
+        EnableWindow(self.change, i32::from(action.is_some()));
+        EnableWindow(
+            self.remove,
+            i32::from(action.is_some_and(|action| !self.draft.shortcuts.chords(action).is_empty())),
+        );
+        EnableWindow(
+            self.restore,
+            i32::from(action.is_some_and(|action| self.draft.shortcuts.has_override(action))),
+        );
+        EnableWindow(
+            self.restore_all,
+            i32::from(self.draft.shortcuts != Bindings::default()),
+        );
+    }
+
+    unsafe fn select_page(&mut self, page: u8) {
+        self.page = page;
+        SendMessageW(self.tabs, TCM_SETCURSEL, usize::from(page), 0);
+        self.show_page();
+    }
+
+    fn announce_page(&self) {
+        self.nvda.speak_non_interrupting(PAGES[usize::from(self.page)]);
+    }
+
+    unsafe fn show_page(&self) {
+        let visibility = |page| if self.page == page { SW_SHOW } else { SW_HIDE };
+        for &control in self.checks[..GENERAL_OPTION_COUNT].iter().chain([&self.progress_label, &self.progress_combo]) {
+            ShowWindow(control, visibility(GENERAL_PAGE));
+        }
+        for &control in &self.checks[GENERAL_OPTION_COUNT..AUDIO_OPTIONS_START] {
+            ShowWindow(control, visibility(ACCESSIBILITY_PAGE));
+        }
+        for &control in &self.checks[AUDIO_OPTIONS_START..FILE_OPTIONS_START] {
+            ShowWindow(control, visibility(AUDIO_PAGE));
+        }
+        for &control in &self.checks[FILE_OPTIONS_START..] {
+            ShowWindow(control, visibility(FILE_OPERATIONS_PAGE));
+        }
+        for control in [
+            self.search_label,
+            self.search,
+            self.list_label,
+            self.list,
+            self.change,
+            self.remove,
+            self.restore,
+            self.restore_all,
+            self.status,
+        ] {
+            ShowWindow(control, visibility(SHORTCUTS_PAGE));
+        }
+        for control in [
+            self.extension_hint,
+            self.extension_label,
+            self.extension_groups,
+            self.extension_status,
+        ] {
+            ShowWindow(control, visibility(APPLICATIONS_PAGE));
+        }
+        for control in [self.exclusions_hint, self.exclusions_label, self.exclusions, self.exclusions_status] {
+            ShowWindow(control, visibility(HISTORY_PAGE));
+        }
+    }
+}
+
+fn row_label(row: &Row, shortcuts: &str, changed: bool) -> String {
+    if shortcuts.is_empty() {
+        format!("{}, brak przypisanego skrótu", row.name)
+    } else {
+        let status = if changed { "zmieniony" } else { "domyślny" };
+        format!("{}, {shortcuts}, {status}", row.name)
+    }
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCCREATE => {
+            let create = &*(lparam as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        }
+        _ => {}
+    }
+    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Dialog<'_>;
+    if let Some(dialog) = state.as_mut() {
+        match msg {
+            WM_CREATE => return if create_controls(hwnd, dialog) { 0 } else { -1 },
+            WM_CLOSE => {
+                dialog.event = CANCEL;
+                return 0;
+            }
+            WM_RESTORE_PROGRESS_SELECTION => {
+                SendMessageW(dialog.progress_combo, CB_SETCURSEL, wparam, 0);
+                return 0;
+            }
+            WM_NOTIFY => {
+                let header = &*(lparam as *const NMHDR);
+                if header.hwndFrom == dialog.tabs && header.code == TCN_SELCHANGE {
+                    dialog.capture = None;
+                    dialog.page = SendMessageW(dialog.tabs, TCM_GETCURSEL, 0, 0)
+                        .clamp(0, PAGES.len() as isize - 1) as u8;
+                    dialog.show_page();
+                    dialog.announce_page();
+                }
+            }
+            WM_COMMAND => {
+                let id = loword(wparam as u32);
+                let code = hiword(wparam as u32);
+                match (id, code) {
+                    (PROGRESS, code) if code == CBN_DROPDOWN as u16 => {
+                        let selected = SendMessageW(dialog.progress_combo, CB_GETCURSEL, 0, 0);
+                        dialog.progress_before_drop = usize::try_from(selected).ok();
+                    }
+                    (PROGRESS, code) if code == CBN_SELENDCANCEL as u16 => {
+                        if let Some(previous) = dialog.progress_before_drop.take() {
+                            // Apply the original value after the native popup finishes closing.
+                            PostMessageW(hwnd, WM_RESTORE_PROGRESS_SELECTION, previous, 0);
+                        }
+                    }
+                    (PROGRESS, code) if code == CBN_CLOSEUP as u16 => {
+                        dialog.progress_before_drop = None;
+                    }
+                    (SEARCH, code) if code == EN_CHANGE as u16 && !dialog.list.is_null() => {
+                        dialog.rebuild_list()
+                    }
+                    (SEARCH, code) if code == EN_SETFOCUS as u16 => dialog
+                        .nvda
+                        .speak_non_interrupting("Szukaj polecenia, pole edycji"),
+                    (EXTENSIONS, code) if code == EN_CHANGE as u16 && !dialog.extension_status.is_null() => {
+                        SetWindowTextW(dialog.extension_status, wide("").as_ptr());
+                    }
+                    (EXTENSIONS, code) if code == EN_SETFOCUS as u16 => {
+                        dialog
+                            .nvda
+                            .speak_non_interrupting(&format!("{EXTENSIONS_LABEL}. {EXTENSIONS_HINT}"));
+                    }
+                    (RECENT_EXCLUSIONS, code) if code == EN_CHANGE as u16 && !dialog.exclusions_status.is_null() => {
+                        SetWindowTextW(dialog.exclusions_status, wide("").as_ptr());
+                    }
+                    (RECENT_EXCLUSIONS, code) if code == EN_SETFOCUS as u16 => {
+                        dialog.nvda.speak_non_interrupting("Jedna pełna ścieżka folderu w każdym wierszu.");
+                    }
+                    (COMMANDS, code) if code == LBN_SELCHANGE as u16 => {
+                        dialog.set_button_availability()
+                    }
+                    (COMMANDS, code) if code == LBN_DBLCLK as u16 => dialog.event = CHANGE,
+                    (CHANGE | REMOVE | RESTORE | RESTORE_ALL | SAVE | CANCEL, code)
+                        if code == BN_CLICKED as u16 =>
+                    {
+                        dialog.event = id
+                    }
+                    _ => {}
+                }
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe fn create_controls(hwnd: HWND, dialog: &mut Dialog<'_>) -> bool {
+    let font = GetStockObject(DEFAULT_GUI_FONT) as WPARAM;
+    let control = |class: &str, title: &str, id: u16, style: u32, rect: [i32; 4]| {
+        let [left, top, width, height] = rect;
+        let handle = CreateWindowExW(
+            0,
+            wide(class).as_ptr(),
+            wide(title).as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            left,
+            top,
+            width,
+            height,
+            hwnd,
+            usize::from(id) as HMENU,
+            GetModuleHandleW(null()),
+            null_mut(),
+        );
+        if !handle.is_null() {
+            SendMessageW(handle, WM_SETFONT, font, 1);
+        }
+        handle
+    };
+    let button = |label: &str, id, rect| {
+        control("BUTTON", label, id, WS_TABSTOP | BS_PUSHBUTTON as u32, rect)
+    };
+    dialog.tabs = control(
+        "SysTabControl32",
+        "",
+        0,
+        WS_TABSTOP | WS_CLIPSIBLINGS,
+        [10, 10, 737, 413],
+    );
+    if dialog.tabs.is_null() {
+        return false;
+    }
+    for (index, label) in PAGES.iter().enumerate() {
+        let mut title = wide(label);
+        let mut item: TCITEMW = std::mem::zeroed();
+        item.mask = TCIF_TEXT;
+        item.pszText = title.as_mut_ptr();
+        if SendMessageW(
+            dialog.tabs,
+            TCM_INSERTITEMW,
+            index,
+            (&item as *const TCITEMW) as LPARAM,
+        ) == -1
+        {
+            return false;
+        }
+    }
+    SendMessageW(dialog.tabs, TCM_SETCURSEL, usize::from(dialog.page), 0);
+    for (index, label) in CHECK_OPTIONS.iter().enumerate() {
+        let row = match index {
+            FILE_OPTIONS_START.. => index - FILE_OPTIONS_START,
+            AUDIO_OPTIONS_START.. => index - AUDIO_OPTIONS_START,
+            GENERAL_OPTION_COUNT.. => index - GENERAL_OPTION_COUNT,
+            _ => index,
+        };
+        let check = control(
+            "BUTTON",
+            label,
+            0,
+            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            [26, 50 + row as i32 * 29, 680, 27],
+        );
+        let value = dialog.draft.checks()[index];
+        SendMessageW(
+            check,
+            BM_SETCHECK,
+            if value { BST_CHECKED as usize } else { 0 },
+            0,
+        );
+        dialog.checks[index] = check;
+    }
+    dialog.progress_label = control("STATIC", PROGRESS_LABEL, 0, 0, [26, 370, 696, 20]);
+    dialog.progress_combo = control(
+        "COMBOBOX",
+        "",
+        PROGRESS,
+        WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+        [26, 392, 696, 138],
+    );
+    for (index, &(mode, label)) in PROGRESS_OPTIONS.iter().enumerate() {
+        if SendMessageW(
+            dialog.progress_combo,
+            CB_ADDSTRING,
+            0,
+            wide(label).as_ptr() as LPARAM,
+        ) < 0
+        {
+            return false;
+        }
+        if mode == dialog.draft.progress_speech {
+            SendMessageW(dialog.progress_combo, CB_SETCURSEL, index, 0);
+        }
+    }
+    dialog.search_label = control("STATIC", "&Szukaj polecenia", 0, WS_GROUP, [26, 49, 696, 20]);
+    dialog.search = control(
+        "EDIT",
+        "",
+        SEARCH,
+        WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        [26, 71, 696, 26],
+    );
+    dialog.list_label = control(
+        "STATIC",
+        "Polecenia i przypisania",
+        0,
+        0,
+        [26, 105, 696, 20],
+    );
+    dialog.list = control(
+        "LISTBOX",
+        "",
+        COMMANDS,
+        WS_TABSTOP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY as u32,
+        [26, 128, 696, 185],
+    );
+    dialog.change = button("Zmień skrót…", CHANGE, [26, 322, 138, 30]);
+    dialog.remove = button("Usuń skrót", REMOVE, [174, 322, 122, 30]);
+    dialog.restore = button("Przywróć domyślny", RESTORE, [306, 322, 162, 30]);
+    dialog.restore_all = button(
+        "Przywróć wszystkie domyślne…",
+        RESTORE_ALL,
+        [478, 322, 244, 30],
+    );
+    dialog.status = control("STATIC", "", 0, 0, [26, 360, 696, 48]);
+    dialog.extension_hint = control(
+        "STATIC",
+        EXTENSIONS_HINT,
+        0,
+        0,
+        [26, 49, 696, 55],
+    );
+    dialog.extension_label = control(
+        "STATIC",
+        "&Rozszerzenia we wspólnych listach",
+        0,
+        WS_GROUP,
+        [26, 108, 696, 20],
+    );
+    dialog.extension_groups = control(
+        "EDIT",
+        &dialog.draft.extension_groups.text(),
+        EXTENSIONS,
+        WS_TABSTOP | WS_BORDER | WS_VSCROLL | (ES_AUTOVSCROLL | ES_MULTILINE | ES_WANTRETURN) as u32,
+        [26, 130, 696, 176],
+    );
+    dialog.extension_status = control("STATIC", "", 0, 0, [26, 316, 696, 50]);
+    dialog.exclusions_hint = control("STATIC", EXCLUSIONS_HINT, 0, 0, [26, 49, 696, 53]);
+    dialog.exclusions_label = control("STATIC", "&Wykluczone foldery", 0, WS_GROUP, [26, 108, 696, 20]);
+    dialog.exclusions = control(
+        "EDIT",
+        &dialog.draft.excluded_recent_folders.text(),
+        RECENT_EXCLUSIONS,
+        WS_TABSTOP | WS_BORDER | WS_VSCROLL | (ES_AUTOVSCROLL | ES_MULTILINE | ES_WANTRETURN) as u32,
+        [26, 130, 696, 176],
+    );
+    dialog.exclusions_status = control("STATIC", "", 0, 0, [26, 316, 696, 50]);
+    dialog.save = button("&Zapisz", SAVE, [510, 437, 104, 31]);
+    dialog.cancel = button("&Anuluj", CANCEL, [628, 437, 104, 31]);
+    let valid = dialog
+        .checks
+        .iter()
+        .chain(
+            [
+                dialog.progress_label,
+                dialog.progress_combo,
+                dialog.search_label,
+                dialog.search,
+                dialog.list_label,
+                dialog.list,
+                dialog.change,
+                dialog.remove,
+                dialog.restore,
+                dialog.restore_all,
+                dialog.status,
+                dialog.extension_hint,
+                dialog.extension_label,
+                dialog.extension_groups,
+                dialog.extension_status,
+                dialog.exclusions_hint,
+                dialog.exclusions_label,
+                dialog.exclusions,
+                dialog.exclusions_status,
+                dialog.save,
+                dialog.cancel,
+            ]
+            .iter(),
+        )
+        .all(|control| !control.is_null());
+    if valid {
+        SetWindowPos(
+            dialog.tabs,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        dialog.rebuild_list();
+        dialog.show_page();
+    }
+    valid
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_rows_use_intentional_names_and_status() {
+        let row = Row {
+            action: PanelAction::Refresh,
+            name: "Odśwież".into(),
+        };
+        assert_eq!(
+            row_label(&row, "Ctrl+R, F12", false),
+            "Odśwież, Ctrl+R, F12, domyślny"
+        );
+        assert_eq!(
+            row_label(&row, "", true),
+            "Odśwież, brak przypisanego skrótu"
+        );
+    }
+}

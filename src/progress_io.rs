@@ -1,4 +1,4 @@
-use super::{ItemCounts, ProgressEvent, ProgressReporter, WM_PROGRESS_EVENT, build_progress_lines};
+use super::{ItemCounts, ProgressEvent, ProgressReporter, WM_PROGRESS_EVENT, build_measured_progress_lines};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::{
@@ -8,6 +8,66 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::PostMessageW};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "u8", into = "u8")]
+#[repr(u8)]
+pub(super) enum ProgressSpeech {
+    #[default]
+    ResultOnly = 0,
+    One = 1,
+    Five = 5,
+    Ten = 10,
+    TwentyFive = 25,
+}
+
+impl From<u8> for ProgressSpeech {
+    fn from(value: u8) -> Self {
+        match value {
+            0 => Self::ResultOnly,
+            1 => Self::One,
+            5 => Self::Five,
+            10 => Self::Ten,
+            25 => Self::TwentyFive,
+            _ => Self::default(),
+        }
+    }
+}
+
+impl From<ProgressSpeech> for u8 {
+    fn from(mode: ProgressSpeech) -> Self {
+        mode as u8
+    }
+}
+
+pub(super) struct SpokenProgress {
+    mode: ProgressSpeech,
+    last_percent: u8,
+    last_spoken_at: Instant,
+}
+
+impl SpokenProgress {
+    pub(super) fn new(mode: ProgressSpeech, started_at: Instant) -> Self {
+        Self {
+            mode,
+            last_percent: 0,
+            last_spoken_at: started_at,
+        }
+    }
+
+    pub(super) fn observe(&mut self, percent: u8, now: Instant) -> Option<u8> {
+        if self.mode == ProgressSpeech::ResultOnly
+            || percent >= 100
+            || percent.saturating_sub(self.last_percent) < u8::from(self.mode)
+            || now.duration_since(self.last_spoken_at) < Duration::from_secs(1)
+        {
+            return None;
+        }
+        self.last_percent = percent;
+        self.last_spoken_at = now;
+        Some(percent)
+    }
+}
 
 pub(super) fn copy_sized(
     reader: impl Read,
@@ -61,11 +121,42 @@ pub(super) fn percent(done: ItemCounts, total: ItemCounts) -> Option<u8> {
     (d > 0).then(|| (n.saturating_mul(100) / d).min(100) as u8)
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct PublicationProgress {
+    pub(super) pending: Option<ItemCounts>,
+    pub(super) skipped: ItemCounts,
+}
+
+pub(super) struct Measurements {
+    pub(super) transferred: ItemCounts,
+    pub(super) saved: ItemCounts,
+    pub(super) total: ItemCounts,
+    pub(super) percent: Option<u8>,
+}
+
+impl PublicationProgress {
+    pub(super) fn measure(self, transferred: ItemCounts, total: ItemCounts) -> Measurements {
+        let settled = self.pending.unwrap_or(transferred);
+        let saved = ItemCounts {
+            files: settled.files.saturating_sub(self.skipped.files),
+            directories: settled.directories.saturating_sub(self.skipped.directories),
+            bytes: settled.bytes.saturating_sub(self.skipped.bytes),
+        };
+        let percent = if self.pending.is_some() {
+            percent(transferred, total).map(|value| value.min(99))
+        } else {
+            percent(transferred, total)
+        };
+        Measurements { transferred, saved, total, percent }
+    }
+}
+
 pub(super) struct Meter<T> {
     inner: T,
     raw: ItemCounts,
     total: ItemCounts,
     phase: Phase,
+    publication: PublicationProgress,
     sender: Sender<ProgressEvent>,
     window: usize,
     cancel: Arc<AtomicBool>,
@@ -85,12 +176,13 @@ impl<T> Meter<T> {
             raw: p.processed,
             total: p.total,
             phase: p.phase,
+            publication: p.publication,
             sender: p.sender.clone(),
             window: p.notify_hwnd as usize,
             cancel: p.cancel_flag.clone(),
             started: p.started_at,
             last: Instant::now(),
-            previous: percent(p.phase.visible(p.processed), p.total),
+            previous: p.measurements().percent,
             action: p.action,
             status: p.status.clone(),
             current: p.current.clone(),
@@ -109,20 +201,19 @@ impl<T> Meter<T> {
             return;
         }
         self.raw.bytes = self.raw.bytes.saturating_add(n as u64);
-        let visible = self.phase.visible(self.raw);
-        let value = percent(visible, self.total);
+        let measured = self.publication.measure(self.phase.visible(self.raw), self.total);
+        let value = measured.percent;
         if value == self.previous && self.last.elapsed() < Duration::from_millis(250) {
             return;
         }
         self.last = Instant::now();
         self.previous = value;
-        let lines = build_progress_lines(
+        let lines = build_measured_progress_lines(
             self.action,
             &self.status,
             self.current.as_deref(),
             self.destination.as_deref(),
-            visible,
-            self.total,
+            measured,
             self.started.elapsed(),
         );
         if self
@@ -154,5 +245,63 @@ impl<T: Write> Write for Meter<T> {
     }
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PersistedAppSettings;
+
+    #[test]
+    fn announces_current_progress_at_most_once_a_second_without_catching_up() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut spoken = SpokenProgress::new(ProgressSpeech::Ten, start);
+        assert_eq!(spoken.observe(25, after(250)), None);
+        assert_eq!(spoken.observe(35, after(1000)), Some(35));
+        assert_eq!(spoken.observe(55, after(1250)), None);
+        assert_eq!(spoken.observe(42, after(2000)), None);
+        assert_eq!(spoken.observe(57, after(2010)), Some(57));
+        assert_eq!(spoken.observe(52, after(3010)), None);
+        assert_eq!(spoken.observe(100, after(3010)), None);
+        assert_eq!(spoken.observe(99, after(3100)), Some(99));
+    }
+
+    #[test]
+    fn each_setting_controls_intermediate_announcements() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(2);
+        for mode in [
+            ProgressSpeech::One,
+            ProgressSpeech::Five,
+            ProgressSpeech::Ten,
+            ProgressSpeech::TwentyFive,
+        ] {
+            let step = u8::from(mode);
+            let mut spoken = SpokenProgress::new(mode, start);
+            assert_eq!(spoken.observe(step - 1, now), None);
+            assert_eq!(spoken.observe(step, now), Some(step));
+        }
+        let mut result_only = SpokenProgress::new(ProgressSpeech::ResultOnly, start);
+        assert_eq!(result_only.observe(50, now), None);
+        assert_eq!(result_only.observe(99, now), None);
+    }
+
+    #[test]
+    fn progress_is_quiet_by_default_and_preserves_explicit_choices() {
+        let read = |json| serde_json::from_str::<PersistedAppSettings>(json).unwrap();
+        assert_eq!(read("{}").progress_speech, ProgressSpeech::ResultOnly);
+        let unknown = read(r#"{"progress_speech":7,"check_updates_on_start":true}"#);
+        assert_eq!(unknown.progress_speech, ProgressSpeech::ResultOnly);
+        assert!(unknown.check_updates_on_start);
+        assert_eq!(read(r#"{"progress_speech":10}"#).progress_speech, ProgressSpeech::Ten);
+
+        let selected = read(r#"{"progress_speech":0}"#);
+        assert_eq!(selected.progress_speech, ProgressSpeech::ResultOnly);
+        assert_eq!(
+            serde_json::to_value(selected).unwrap()["progress_speech"],
+            0
+        );
     }
 }
