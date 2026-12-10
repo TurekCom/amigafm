@@ -444,7 +444,21 @@ struct PickerOptions<'a> {
 pub(super) struct FavoritePosition {
     query: String,
     row: Option<usize>,
+    pub(super) announcement: Option<String>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FavoriteEdit {
+    Assign(u8),
+    Remove,
+}
+
+pub(super) struct FavoriteUpdate {
+    pub entries: Option<Vec<Entry>>,
+    pub announcement: String,
+}
+
+type EditFavorite<'a> = dyn FnMut(HWND, usize, FavoriteEdit) -> Option<FavoriteUpdate> + 'a;
 
 struct FavoriteList<'a> {
     bindings: &'a Bindings,
@@ -452,6 +466,7 @@ struct FavoriteList<'a> {
     names: &'a [String],
     position: &'a mut FavoritePosition,
     announce: bool,
+    edit: &'a mut EditFavorite<'a>,
 }
 
 pub(super) unsafe fn register() -> Result<(), String> {
@@ -557,20 +572,21 @@ pub(super) unsafe fn show_watched_changes(
     Ok((target, position))
 }
 
-pub(super) unsafe fn show_favorites(
+pub(super) unsafe fn show_favorites<'a>(
     owner: HWND,
     view: FavoriteView,
-    entries: &[Entry],
+    entries: &'a [Entry],
     preferred: Option<Target>,
-    nvda: &NvdaController,
-    bindings: &Bindings,
-    favorites: &[Favorite],
-    names: &[String],
-    position: &mut FavoritePosition,
+    nvda: &'a NvdaController,
+    bindings: &'a Bindings,
+    favorites: &'a [Favorite],
+    names: &'a [String],
+    position: &'a mut FavoritePosition,
     announce: bool,
+    edit: &'a mut EditFavorite<'a>,
 ) -> Result<Option<Target>, String> {
     show_dialog(owner, Mode::Favorites(view), Cow::Borrowed(entries), preferred, nvda, PickerOptions {
-        favorite_list: Some(FavoriteList { bindings, favorites, names, position, announce }),
+        favorite_list: Some(FavoriteList { bindings, favorites, names, position, announce, edit }),
         ..Default::default()
     })
 }
@@ -721,6 +737,9 @@ unsafe fn show_dialog<'a>(
             .speak_non_interrupting(&format!("{}, pole edycji", mode.input_label()));
     }
 
+    if let Some(announcement) = state.favorite_list.as_mut().and_then(|list| list.position.announcement.take()) {
+        state.nvda.speak_non_interrupting(&announcement);
+    }
     if options.refresh_index {
         state.start_index_refresh(hwnd);
     }
@@ -1616,7 +1635,7 @@ impl Picker<'_> {
             if favorite.is_some() {
                 lines.push("Alt+D – zarządzaj wskazanym wpisem. Wybierz Skrót, aby zmienić przypisanie.".into());
             }
-            lines.push("Skrót pojawia się po nazwie ulubionego. Listę wszystkich przypisań otworzysz przez Zarządzaj, następnie Skrót. Skróty przejścia i przypisania działają także w Ulubionych.".into());
+            lines.push("Usunięcie jest ogłaszane i zostawia fokus na liście. Skrót pojawia się po nazwie ulubionego. Skrót przypisania zapisuje wskazaną pozycję i zostawia fokus na liście. Enter albo skrót przejścia otwiera folder. Listę wszystkich przypisań otworzysz przez Zarządzaj, następnie Skrót.".into());
             show_info_prompt(hwnd, "Skróty listy ulubionych", lines, Some(self.nvda));
             return true;
         }
@@ -1628,7 +1647,7 @@ impl Picker<'_> {
                 let label = list.bindings.labels(action);
                 self.nvda.speak(&match action {
                     PanelAction::FavoriteSlot(digit) => format!("{label} – Przejdź do ulubionego pod klawiszem {}", super::favorites::slot_label(digit)),
-                    PanelAction::AssignFavoriteSlot(digit) => format!("{label} – Przypisz wskazany wpis do klawisza {}", super::favorites::slot_label(digit)),
+                    PanelAction::AssignFavoriteSlot(digit) => format!("{label} – Przypisz wskazany wpis do klawisza {} i pozostań na liście", super::favorites::slot_label(digit)),
                     _ => unreachable!(),
                 });
                 return true;
@@ -1639,10 +1658,7 @@ impl Picker<'_> {
                     self.done = true;
                 }
                 PanelAction::AssignFavoriteSlot(digit) => {
-                    self.choose(Some(FavoriteAction::AssignSlot(digit)));
-                    if !self.done {
-                        self.nvda.speak("Wybierz wpis do przypisania");
-                    }
+                    self.edit_favorite(hwnd, FavoriteEdit::Assign(digit));
                 }
                 _ => unreachable!(),
             }
@@ -1665,7 +1681,11 @@ impl Picker<'_> {
             let Some(row) = self.selected_index() else { return true };
             if let Target::Favorite { index, .. } = self.entries[row].target {
                 if list.favorites.get(index).is_some_and(|favorite| command.is_available(favorite)) {
-                    self.choose(Some(command));
+                    if command == FavoriteAction::Remove {
+                        self.edit_favorite(hwnd, FavoriteEdit::Remove);
+                    } else {
+                        self.choose(Some(command));
+                    }
                 } else {
                     self.nvda.speak("Kopiowanie ścieżki działa dla ulubionych dostępnych dla Windows");
                 }
@@ -1673,6 +1693,33 @@ impl Picker<'_> {
             return true;
         }
         false
+    }
+
+    unsafe fn edit_favorite(&mut self, hwnd: HWND, operation: FavoriteEdit) {
+        let row = SendMessageW(self.list, LB_GETCURSEL, 0, 0) as usize;
+        let Some(&entry) = self.visible.get(row) else {
+            if matches!(operation, FavoriteEdit::Assign(_)) {
+                self.nvda.speak("Wybierz wpis do przypisania");
+            }
+            return;
+        };
+        let target = self.entries[entry].target;
+        let Target::Favorite { index, .. } = target else { return; };
+        let preferred = if operation == FavoriteEdit::Remove {
+            self.visible.get(row + 1).or_else(|| row.checked_sub(1).and_then(|previous| self.visible.get(previous)))
+                .map(|&entry| self.entries[entry].target)
+        } else {
+            Some(target)
+        };
+        let Some(result) = self.favorite_list.as_mut().and_then(|list| (list.edit)(hwnd, index, operation)) else {
+            return;
+        };
+        if let Some(entries) = result.entries {
+            let previous = entries.iter().position(|entry| Some(entry.target) == preferred);
+            self.entries = Cow::Owned(entries);
+            self.refresh_entries(previous);
+        }
+        self.nvda.speak_non_interrupting(&result.announcement);
     }
 
     unsafe fn choose(&mut self, favorite_action: Option<FavoriteAction>) {
@@ -2049,6 +2096,66 @@ unsafe extern "system" fn window_proc(
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn favorite_assignment_and_removal_keep_the_native_list_open_and_select_a_surviving_entry() {
+        let original = ["Nowe", "Robocze"].into_iter().enumerate().map(|(index, name)| Entry {
+            target: Target::Favorite { index, kind: FavoriteKind::Folder, action: None },
+            label: name.to_owned(),
+            search_name: Some(name.to_owned()),
+        }).collect::<Vec<_>>();
+        let mut updated = original.clone();
+        updated[1].label.push_str(", 2");
+        updated.swap(0, 1);
+        let mut edit = |_, index, operation| {
+            assert_eq!(index, 1);
+            if operation == FavoriteEdit::Remove {
+                Some(FavoriteUpdate { entries: Some(vec![original[0].clone()]), announcement: "Usunięto z ulubionych. Robocze".into() })
+            } else {
+                assert!(operation == FavoriteEdit::Assign(2));
+                Some(FavoriteUpdate { entries: Some(updated.clone()), announcement: "Przypisano klawisz 2. Robocze".into() })
+            }
+        };
+        let mut position = FavoritePosition::default();
+        let bindings = Bindings::default();
+        let nvda = NvdaController::silent();
+        unsafe {
+            let list = CreateWindowExW(0, wide("LISTBOX").as_ptr(), null(), 0, 0, 0, 320, 100,
+                null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            assert!(!list.is_null());
+            let mut picker = Picker {
+                mode: Mode::Favorites(FavoriteView::Folders), entries: Cow::Borrowed(&original), palette_search: None,
+                favorite_list: Some(FavoriteList { bindings: &bindings, favorites: &[], names: &[], position: &mut position,
+                    announce: false, edit: &mut edit }),
+                favorite_help: false, result_help: false, range_selection: None, require_enter: false, announce_history: false,
+                index: None, watched: None, watch_scan: None, files: None, details: None, nvda: &nvda,
+                visible: Vec::new(), name_jump: NameJump::default(), query: null_mut(), list,
+                accept: null_mut(), manage: null_mut(), favorite_views: [null_mut(); FavoriteView::OPTIONS.len()],
+                close: null_mut(), done: false, result: None,
+            };
+            picker.refresh_entries(Some(1));
+            assert_eq!(picker.selected_index(), Some(1));
+
+            picker.edit_favorite(null_mut(), FavoriteEdit::Assign(2));
+            assert!(!picker.done);
+            assert!(picker.result.is_none());
+            let selected = picker.selected_index().unwrap();
+            assert!(picker.entries[selected].target == original[1].target);
+            assert_eq!(picker.entries[selected].label, "Robocze, 2");
+
+            picker.edit_favorite(null_mut(), FavoriteEdit::Remove);
+            assert!(!picker.done);
+            assert!(picker.result.is_none());
+            let selected = picker.selected_index().unwrap();
+            assert!(picker.entries[selected].target == original[0].target);
+            assert_eq!(picker.entries[selected].label, "Nowe");
+
+            picker.choose(None);
+            assert!(picker.done);
+            assert!(picker.result == Some(original[0].target));
+            DestroyWindow(list);
+        }
+    }
 
     #[test]
     fn favorite_and_destination_jumps_use_names_instead_of_annotations_or_paths() {

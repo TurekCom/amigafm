@@ -311,6 +311,7 @@ const ID_DIALOG_NO: i32 = 3006;
 const ID_DIALOG_REPLACE: i32 = 3007;
 const ID_DIALOG_SKIP: i32 = 3008;
 const ID_DIALOG_KEEP_BOTH: i32 = 3085;
+const ID_DIALOG_CONFLICT_ALL: i32 = 3698;
 const ID_DIALOG_SEARCH_LOCAL: i32 = 3009;
 const ID_DIALOG_SEARCH_RECURSIVE: i32 = 3010;
 const ID_DIALOG_SEARCH_SCOPE: i32 = 3086;
@@ -2536,6 +2537,19 @@ impl PanelModel {
         Some((row, range_selection::adjacent_row(row, self.filter.len(count), forward)?))
     }
 
+    fn preferred_path_after_removal(&self, removed: &HashSet<PathBuf>) -> Option<PathBuf> {
+        let surviving = |index: usize| {
+            let path = self.entries.get(index)?.path.as_ref()?;
+            (!removed.contains(path)).then_some(path)
+        };
+        let visible = || self.filter.indices(self.entries.len());
+        visible()
+            .skip_while(|&index| index < self.selected)
+            .find_map(surviving)
+            .or_else(|| visible().take_while(|&index| index < self.selected).filter_map(surviving).last())
+            .cloned()
+    }
+
     fn select_path(&mut self, path: &Path) {
         if let Some(index) = self
             .entries
@@ -3171,6 +3185,7 @@ struct ProgressDialogState {
     cancel_flag: Arc<AtomicBool>,
     receiver: Receiver<ProgressEvent>,
     conflict_response_sender: Sender<ConflictChoice>,
+    conflict_policy: Option<ConflictPolicy>,
     shared_outcome: Arc<Mutex<WorkerOutcome>>,
     info_hwnd: HWND,
     action_hwnd: HWND,
@@ -3354,7 +3369,7 @@ enum ProgressEvent {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ConflictBackup {
     None,
     Recycled,
@@ -4666,11 +4681,13 @@ impl AppState {
     }
 
     unsafe fn create_controls(&mut self) -> Result<(), String> {
-        self.panels[0].label_hwnd = create_static(self.hwnd, IDC_LEFT_LABEL)?;
+        // Native accessibility obtains a list's name from its preceding label.
+        // Keep the filter label next to the edit control and the location next to the list.
         self.create_filter_controls(0)?;
+        self.panels[0].label_hwnd = create_static(self.hwnd, IDC_LEFT_LABEL)?;
         self.panels[0].list_hwnd = create_listbox(self.hwnd, IDC_LEFT_LIST)?;
-        self.panels[1].label_hwnd = create_static(self.hwnd, IDC_RIGHT_LABEL)?;
         self.create_filter_controls(1)?;
+        self.panels[1].label_hwnd = create_static(self.hwnd, IDC_RIGHT_LABEL)?;
         self.panels[1].list_hwnd = create_listbox(self.hwnd, IDC_RIGHT_LIST)?;
         self.status_hwnd = create_static(self.hwnd, IDC_STATUS)?;
 
@@ -7331,10 +7348,14 @@ impl AppState {
 
         if let Some(source_panel_index) = source_panel_index
             && Some(source_panel_index) != destination_panel_index
+            && !reloaded[source_panel_index]
         {
-            if !reloaded[source_panel_index]
-                && let Err(error) = self.refresh_panel_after_mutation(source_panel_index, None)
-            {
+            let preferred = if move_mode {
+                self.panels[source_panel_index].preferred_path_after_removal(&committed)
+            } else {
+                None
+            };
+            if let Err(error) = self.refresh_panel_after_mutation(source_panel_index, preferred) {
                 self.report_error(error);
             }
         }
@@ -7366,7 +7387,6 @@ impl AppState {
             {
                 self.report_error(error);
             }
-            self.focus_panel(destination_panel_index, false);
         }
         if finished {
             self.remember_transfer_directory(&destination_dir, destination_remote.as_ref());
@@ -8474,7 +8494,7 @@ impl AppState {
             self.notify("anulowano");
             return;
         }
-        let focus_destination = destination.clone();
+        let displayed_destination = destination.clone();
         let initial_lines = build_progress_lines(
             "wypakowywanie",
             "Przygotowanie operacji.",
@@ -8561,7 +8581,7 @@ impl AppState {
         let tally = tally_receiver.try_recv().unwrap_or_default();
         if tally.saved > 0 {
             for index in 0..self.panels.len() {
-                if self.panels[index].current_dir() == Some(focus_destination.as_path()) {
+                if self.panels[index].current_dir() == Some(displayed_destination.as_path()) {
                     let _ = self.refresh_panel_after_mutation(index, None);
                 }
             }
@@ -8784,7 +8804,13 @@ impl AppState {
         };
         match outcome {
             WorkerOutcome::Success => {
-                let _ = self.refresh_and_keep(panel_index, Some(&output_path));
+                if let Some(directory) = output_path.parent() {
+                    for index in 0..self.panels.len() {
+                        if self.panels[index].current_dir().is_some_and(|shown| transfer_destinations::same_path(shown, directory)) {
+                            let _ = self.refresh_panel_after_mutation(index, Some(output_path.clone()));
+                        }
+                    }
+                }
                 self.notify_non_interrupting("tworzenie archiwum ukończone".to_string());
             }
             WorkerOutcome::Canceled => self.notify("anulowano"),
@@ -9634,17 +9660,7 @@ impl AppState {
         for index in [panel_index, passive].into_iter().take(if same_folder { 2 } else { 1 }) {
             let panel = &mut self.panels[index];
             panel.marked.retain(|path| !deleted.contains(path));
-            let surviving = |entry_index: usize| {
-                let path = panel.entries.get(entry_index)?.path.as_ref()?;
-                (!deleted.contains(path)).then_some(path)
-            };
-            let preferred = panel.filter.indices(panel.entries.len())
-                .filter(|&entry_index| entry_index >= panel.selected)
-                .find_map(surviving)
-                .or_else(|| panel.filter.indices(panel.entries.len())
-                    .take_while(|&entry_index| entry_index < panel.selected)
-                    .filter_map(surviving).last())
-                .cloned();
+            let preferred = panel.preferred_path_after_removal(deleted);
             self.refresh_panel_after_mutation(index, preferred)?;
         }
         self.focus_panel(panel_index, false);
@@ -10139,13 +10155,18 @@ impl AppState {
         );
         match outcome {
             Ok(WorkerOutcome::Success) => {
-                for panel in std::iter::once(archive_panel_index).chain(move_mode.then_some(source_panel_index)) {
-                    if let Err(error) = self.refresh_panel_after_mutation(panel, None) {
+                let result = std::mem::take(&mut *report.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                if let Err(error) = self.refresh_panel_after_mutation(archive_panel_index, None) {
+                    self.report_error(error);
+                }
+                if !result.moved.is_empty() {
+                    let source = &mut self.panels[source_panel_index];
+                    source.marked.retain(|path| !result.moved.contains(path));
+                    let preferred = source.preferred_path_after_removal(&result.moved);
+                    if let Err(error) = self.refresh_panel_after_mutation(source_panel_index, preferred) {
                         self.report_error(error);
                     }
                 }
-                self.focus_panel(if move_mode { source_panel_index } else { archive_panel_index }, false);
-                let result = std::mem::take(&mut *report.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
                 let count = result.history.len();
                 let kind = if count > 1 { file_undo::Kind::MoveIntoArchive } else { file_undo::Kind::CopyIntoArchive };
                 self.file_undo.record(kind, result.history, count);
@@ -13369,34 +13390,19 @@ unsafe extern "system" fn progress_dialog_proc(
                         }
                     }
                     ProgressEvent::Conflict { destination, can_keep_both, backup } => {
+                        if let Some(choice) = state.conflict_policy.and_then(|policy| policy.for_conflict(can_keep_both, backup)) {
+                            let _ = state.conflict_response_sender.send(choice);
+                            continue;
+                        }
                         let hidden = state.options.defer_open && IsWindowVisible(hwnd) == 0;
                         if hidden {
                             KillTimer(hwnd, PROGRESS_SHOW_TIMER);
                         }
                         let nvda = app_state_mut(state.owner).map(|app| &app.nvda);
-                        let choices = if can_keep_both {
-                            "Zachowaj obie wersje, zastąp, pomiń albo anuluj operację."
-                        } else {
-                            "Zastąp, pomiń albo anuluj operację."
-                        };
-                        let mut lines = vec!["Element docelowy już istnieje.".to_string(), destination.display().to_string()];
-                        if let Some(description) = backup.description() {
-                            lines.push(description.to_owned());
+                        let (choice, apply_to_all) = choose_transfer_conflict(hwnd, &destination, can_keep_both, backup, nvda);
+                        if apply_to_all {
+                            state.conflict_policy = Some(ConflictPolicy { choice, backup });
                         }
-                        lines.push(choices.to_string());
-                        let result = show_choice_prompt(
-                            hwnd,
-                            "Konflikt nazw",
-                            lines,
-                            conflict_buttons(can_keep_both),
-                            nvda,
-                        );
-                        let choice = match result {
-                            ID_DIALOG_KEEP_BOTH => ConflictChoice::KeepBoth,
-                            ID_DIALOG_REPLACE => ConflictChoice::Replace,
-                            ID_DIALOG_SKIP => ConflictChoice::Skip,
-                            _ => ConflictChoice::Cancel,
-                        };
                         let _ = state.conflict_response_sender.send(choice);
                         if !hidden {
                             SetFocus(state.action_hwnd);
@@ -14784,33 +14790,106 @@ fn operation_prompt_content_width(buttons: &[DialogButton]) -> i32 {
     420.max(operation_prompt_buttons_width(buttons))
 }
 
-fn conflict_buttons(can_keep_both: bool) -> Vec<DialogButton> {
+#[derive(Clone, Copy)]
+struct ConflictPolicy {
+    choice: ConflictChoice,
+    backup: ConflictBackup,
+}
+
+impl ConflictPolicy {
+    fn for_conflict(self, can_keep_both: bool, backup: ConflictBackup) -> Option<ConflictChoice> {
+        match self.choice {
+            ConflictChoice::KeepBoth if can_keep_both => Some(self.choice),
+            ConflictChoice::Replace if backup >= self.backup => Some(self.choice),
+            ConflictChoice::Skip => Some(self.choice),
+            _ => None,
+        }
+    }
+}
+
+unsafe fn choose_transfer_conflict(
+    owner: HWND,
+    destination: &Path,
+    can_keep_both: bool,
+    backup: ConflictBackup,
+    nvda: Option<&NvdaController>,
+) -> (ConflictChoice, bool) {
+    let mut lines = vec!["Element docelowy już istnieje.".to_owned(), destination.display().to_string()];
+    if let Some(description) = backup.description() {
+        lines.push(description.to_owned());
+    }
+    lines.push("Wybierz działanie dla tego pliku albo otwórz Wykonaj dla wszystkich.".to_owned());
+    loop {
+        let result = show_choice_prompt(owner, "Konflikt nazw", lines.clone(), conflict_buttons(can_keep_both, false), nvda);
+        if result == ID_DIALOG_CONFLICT_ALL {
+            let result = show_choice_prompt(owner, "Wykonaj dla wszystkich",
+                vec!["Wybór dotyczy tego i kolejnych konfliktów w tej operacji.".to_owned()],
+                conflict_buttons(can_keep_both, true), nvda);
+            if result == ID_DIALOG_CANCEL {
+                continue;
+            }
+            return (conflict_choice(result), true);
+        }
+        return (conflict_choice(result), false);
+    }
+}
+
+fn conflict_choice(result: i32) -> ConflictChoice {
+    match result {
+        ID_DIALOG_KEEP_BOTH => ConflictChoice::KeepBoth,
+        ID_DIALOG_REPLACE => ConflictChoice::Replace,
+        ID_DIALOG_SKIP => ConflictChoice::Skip,
+        _ => ConflictChoice::Cancel,
+    }
+}
+
+fn conflict_buttons(can_keep_both: bool, applying_to_all: bool) -> Vec<DialogButton> {
     let mut buttons = Vec::new();
     if can_keep_both {
         buttons.push(DialogButton {
             id: ID_DIALOG_KEEP_BOTH,
-            label: "Zachowaj &obie wersje",
-            is_default: true,
+            label: if applying_to_all { "Zachowuj &obie wersje" } else { "Zachowaj &obie wersje" },
+            is_default: !applying_to_all,
         });
     }
     buttons.extend([
         DialogButton {
             id: ID_DIALOG_REPLACE,
-            label: "&Zastąp",
-            is_default: !can_keep_both,
+            label: if applying_to_all { "&Zastąp wszystkie" } else { "&Zastąp" },
+            is_default: !applying_to_all && !can_keep_both,
         },
         DialogButton {
             id: ID_DIALOG_SKIP,
-            label: "&Pomiń",
-            is_default: false,
+            label: if applying_to_all { "&Pomiń wszystkie" } else { "&Pomiń" },
+            is_default: applying_to_all,
         },
         DialogButton {
             id: ID_DIALOG_CANCEL,
-            label: "&Anuluj",
+            label: if applying_to_all { "&Wróć" } else { "&Anuluj" },
             is_default: false,
         },
     ]);
+    if !applying_to_all {
+        buttons.push(DialogButton { id: ID_DIALOG_CONFLICT_ALL, label: "W&ykonaj dla wszystkich…", is_default: false });
+    }
     buttons
+}
+
+#[cfg(test)]
+mod conflict_policy_tests {
+    use super::*;
+
+    #[test]
+    fn batch_choice_respects_available_actions_and_backup_strength() {
+        let skip = ConflictPolicy { choice: ConflictChoice::Skip, backup: ConflictBackup::Undoable };
+        assert!(skip.for_conflict(false, ConflictBackup::None) == Some(ConflictChoice::Skip));
+        let keep = ConflictPolicy { choice: ConflictChoice::KeepBoth, backup: ConflictBackup::None };
+        assert!(keep.for_conflict(true, ConflictBackup::Recycled) == Some(ConflictChoice::KeepBoth));
+        assert!(keep.for_conflict(false, ConflictBackup::None).is_none());
+        let replace = ConflictPolicy { choice: ConflictChoice::Replace, backup: ConflictBackup::Recycled };
+        assert!(replace.for_conflict(false, ConflictBackup::Undoable) == Some(ConflictChoice::Replace));
+        assert!(replace.for_conflict(true, ConflictBackup::None).is_none());
+    }
 }
 
 impl ProgressReporter {
@@ -15087,6 +15166,7 @@ where
         cancel_flag: cancel_flag.clone(),
         receiver,
         conflict_response_sender,
+        conflict_policy: None,
         shared_outcome: shared_outcome.clone(),
         info_hwnd: null_mut(),
         action_hwnd: null_mut(),
@@ -23305,6 +23385,25 @@ fn last_error_message(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_cursor_keeps_the_current_or_nearest_surviving_visible_entry() {
+        let root = PathBuf::from(r"C:\Próba");
+        let mut panel = PanelModel::new("Próba", PanelLocation::Filesystem(root.clone()), root.clone(), false).unwrap();
+        panel.entries = ["A.txt", "B.txt", "C.txt"].into_iter().map(|name| {
+            let mut item = PanelEntry::loading();
+            item.kind = EntryKind::File;
+            item.name = name.to_owned();
+            item.path = Some(root.join(name));
+            item
+        }).collect();
+        panel.filter.rebuild(&panel.entries);
+        panel.selected = 1;
+
+        assert_eq!(panel.preferred_path_after_removal(&HashSet::from([root.join("A.txt")])), Some(root.join("B.txt")));
+        assert_eq!(panel.preferred_path_after_removal(&HashSet::from([root.join("B.txt")])), Some(root.join("C.txt")));
+        assert_eq!(panel.preferred_path_after_removal(&HashSet::from([root.join("B.txt"), root.join("C.txt")])), Some(root.join("A.txt")));
+    }
 
     #[test]
     fn old_profiles_turn_on_confirmation_for_permanent_deletion() {

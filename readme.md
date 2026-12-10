@@ -7,6 +7,7 @@ Amiga FM to lekki, natywny menedżer plików dla Windows napisany w Rust. Interf
 - Dwa panele plików z obsługą klawiatury.
 - W menu Widok można sortować rosnąco lub malejąco według nazwy, daty utworzenia, daty modyfikacji, typu albo rozmiaru. Opcja „Wyświetlaj katalogi na początku listy plików” działa niezależnie od kierunku. Program zapamiętuje te ustawienia. Brakujące daty i rozmiary trafiają na koniec swojej grupy.
 - Kopiowanie, przenoszenie i wklejanie kończą się bez automatycznych procentów ani raportu. Przy dłuższym transferze strzałki w oknie operacji odczytują szczegóły, a `Escape` anuluje operację.
+- F5, F6 i Alt+F9 odświeżają panel docelowy, a fokus pozostaje w panelu źródłowym. Po przeniesieniu wskazanej pozycji kursor przechodzi do następnej widocznej pozycji lub do poprzedniej, jeśli kolejnej brakuje. Aby przejść do celu, naciśnij `Tab`.
 - Przy kopiowaniu i przenoszeniu licznik plików i folderów uwzględnia pozycje zapisane w miejscu docelowym. Po błędzie lub anulowaniu wynik podaje zapisane pozycje, a elementy pominięte pokazuje osobno. NVDA odczytuje to podsumowanie. Jeśli wynik zawiera błąd, „Zamknij” przywraca fokus w panelu.
 - „Otwórz w terminalu” w menu kontekstowym katalogu uruchamia PowerShell dla lokalnych dysków i udziałów Windows lub interaktywną sesję SSH dla SFTP. SSH może poprosić o zalogowanie i wymaga obsługi powłoki po stronie serwera.
 - Dostępność przez natywne kontrolki Win32 i komunikaty NVDA Controller Client.
@@ -38,11 +39,12 @@ Po otwarciu menu poleceń chmury lub łączy NVDA odczytuje pierwszą dostępną
 - Statyczne obrazy PNG, JPEG, WebP i BMP można konwertować w panelu i na listach plików. PNG i WebP zachowują przezroczystość. Przy zapisie do JPEG i BMP przezroczyste miejsca wypełnia białe tło. Amiga stosuje zapisaną orientację obrazu i zapisuje osobny plik wynikowy.
 - `Alt+Shift+K` na PDF – zapisz tekst jako TXT, HTML lub Markdown. Amiga odczytuje dostępną strukturę dokumentu i używa lokalnego OCR Windows na stronach bez warstwy tekstowej.
 - `Ctrl+T` lub przycisk „Pokaż tekst PDF” w podglądzie F3 – otwórz tekst do czytania. `Ctrl+Shift+K` wyświetla polecenia podglądu PDF. W ustawieniach Dostępności opcja „Otwieraj tekst PDF automatycznie po naciśnięciu F3” od razu uruchamia odczyt tekstu, w tym OCR stron bez tekstu. Escape wraca z tekstu do widoku PDF, potem do panelu.
-- `Alt+Shift+K` na Markdown lub PDF – zapisz dokument Word (DOCX) albo książkę EPUB, jeśli Windows ma dostęp do Pandoca. Konwersja PDF wykorzystuje odczytany tekst, dostępną strukturę i odsyłacze oraz OCR stron bez tekstu. Dla Markdown zachowuje również przypisy i osadza lokalne obrazy PNG i JPEG z folderu dokumentu i jego podfolderów. Pozostałe obrazy pozostawiają tekst alternatywny. W oknie konwersji Amiga podaje, gdy Pandoc jest niedostępny.
+- `Alt+Shift+K` – zapisz TXT, HTML, Markdown lub PDF jako dokument Word (DOCX) albo książkę EPUB. Przy dostępnym Pandocu można też zapisać DOCX jako EPUB i EPUB jako DOCX. Dostępne są również konwersje DOCX i EPUB do zwykłego TXT. Konwersja PDF wykorzystuje odczytany tekst, dostępną strukturę i odsyłacze oraz OCR stron bez tekstu. Dla Markdown zachowuje również przypisy i osadza lokalne obrazy PNG i JPEG z folderu dokumentu i jego podfolderów. Pozostałe obrazy pozostawiają tekst alternatywny. W oknie konwersji Amiga podaje, gdy Pandoc jest niedostępny.
 - Operacje na plikach: kopiowanie, przenoszenie, usuwanie, zmiana nazwy, tworzenie katalogów.
 - Schowek Windows: `Ctrl+C`, `Ctrl+X`, `Ctrl+V` między Amiga FM i innymi aplikacjami.
 - `Ctrl+B` – odłóż wskazany plik lub widoczne zaznaczenie z panelu, wyników wyszukiwania albo historii. `Ctrl+Shift+B` – otwórz „Odłożone pliki”. Lista przechowuje raz każdą ścieżkę i odtwarza się po ponownym uruchomieniu. Po przeniesieniu między folderami Windows albo zmianie nazwy w Amidze wpis śledzi nową ścieżkę. Ctrl+Z przywraca ścieżkę podczas cofania operacji.
 - Główne menu kontekstowe zaczyna się od operacji na pliku, w tym zmiany nazwy, kopiowania, przenoszenia i tworzenia. „Ulubione” otwierają listę, a `Ctrl+Shift+D` dodaje lub usuwa pozycję pod kursorem. „Dodaj zaznaczone do ulubionych” pojawia się przy zaznaczeniu kilku pozycji.
+- Na liście ulubionych `Ctrl+Shift+lewy Alt+cyfra` przypisuje wskazany wpis, odczytuje potwierdzenie i pozostawia fokus na tym wpisie. `Delete` usuwa wpis z Ulubionych, zawsze odczytuje potwierdzenie i wybiera sąsiedni wpis. `Alt+Shift+C` kopiuje ścieżkę wskazanego pliku lub folderu dostępnego dla Windows. `Enter` lub `Ctrl+Shift+cyfra` przechodzi do ulubionej lokalizacji.
 - W „Odłożonych plikach” `Spacja` zaznacza wpis, `Ctrl+C` kopiuje pliki do schowka, a `Ctrl+Shift+C` kopiuje je do wybranego folderu. `Delete` usuwa wpisy z listy i pozostawia pliki na dysku. `Ctrl+Enter` przechodzi do folderu wskazanego pliku. Pomoc `F1` i paleta `Ctrl+Shift+K` pokazują polecenia bieżącej listy.
 - Zasoby sieciowe: SFTP, SMB, FTP, FTPS, WebDAV, NFS oraz HTTP/HTTPS tylko do odczytu. FTPS korzysta z jawnego trybu `AUTH TLS` na porcie 21, chyba że podasz inny port. Certyfikat i nazwa serwera muszą przejść weryfikację. Po zalogowaniu FTP i FTPS zgłaszają błąd, gdy gniazdo przestaje odpowiadać przez 30 sekund. Przed przyjęciem kopii po wysłaniu jej rozmiar jest sprawdzany na serwerze.
 - Przy konflikcie nazw przez SFTP z sudo F6 pozwala zastąpić, pominąć lub anulować. Między systemami plików program przygotowuje pełną kopię przed potwierdzeniem zapisu i usunięciem źródła. F2 odmawia zmiany na zajętą nazwę. Przy przerwaniu operacji wynik może podać ścieżkę roboczą na serwerze.
@@ -100,7 +102,7 @@ Do zmiany istniejących plików, przenoszenia lub usuwania na ext4 oraz do zapis
 
 ### Archiwa i wypakowywanie
 
-- `Alt+F5` – spakuj wskazane pliki lub foldery. W oknie wybierz nazwę, format i kompresję.
+- `Alt+F5` – spakuj wskazane pliki lub foldery. W oknie wybierz nazwę, format i kompresję. Po zapisaniu archiwum fokus pozostaje w tym samym panelu. Jeśli archiwum zapisano poza folderem źródłowym, kursor nadal wskazuje źródło.
 - `Alt+F9` – wypakuj wskazane archiwum lub pozycje z otwartego archiwum do lokalnego folderu drugiego panelu. Program podaje źródło i cel przed potwierdzeniem.
 
 `F7` – utwórz pusty folder w bieżącym miejscu w zapisywalnym archiwum ZIP, 7z, TAR lub WIM. Wpisz nazwę i zatwierdź Enterem. Przy zajętej nazwie Amiga podaje przyczynę i zachowuje archiwum. Escape zamyka okno nazwy lub przerywa przygotowanie aktualizacji. Po zapisie lista wskazuje nowy folder.
@@ -154,7 +156,7 @@ Pobierz najnowszy plik `AmigaFM-Setup-*.exe` z sekcji Releases i uruchom instala
 
 ## Skróty klawiaturowe
 
-- `Tab`: przełącza panel.
+- `Tab` lub `Shift+Tab` przełącza fokus między listami plików. Nazwa pola filtra jest odczytywana przy wejściu do niego przez `Ctrl+K`.
 - `Enter`: otwiera plik, katalog, archiwum lub zasób.
 - `Backspace`: katalog nadrzędny.
 - `Space`: zaznacza lub odznacza bieżący element.
@@ -176,7 +178,7 @@ Pobierz najnowszy plik `AmigaFM-Setup-*.exe` z sekcji Releases i uruchom instala
 - `Ctrl+S` – otwórz panel udostępniania Windows dla wskazanego pliku. W panelu można wybrać aplikację albo anulować.
 
 Systemowe „Otwórz za pomocą” i udostępnianie korzystają z pulpitu, który w danej chwili odbiera klawiaturę. Podczas oczekiwania na systemowy wybór aplikacji możesz dalej pracować w panelach albo użyć listy aplikacji Amiga FM. Domyślne przypisanie listy to `Shift+Enter`. Przy ponownym wywołaniu „Otwórz za pomocą” program podpowie skrót zapisany w ustawieniach albo nazwę polecenia w menu i palecie. Gdy plik jest gotowy do udostępnienia, Amiga FM odczytuje jego nazwę.
-- `Ctrl+Shift+V` – wybierz folder dla plików ze schowka. Po skopiowaniu okno ma tytuł „Kopiuj do”, a po wycięciu „Przenieś do”.
+- `Ctrl+Shift+V` – wybierz folder dla plików ze schowka. Po skopiowaniu okno ma tytuł „Kopiuj do”, a po wycięciu „Przenieś do”. W konflikcie nazw „Wykonaj dla wszystkich” pozwala pominąć kolejne kolizje, zastąpić pliki albo zachować obie wersje w bieżącym transferze. „Pomiń wszystkie” nadal przenosi lub kopiuje pliki o wolnych nazwach.
 - `F5`, `F6` – kopiuj lub przenieś do drugiego panelu. Tytuł potwierdzenia podaje nazwy lub liczbę pozycji i pełną ścieżkę celu. Fokus trafia na „Wykonaj, 1”. `Enter` zatwierdza, a `Escape` anuluje. Gdy sprawdzanie źródła trwa dłużej, `Escape` przerywa też przygotowanie.
   Jeśli F6 zapisze kopię, a lokalne źródło zmieni się w trakcie, wynik podaje, że kopia jest już w folderze docelowym i przenoszenie pozostało nieukończone. Po wyborze „Zachowaj obie wersje” wynik podaje nową nazwę kopii.
 - Przy konflikcie nazwy w folderze dostępnym przez Windows wybierz „Zachowaj obie wersje”, aby dodać numer do nazwy zapisywanej pozycji, np. `Plan (2).md`. To domyślny wybór po naciśnięciu Entera na opisie konfliktu.

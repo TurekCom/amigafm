@@ -155,25 +155,28 @@ impl AppState {
             PanelAction::Rename if remote.as_ref().is_some_and(|location| location.resource.protocol == NetworkProtocol::WebDav) =>
                 "Zmień nazwę na serwerze WebDAV. Ctrl+Z może przywrócić poprzednią nazwę pliku, gdy serwer potwierdzi jego wersję",
             PanelAction::Rename => "Zmień nazwę wskazanego pliku lub folderu",
+            PanelAction::Copy if archive => {
+                "Wypakuj wskazane pozycje z archiwum do drugiego panelu. Fokus zostaje w panelu źródłowym"
+            }
             PanelAction::Copy if matches!(&self.panels[1 - panel_index].location, PanelLocation::Archive(_)) => {
-                "Kopiuj do bieżącego folderu w archiwum drugiego panelu. Escape anuluje zapis przed podmianą archiwum"
+                "Kopiuj do bieżącego folderu w archiwum drugiego panelu. Escape anuluje zapis przed podmianą archiwum. Fokus zostaje w panelu źródłowym"
             }
             PanelAction::Copy => {
-                "Kopiuj do drugiego panelu. Potwierdzenie podaje pliki i cel. Kopie między folderami NTFS zachowują dodatkowe strumienie. Strzałki odczytują szczegóły, a Escape przerywa operację"
+                "Kopiuj do drugiego panelu. Potwierdzenie podaje pliki i cel. Kopie między folderami NTFS zachowują dodatkowe strumienie. Strzałki odczytują szczegóły, a Escape przerywa operację. Fokus zostaje w panelu źródłowym"
             }
             PanelAction::Move if archive => {
-                "Przenieś pliki lub foldery z archiwum do lokalnego folderu drugiego panelu. Wpisy zostaną usunięte z archiwum po sprawdzeniu zapisanych kopii"
+                "Przenieś pliki lub foldery z archiwum do lokalnego folderu drugiego panelu. Wpisy zostaną usunięte z archiwum po sprawdzeniu zapisanych kopii. Fokus zostaje w panelu źródłowym"
             }
             PanelAction::Move if matches!(&self.panels[1 - panel_index].location, PanelLocation::Archive(_)) => {
-                "Przenieś do bieżącego folderu w archiwum drugiego panelu. Zmienione źródło pozostaje na dysku. Escape anuluje zapis przed podmianą archiwum"
+                "Przenieś do bieżącego folderu w archiwum drugiego panelu. Zmienione źródło pozostaje na dysku. Escape anuluje zapis przed podmianą archiwum. Fokus zostaje w panelu źródłowym"
             }
             PanelAction::Move if remote.as_ref().zip(self.remote_location_for_panel(1 - panel_index))
                 .is_some_and(|(source, target)| source.resource.protocol == NetworkProtocol::WebDav
                     && source.resource.stable_key() == target.resource.stable_key()) => {
-                "Przenieś do drugiego panelu na tym samym serwerze WebDAV. Ctrl+Z może cofnąć przeniesienie pliku na wolną ścieżkę, gdy serwer potwierdzi jego wersję"
+                "Przenieś do drugiego panelu na tym samym serwerze WebDAV. Ctrl+Z może cofnąć przeniesienie pliku na wolną ścieżkę, gdy serwer potwierdzi jego wersję. Fokus zostaje w panelu źródłowym"
             }
             PanelAction::Move => {
-                "Przenieś do drugiego panelu. Potwierdzenie podaje pliki i cel. Przy dłuższym przenoszeniu strzałki odczytują szczegóły, a Escape przerywa operację. Jeśli przeniesienie wymaga kopii, wykrycie zmiany źródła wstrzymuje jego usunięcie"
+                "Przenieś do drugiego panelu. Potwierdzenie podaje pliki i cel. Przy dłuższym przenoszeniu strzałki odczytują szczegóły, a Escape przerywa operację. Jeśli przeniesienie wymaga kopii, wykrycie zmiany źródła wstrzymuje jego usunięcie. Fokus zostaje w panelu źródłowym"
             }
             PanelAction::NewFolder if archive => "Utwórz pusty folder w bieżącym katalogu archiwum",
             PanelAction::NewFolder => "Utwórz folder w aktywnym panelu",
@@ -290,7 +293,7 @@ impl AppState {
             }
             PanelAction::ToggleFavorite => "Dodaj plik lub folder pod kursorem do ulubionych albo usuń jego zapisany wpis",
             PanelAction::FavoriteSlot(_) => "Przejdź do przypisanego ulubionego z panelu, filtra lub listy ulubionych",
-            PanelAction::AssignFavoriteSlot(_) => "Przypisz wskazany plik lub folder do klawisza. Dla zajętego klawisza sprawdź oba wpisy i wybierz Zastąp albo Anuluj",
+            PanelAction::AssignFavoriteSlot(_) => "Przypisz wskazany plik lub folder do klawisza. Na liście ulubionych fokus zostaje na wpisie. Dla zajętego klawisza sprawdź oba wpisy i wybierz Zastąp albo Anuluj",
             PanelAction::GoToPath => "Wpisz ścieżkę pliku lub folderu",
             PanelAction::GoToProfile => "Otwórz folder profilu Windows w aktywnym panelu",
             PanelAction::GoToDocuments => "Otwórz systemowy folder Dokumenty w aktywnym panelu",
@@ -314,8 +317,8 @@ impl AppState {
             }) => "Oblicz liczbę plików i podfolderów oraz ich łączny rozmiar",
             PanelAction::FileDetails => "Odczytaj rozmiar i parametry pliku, na przykład wymiary, liczbę znaków ze spacjami i wyrazów w dokumentach, parametry audio lub podpis lokalnego EXE. Miejsce na dysku jest podawane, gdy jego odczytana wartość jest inna",
             PanelAction::FileDates => "Odczytaj daty modyfikacji i utworzenia wskazanego pliku lub folderu, gdy są dostępne",
-            PanelAction::CreateArchive => "Spakuj wybrane pliki lub foldery. W oknie wybierz format, nazwę i kompresję",
-            PanelAction::ExtractArchive => "Wypakuj archiwum lub zaznaczone pozycje z archiwum do lokalnego folderu drugiego panelu",
+            PanelAction::CreateArchive => "Spakuj wybrane pliki lub foldery. W oknie wybierz format, nazwę i kompresję. Fokus pozostaje w panelu źródłowym",
+            PanelAction::ExtractArchive => "Wypakuj archiwum lub zaznaczone pozycje z archiwum do lokalnego folderu drugiego panelu. Fokus zostaje w panelu źródłowym",
         }
     }
 
@@ -2022,7 +2025,8 @@ mod tests {
             assert_eq!(app.menu_command_available(0, menu_id), enabled);
             assert_eq!(palette.iter().any(|entry| entry.target == target), enabled);
             assert_eq!(app.shortcut_help_entries(0).any(|entry| entry.target == Target::Panel(action)
-                && entry.label.starts_with("F6") && entry.label.contains("sprawdzeniu zapisanych kopii")), enabled);
+                && entry.label.starts_with("F6") && entry.label.contains("sprawdzeniu zapisanych kopii")
+                && entry.label.contains("Fokus zostaje w panelu źródłowym")), enabled);
             assert_eq!(app.palette_description(0, target), Some(app.description_for_panel(0, action)));
         }
         unsafe {

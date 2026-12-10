@@ -1,5 +1,5 @@
 use super::*;
-use command_picker::{Entry, Target};
+use command_picker::{Entry, FavoriteEdit, Target};
 use shortcut_bindings::Bindings;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_OEM_MINUS, VK_OEM_PLUS};
 
@@ -68,7 +68,6 @@ pub(super) enum FavoriteAction {
     Rename,
     Remove,
     CopyPath,
-    AssignSlot(u8),
 }
 
 impl FavoriteAction {
@@ -76,7 +75,7 @@ impl FavoriteAction {
 
     fn panel_action(self) -> Option<PanelAction> {
         match self {
-            Self::Manage | Self::AssignSlot(_) => None,
+            Self::Manage => None,
             Self::Rename => Some(PanelAction::Rename),
             Self::Remove => Some(PanelAction::Delete),
             Self::CopyPath => Some(PanelAction::CopyPath),
@@ -101,7 +100,6 @@ impl FavoriteAction {
             Self::Rename => "Zmień nazwę wpisu…",
             Self::Remove => "Usuń wpis z ulubionych",
             Self::CopyPath => "Kopiuj ścieżkę",
-            Self::AssignSlot(_) => "Przypisz klawisz…",
         }
     }
 
@@ -581,11 +579,15 @@ impl AppState {
     }
 
     fn save_favorites(&mut self, change: impl FnOnce(&mut Favorites)) -> bool {
+        self.save_favorites_from(self.hwnd, change)
+    }
+
+    fn save_favorites_from(&mut self, owner: HWND, change: impl FnOnce(&mut Favorites)) -> bool {
         let prior = self.settings.favorites.clone();
         change(&mut self.settings.favorites);
         if let Err(error) = self.save_settings() {
             self.settings.favorites = prior;
-            self.report_error(format!("Nie zapisano ulubionych. {error}"));
+            self.report_error_for(owner, format!("Nie zapisano ulubionych. {error}"));
             return false;
         }
         unsafe {
@@ -760,19 +762,24 @@ impl AppState {
     }
 
     unsafe fn assign_favorite(&mut self, digit: u8, favorite: &Favorite) {
+        if let Some((_, announcement)) = self.assign_favorite_from(self.hwnd, digit, favorite) {
+            self.notify(announcement);
+        }
+    }
+
+    unsafe fn assign_favorite_from(&mut self, owner: HWND, digit: u8, favorite: &Favorite) -> Option<(bool, String)> {
         if !SLOT_ORDER.contains(&digit) {
-            return;
+            return None;
         }
         let label = slot_label(digit);
         let name = self.settings.favorites.label(favorite);
         if let Some(previous) = self.settings.favorites.assigned_to(digit) {
             if previous == favorite {
-                self.notify(format!("{name} ma już przypisany klawisz {label}"));
-                return;
+                return Some((false, format!("{name} ma już przypisany klawisz {label}")));
             }
             let descriptions = self.favorite_descriptions(&[previous, favorite]);
             if show_choice_prompt(
-                self.hwnd,
+                owner,
                 "Zastąp przypisanie",
                 vec![
                     format!("Pod klawiszem {label} jest {}", descriptions[0]),
@@ -792,12 +799,11 @@ impl AppState {
                 ],
                 Some(&self.nvda),
             ) != ID_DIALOG_OK {
-                return;
+                return None;
             }
         }
-        if self.save_favorites(|favorites| favorites.assign(digit, favorite)) {
-            self.notify(format!("Przypisano {label}. {name}"));
-        }
+        self.save_favorites_from(owner, |favorites| favorites.assign(digit, favorite))
+            .then(|| (true, format!("Przypisano klawisz {label}. {name}")))
     }
 
     pub(super) unsafe fn navigate_numbered_favorite(&mut self, panel_index: usize, digit: u8) {
@@ -908,17 +914,41 @@ impl AppState {
                     kind: list[index].kind,
                     action: None,
                 });
+            let owner = self.hwnd;
+            let nvda = self.nvda.clone();
+            let bindings = self.settings.keyboard_shortcuts.clone();
+            let announce = self.view_options.announce_extra_actions;
+            let mut removed = HashSet::new();
+            let mut edit = |picker, index, operation| {
+                let favorite = list.get(index)?;
+                let (changed, announcement) = match operation {
+                    FavoriteEdit::Assign(digit) => self.assign_favorite_from(picker, digit, favorite)?,
+                    FavoriteEdit::Remove => {
+                        let announcement = self.remove_favorite_from(picker, favorite)?;
+                        removed.insert(index);
+                        (true, announcement)
+                    }
+                };
+                self.set_status(announcement.clone());
+                let entries = changed.then(|| {
+                    let mut entries = self.settings.favorites.picker_entries(&list, &descriptions, &bindings);
+                    entries.retain(|entry| !matches!(entry.target, Target::Favorite { index, .. } if removed.contains(&index)));
+                    entries
+                });
+                Some(command_picker::FavoriteUpdate { entries, announcement })
+            };
             match command_picker::show_favorites(
-                self.hwnd,
+                owner,
                 view,
                 &entries,
                 preferred,
-                &self.nvda,
-                &self.settings.keyboard_shortcuts,
+                &nvda,
+                &bindings,
                 &list,
                 &names,
                 &mut position,
-                self.view_options.announce_extra_actions,
+                announce,
+                &mut edit,
             ) {
                 Ok(Some(Target::Favorite {
                     index, action, ..
@@ -928,7 +958,7 @@ impl AppState {
                     };
                     if let Some((selected_view, action)) = action {
                         view = selected_view;
-                        last_managed = self.manage_favorite(favorite, &descriptions[index], action);
+                        last_managed = self.manage_favorite(favorite, &descriptions[index], action, &mut position.announcement);
                     } else {
                         self.navigate_favorite(panel_index, favorite, false);
                         break;
@@ -952,6 +982,7 @@ impl AppState {
         favorite: &Favorite,
         description: &str,
         action: FavoriteAction,
+        announcement: &mut Option<String>,
     ) -> Option<Favorite> {
         const ASSIGN: i32 = 3601;
         const RENAME: i32 = 3602;
@@ -973,10 +1004,6 @@ impl AppState {
             FavoriteAction::Rename => RENAME,
             FavoriteAction::Remove => REMOVE,
             FavoriteAction::CopyPath => COPY_PATH,
-            FavoriteAction::AssignSlot(digit) => {
-                self.assign_favorite(digit, favorite);
-                return Some(favorite.clone());
-            }
             FavoriteAction::Manage => show_choice_prompt(
                 self.hwnd,
                 "Zarządzaj ulubionym",
@@ -1072,14 +1099,21 @@ impl AppState {
                 }
             }
             REMOVE => {
-                if self.save_favorites(|favorites| favorites.remove(favorite)) {
-                    self.notify("Usunięto wpis z ulubionych");
+                if let Some(message) = self.remove_favorite_from(self.hwnd, favorite) {
+                    self.set_status(message.clone());
+                    *announcement = Some(message);
                     return None;
                 }
             }
             _ => {}
         }
         Some(favorite.clone())
+    }
+
+    fn remove_favorite_from(&mut self, owner: HWND, favorite: &Favorite) -> Option<String> {
+        let name = self.settings.favorites.label(favorite);
+        self.save_favorites_from(owner, |favorites| favorites.remove(favorite))
+            .then(|| format!("Usunięto z ulubionych. {name}"))
     }
 
     unsafe fn choose_favorite_assignment(&mut self, favorite: &Favorite) {

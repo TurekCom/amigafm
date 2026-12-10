@@ -176,20 +176,25 @@ fn common_document_targets<'a>(
     let mut formats = paths.into_iter().map(|path| Format::convertible(path).ok_or(UNSUPPORTED_FORMAT));
     let first = formats.next().ok_or("Wskaż plik do konwersji.")??;
     let mut can_export_pdf = include_pdf && first != Format::Pdf;
-    let mut can_use_pandoc = include_pandoc_exports && markdown_export::supported_source(first);
+    let mut can_export_word = include_pandoc_exports && first != Format::Word;
+    let mut can_export_epub = include_pandoc_exports && first != Format::Epub;
     let mut targets = first.conversion_targets().to_vec();
     for format in formats {
         let format = format?;
         can_export_pdf &= format != Format::Pdf;
-        can_use_pandoc &= markdown_export::supported_source(format);
+        can_export_word &= format != Format::Word;
+        can_export_epub &= format != Format::Epub;
         let allowed = format.conversion_targets();
         targets.retain(|target| allowed.contains(target));
     }
     if can_export_pdf {
         targets.push(ConversionTarget::Pdf);
     }
-    if can_use_pandoc {
-        targets.extend(markdown_export::OUTPUTS);
+    if can_export_word {
+        targets.push(ConversionTarget::Word);
+    }
+    if can_export_epub {
+        targets.push(ConversionTarget::Epub);
     }
     if targets.is_empty() {
         Err("Zaznaczone pliki nie mają wspólnego formatu docelowego.")
@@ -297,8 +302,9 @@ impl AppState {
         if !local {
             summary.push_str(&format!(". Zapisz w: {}", folders[0].label()));
         }
-        if files.iter().all(|file| Format::for_path(&file.path).is_some_and(markdown_export::supported_source))
-            && !targets.contains(&ConversionTarget::Word)
+        if !targets.iter().any(|target| markdown_export::OUTPUTS.contains(target))
+            && files.iter().all(|file| Format::convertible(&file.path).is_some())
+            && markdown_export::Engine::discover().is_none()
         {
             summary.push_str(". ");
             summary.push_str(markdown_export::ENGINE_REQUIRED);
@@ -495,18 +501,12 @@ fn convert_one(
     pdf: &mut Option<pdf_export::Renderer>,
 ) -> io::Result<PathBuf> {
     let format = Format::convertible(source).ok_or_else(|| io::Error::other(SUPPORTED))?;
-    if markdown_export::OUTPUTS.contains(&settings.target) {
-        let engine = markdown_export::Engine::discover().ok_or_else(|| io::Error::other(markdown_export::ENGINE_REQUIRED))?;
+    let pandoc = markdown_export::OUTPUTS.contains(&settings.target)
+        .then(|| markdown_export::Engine::discover().ok_or_else(|| io::Error::other(markdown_export::ENGINE_REQUIRED)))
+        .transpose()?;
+    if format == Format::Markdown && let Some(engine) = &pandoc {
         return transfer_io::stage_converted_file(output, settings.keep_both, canceled, |staged| {
-            match format {
-                Format::Markdown => engine.export(source, staged, settings.target, canceled),
-                Format::Pdf => {
-                    let pages = pdf_import::extract(source, canceled)?;
-                    let html = pdf_import::into_html(title, &pages);
-                    engine.export_pdf_text(&html, title, staged, settings.target, canceled)
-                }
-                _ => Err(io::Error::other("Wybierz plik Markdown lub PDF do eksportu.")),
-            }
+            engine.export(source, staged, settings.target, canceled)
         });
     }
     let file = fs::File::open(source)?;
@@ -519,7 +519,7 @@ fn convert_one(
             let pages = pdf_import::extract(source, canceled)?;
             match settings.target {
                 ConversionTarget::PlainText => pdf_import::into_text(&pages),
-                ConversionTarget::Html => pdf_import::into_html(title, &pages),
+                ConversionTarget::Html | ConversionTarget::Word | ConversionTarget::Epub => pdf_import::into_html(title, &pages),
                 ConversionTarget::Markdown => pdf_import::into_markdown(title, &pages)?,
                 _ => return Err(io::Error::other("Wybrany format docelowy jest niedostępny dla PDF.")),
             }
@@ -533,10 +533,10 @@ fn convert_one(
             if !document.complete {
                 return Err(io::Error::other("Dokument przekracza rozmiar obsługiwany przez konwersję."));
             }
-            if settings.target == ConversionTarget::Markdown {
-                document_preview::html_to_markdown(&document.html)?
-            } else {
-                document.html
+            match settings.target {
+                ConversionTarget::Markdown => document_preview::html_to_markdown(&document.html)?,
+                ConversionTarget::PlainText => document_preview::html_to_text(&document.html),
+                _ => document.html,
             }
         }
         _ => {
@@ -545,13 +545,19 @@ fn convert_one(
                 return Err(io::Error::other("Dokument przekracza rozmiar obsługiwany przez konwersję."));
             }
             let source = decode_text(&bytes);
-            if settings.target == ConversionTarget::Pdf {
+            if settings.target == ConversionTarget::Pdf || pandoc.is_some() {
                 document_preview::from_text(format, title, source, false)?.html
             } else {
                 document_preview::convert_text(format, settings.target, title, source)?
             }
         }
     };
+    if let Some(engine) = pandoc {
+        let contents = if format == Format::Pdf { contents } else { document_preview::html_for_offline_conversion(&contents) };
+        return transfer_io::stage_converted_file(output, settings.keep_both, canceled, |staged| {
+            engine.export_html(&contents, title, staged, settings.target, canceled)
+        });
+    }
     let contents = if settings.target == ConversionTarget::Pdf {
         if pdf.is_none() {
             *pdf = Some(pdf_export::Renderer::new(canceled)?);
@@ -840,7 +846,11 @@ mod tests {
         assert_eq!(common_document_targets([Path::new("one.pdf")], true, true), Ok(vec![PlainText, Html, Markdown, Word, Epub]));
         assert_eq!(common_document_targets([markdown[0], Path::new("two.pdf")], true, true), Ok(vec![Html, PlainText, Word, Epub]));
         assert_eq!(common_document_targets([markdown[0], Path::new("two.pdf")], true, false), Ok(vec![Html, PlainText]));
-        assert_eq!(common_document_targets([markdown[0], Path::new("two.docx")], true, true), Ok(vec![Html, Pdf]));
+        assert_eq!(common_document_targets([markdown[0], Path::new("two.docx")], true, true), Ok(vec![Html, PlainText, Pdf, Epub]));
+        assert_eq!(common_document_targets([Path::new("one.html")], true, true), Ok(vec![PlainText, Markdown, Pdf, Word, Epub]));
+        assert_eq!(common_document_targets([Path::new("one.txt")], true, true), Ok(vec![Html, Markdown, Pdf, Word, Epub]));
+        assert_eq!(common_document_targets([Path::new("one.epub")], true, true), Ok(vec![Html, Markdown, PlainText, Pdf, Word]));
+        assert_eq!(common_document_targets([Path::new("one.epub"), Path::new("two.docx")], true, true), Ok(vec![Html, Markdown, PlainText, Pdf]));
     }
 
     #[test]
