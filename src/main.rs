@@ -16141,12 +16141,7 @@ unsafe fn show_shell_context_menu(
         let select_first = !matches!(mode, ShellMenuMode::Windows);
         let command = match mode {
             ShellMenuMode::Links(provider) => {
-                let direct = if provider == cloud_folders::Provider::Dropbox {
-                    windows_actions::dropbox_copy_command(menu, context_menu_ptr)
-                } else {
-                    None
-                };
-                if let Some(command) = direct {
+                if let Some(command) = windows_actions::cloud_copy_command(menu, provider, context_menu_ptr) {
                     command
                 } else {
                     let Some(popup) = windows_actions::cloud_link_popup(menu, provider, context_menu_ptr) else {

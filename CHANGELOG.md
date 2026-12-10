@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Menu Plik i menu kontekstowe grupują kopiowanie i przenoszenie obok wyboru folderu i transferów do chmur. „Cofnij”, „Podgląd” i „Ulubione” mają krótkie nazwy. Ctrl+T i Ctrl+D otwierają Ulubione. Ctrl+Shift+V wybiera cel dla plików ze schowka lub dla przenoszonego wskazania, gdy schowek nie zawiera plików.
-- Menu Google Drive uwzględnia wirtualne dyski klienta Google. Alt+Shift+L wskazuje polecenie „Kopiuj link do schowka” w Google Drive, a w Dropbox bezpośrednio wywołuje rozpoznane polecenie kopiowania łącza. Skróty przejścia do chmur odczytują nazwę dostawcy i pierwszą pozycję.
+- Menu Google Drive uwzględnia wirtualne dyski klienta Google. Alt+Shift+L bezpośrednio wywołuje jednoznaczne polecenie kopiowania łącza klienta chmury, w tym „Kopiuj link do schowka” w Google Drive i „Kopiuj łącze do Dropbox”. Gdy trzeba wybrać polecenie, pojawia się menu. Skróty przejścia do chmur odczytują nazwę dostawcy i pierwszą pozycję.
 - Strzałka w lewo podaje znaki ze spacjami i wyrazy w tekście, DOCX, EPUB oraz w tekście odczytanym z PDF.
 
 - Potwierdzenie kopiowania i przenoszenia zaczyna od nazw źródeł i folderu docelowego. Przyciski wyboru podają najpierw nazwę, potem cyfrę.
@@ -110,7 +110,6 @@
 - Przy kopiowaniu lub przenoszeniu w lokalnych folderach z obsługą Kosza okno konfliktu podaje, kiedy „Zastąp” zachowa poprzednią wersję. Ctrl+Z przywraca zachowaną pozycję, gdy obie wersje są dostępne i niezmienione.
 - Ctrl+U otwiera folder profilu Windows. Skrót jest też dostępny w Nawigacji, pomocy i palecie poleceń.
 - Ctrl+O, Ctrl+G, Ctrl+I i Ctrl+P prowadzą do OneDrive, Google Drive, iCloud Drive i Dropbox. Dodanie Shift otwiera polecenia dostawcy dla zaznaczenia. Przejście do Eksploratora zachowuje zaznaczenie i daje dostęp do nowego menu Windows. Ręczne przypisania skrótów i folderów pozostają w ustawieniach.
-- Alt+Shift+L pokazuje dostępne polecenia łącza dla jednego pliku lub folderu chmurowego. Używa oryginalnych poleceń klienta. Zapewnia także przejście do menu dostawcy i Eksploratora.
 - Menu kontekstowe zawiera podmenu „Kopiuj do chmury” i „Przenieś do chmury”. Wybór konta i folderu prowadzi do potwierdzenia i zwykłej obsługi konfliktów. Dla pozycji z folderu zarejestrowanego w Windows można otworzyć oryginalne podmenu dostawcy dostępne w klasycznym menu powłoki. Menu Nawigacja otwiera lokalny folder Dropbox.
 - Ctrl+Shift+D dodaje wskazaną pozycję do ulubionych lub usuwa jej zapisany wpis wraz z przypisaną cyfrą. Na liście Ctrl+D Ctrl+Shift+D usuwa wpis tak samo jak Delete.
 - Skok do ulubionego folderu podaje nazwę folderu i wskazuje pierwszą pozycję. Ctrl+D odczytuje nazwę wpisu przed jego przypisaniem. Wolne klawisze są w widoku „Skrót…”. Zastąpiony wpis pozostaje na liście ulubionych.

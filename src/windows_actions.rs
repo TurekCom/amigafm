@@ -409,33 +409,20 @@ unsafe fn shell_menu_label(menu: HMENU, position: i32) -> Option<String> {
 fn is_cloud_link_label(label: &str, provider: cloud_folders::Provider, inside_provider: bool) -> bool {
     use cloud_folders::Provider;
     let label = label.trim_end_matches(['.', '…']).to_lowercase();
-    let generic = [
-        "copy link", "copy a link", "share link", "share a link",
-        "kopiuj link", "skopiuj link", "kopiuj łącze", "skopiuj łącze",
-        "udostępnij link", "udostępnij łącze",
-    ];
     let branded: &[&str] = match provider {
         Provider::OneDrive => &[
-            "copy onedrive link", "share a onedrive link", "kopiuj link do onedrive",
-            "skopiuj link do onedrive", "kopiuj łącze do onedrive",
-            "skopiuj łącze do onedrive", "udostępnij link do onedrive", "udostępnij łącze do onedrive",
+            "share a onedrive link", "udostępnij link do onedrive", "udostępnij łącze do onedrive",
         ],
-        Provider::GoogleDrive => &[
-            "copy google drive link", "share a google drive link", "kopiuj link do dysku google",
-            "skopiuj link do dysku google", "kopiuj łącze do dysku google", "skopiuj łącze do dysku google",
-        ],
-        Provider::ICloudDrive => &[
-            "copy icloud drive link", "share an icloud drive link", "kopiuj link do icloud drive",
-            "skopiuj link do icloud drive", "udostępnij link do icloud drive", "udostępnij łącze do icloud drive",
-        ],
+        Provider::GoogleDrive => &["share a google drive link"],
+        Provider::ICloudDrive => &["share an icloud drive link", "udostępnij link do icloud drive", "udostępnij łącze do icloud drive"],
         Provider::Dropbox => &[
             "share a dropbox link", "udostępnij link do dropbox",
             "udostępnij łącze do dropbox",
         ],
     };
     branded.contains(&label.as_str())
-        || (provider == Provider::Dropbox && dropbox_copy_label(&label, inside_provider))
-        || (inside_provider && generic.contains(&label.as_str()))
+        || cloud_copy_label(&label, provider, inside_provider)
+        || (inside_provider && matches!(label.as_str(), "share link" | "share a link" | "udostępnij link" | "udostępnij łącze"))
 }
 
 fn is_cloud_share_label(label: &str, provider: cloud_folders::Provider, inside_provider: bool) -> bool {
@@ -456,36 +443,59 @@ fn is_cloud_share_label(label: &str, provider: cloud_folders::Provider, inside_p
     branded.contains(&label.as_str())
 }
 
-fn dropbox_copy_label(label: &str, inside_provider: bool) -> bool {
-    let label = label.trim_end_matches(['.', '…']).to_lowercase();
-    matches!(label.as_str(), "copy dropbox link" | "copy a dropbox link"
-        | "kopiuj link do dropbox" | "skopiuj link do dropbox"
-        | "kopiuj łącze do dropbox" | "skopiuj łącze do dropbox"
-        | "kopiuj link do dropboxa" | "skopiuj link do dropboxa"
-        | "kopiuj łącze do dropboxa" | "skopiuj łącze do dropboxa")
-        || (inside_provider && matches!(label.as_str(), "copy link" | "copy a link"
-            | "kopiuj link" | "skopiuj link" | "kopiuj łącze" | "skopiuj łącze"))
+fn cloud_copy_label(label: &str, provider: cloud_folders::Provider, inside_provider: bool) -> bool {
+    use cloud_folders::Provider;
+    let branded: &[&str] = match provider {
+        Provider::OneDrive => &[
+            "copy onedrive link", "kopiuj link do onedrive", "skopiuj link do onedrive",
+            "kopiuj łącze do onedrive", "skopiuj łącze do onedrive",
+        ],
+        Provider::GoogleDrive => &[
+            "copy google drive link", "kopiuj link do dysku google", "skopiuj link do dysku google",
+            "kopiuj łącze do dysku google", "skopiuj łącze do dysku google",
+        ],
+        Provider::ICloudDrive => &[
+            "copy icloud drive link", "kopiuj link do icloud drive", "skopiuj link do icloud drive",
+            "kopiuj łącze do icloud drive", "skopiuj łącze do icloud drive",
+        ],
+        Provider::Dropbox => &[
+            "copy dropbox link", "copy a dropbox link", "kopiuj link do dropbox", "skopiuj link do dropbox",
+            "kopiuj łącze do dropbox", "skopiuj łącze do dropbox", "kopiuj link do dropboxa",
+            "skopiuj link do dropboxa", "kopiuj łącze do dropboxa", "skopiuj łącze do dropboxa",
+        ],
+    };
+    branded.contains(&label)
+        || (inside_provider && (matches!(label, "copy link" | "copy a link"
+            | "kopiuj link" | "skopiuj link" | "kopiuj łącze" | "skopiuj łącze")
+            || google_clipboard_label(label)))
 }
 
-pub(super) unsafe fn dropbox_copy_command(menu: HMENU, context: *mut c_void) -> Option<u32> {
-    let provider = cloud_folders::Provider::Dropbox;
+pub(super) unsafe fn cloud_copy_command(menu: HMENU, provider: cloud_folders::Provider, context: *mut c_void) -> Option<u32> {
     let submenu = cloud_shell_submenu(menu, provider, context);
+    let google_flat = provider == cloud_folders::Provider::GoogleDrive && google_flat_commands_available(menu);
     let mut ids = HashSet::new();
     for (menu, inside_provider) in submenu.into_iter().map(|menu| (menu, true))
         .chain(std::iter::once((menu, false)))
     {
         for position in 0..GetMenuItemCount(menu) {
-            let id = GetMenuItemID(menu, position);
-            let flags = GetMenuState(menu, position as u32, MF_BYPOSITION);
-            if (SHELL_FIRST_COMMAND..=SHELL_LAST_COMMAND).contains(&id)
-                && flags != u32::MAX && flags & (MF_DISABLED | MF_GRAYED | MF_SEPARATOR) == 0
-                && shell_menu_label(menu, position).is_some_and(|label| dropbox_copy_label(&label, inside_provider))
+            if let Some(id) = enabled_shell_command(menu, position)
+                && let Some(label) = shell_menu_label(menu, position)
             {
-                ids.insert(id);
+                let label = label.trim_end_matches(['.', '…']).to_lowercase();
+                if cloud_copy_label(&label, provider, inside_provider) || (google_flat && google_clipboard_label(&label)) {
+                    ids.insert(id);
+                }
             }
         }
     }
     (ids.len() == 1).then(|| ids.into_iter().next()).flatten()
+}
+
+unsafe fn enabled_shell_command(menu: HMENU, position: i32) -> Option<u32> {
+    let id = GetMenuItemID(menu, position);
+    let flags = GetMenuState(menu, position as u32, MF_BYPOSITION);
+    ((SHELL_FIRST_COMMAND..=SHELL_LAST_COMMAND).contains(&id)
+        && flags != u32::MAX && flags & (MF_DISABLED | MF_GRAYED | MF_SEPARATOR) == 0).then_some(id)
 }
 
 fn google_clipboard_label(label: &str) -> bool {
@@ -575,13 +585,7 @@ pub(super) unsafe fn cloud_link_popup(
         .chain(std::iter::once((shell_menu, false)))
     {
         for position in 0..GetMenuItemCount(menu) {
-            let id = GetMenuItemID(menu, position);
-            let flags = GetMenuState(menu, position as u32, MF_BYPOSITION);
-            if !(SHELL_FIRST_COMMAND..=SHELL_LAST_COMMAND).contains(&id)
-                || flags == u32::MAX || flags & (MF_DISABLED | MF_GRAYED | MF_SEPARATOR) != 0
-            {
-                continue;
-            }
+            let Some(id) = enabled_shell_command(menu, position) else { continue; };
             if let Some(label) = shell_menu_label(menu, position) {
                 let share = is_cloud_share_label(&label, provider, inside_provider);
                 if (share || is_cloud_link_label(&label, provider, inside_provider)
@@ -810,21 +814,28 @@ mod tests {
             DestroyMenu(dropbox_popup);
             assert!(cloud_link_popup(root, Provider::OneDrive, null_mut()).is_none());
             assert!(cloud_link_popup(root, Provider::GoogleDrive, null_mut()).is_none());
+            assert_eq!(cloud_copy_command(root, Provider::ICloudDrive, null_mut()), None);
+            assert_ne!(AppendMenuW(apple, MF_STRING, 28, wide("&Kopiuj łącze").as_ptr()), 0);
+            assert_eq!(cloud_copy_command(root, Provider::ICloudDrive, null_mut()), Some(28));
+            assert_eq!(cloud_copy_command(root, Provider::OneDrive, null_mut()), None);
+            assert_ne!(AppendMenuW(root, MF_STRING, 30, wide("Kopiuj łącze do OneDrive").as_ptr()), 0);
+            assert_eq!(cloud_copy_command(root, Provider::OneDrive, null_mut()), Some(30));
             DestroyMenu(root);
         }
     }
 
     #[test]
     fn only_a_unique_enabled_dropbox_copy_command_runs_directly() {
+        use cloud_folders::Provider;
         unsafe {
             let menu = CreatePopupMenu();
             assert_ne!(AppendMenuW(menu, MF_STRING, 20, wide("Udostępnij…").as_ptr()), 0);
             assert_ne!(AppendMenuW(menu, MF_STRING, 21, wide("Kopiuj łącze do Dropbox").as_ptr()), 0);
             assert_ne!(AppendMenuW(menu, MF_STRING | MF_GRAYED, 22, wide("Skopiuj łącze do Dropbox").as_ptr()), 0);
             assert_ne!(AppendMenuW(menu, MF_STRING, 23, wide("Kopiuj ścieżkę").as_ptr()), 0);
-            assert_eq!(dropbox_copy_command(menu, null_mut()), Some(21));
+            assert_eq!(cloud_copy_command(menu, Provider::Dropbox, null_mut()), Some(21));
             assert_ne!(AppendMenuW(menu, MF_STRING, 24, wide("Copy Dropbox link").as_ptr()), 0);
-            assert_eq!(dropbox_copy_command(menu, null_mut()), None);
+            assert_eq!(cloud_copy_command(menu, Provider::Dropbox, null_mut()), None);
             DestroyMenu(menu);
         }
     }
@@ -838,6 +849,7 @@ mod tests {
             assert_ne!(AppendMenuW(offline, MF_STRING, 24, wide("Dostępny offline").as_ptr()), 0);
             assert_ne!(AppendMenuW(root, MF_STRING, 20, wide("Kopiuj link do schowka").as_ptr()), 0);
             assert!(cloud_link_popup(root, Provider::GoogleDrive, null_mut()).is_none());
+            assert_eq!(cloud_copy_command(root, Provider::GoogleDrive, null_mut()), None);
             assert_ne!(AppendMenuW(root, MF_STRING, 21, wide("Udostępnij na Dysku Google").as_ptr()), 0);
             assert_ne!(AppendMenuW(root, MF_STRING, 22, wide("Otwórz na Dysku Google").as_ptr()), 0);
             assert_ne!(AppendMenuW(root, MF_STRING, 23, wide("Właściwości").as_ptr()), 0);
@@ -851,6 +863,12 @@ mod tests {
             assert_eq!(GetSubMenu(provider.menu, 3), offline);
             drop(provider);
             assert_eq!(GetMenuItemID(offline, 0), 24);
+            assert_eq!(cloud_copy_command(root, Provider::GoogleDrive, null_mut()), Some(20));
+            assert_eq!(cloud_copy_command(root, Provider::Dropbox, null_mut()), None);
+            assert_ne!(AppendMenuW(root, MF_STRING | MF_GRAYED, 25, wide("Copy link to clipboard").as_ptr()), 0);
+            assert_eq!(cloud_copy_command(root, Provider::GoogleDrive, null_mut()), Some(20));
+            assert_ne!(AppendMenuW(root, MF_STRING, 26, wide("Copy Google Drive link").as_ptr()), 0);
+            assert_eq!(cloud_copy_command(root, Provider::GoogleDrive, null_mut()), None);
             DestroyMenu(root);
         }
     }

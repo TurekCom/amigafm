@@ -302,7 +302,7 @@ impl AppState {
             PanelAction::MoveToCloud(_) => "Wybierz lokalny folder tej chmury i potwierdź przeniesienie wskazanych pozycji. Synchronizację wykonuje aplikacja chmury",
             PanelAction::CloudWindowsMenu(_) => "Otwórz polecenia dostawcy dostępne w klasycznym menu Windows. Fokus zaczyna na pierwszej dostępnej pozycji",
             PanelAction::RevealInExplorer => "Otwórz Eksplorator plików i zaznacz wskazane pozycje w ich folderze",
-            PanelAction::CloudLinks => "Skopiuj łącze Dropbox, gdy powłoka udostępnia jedno polecenie kopiowania. W pozostałych przypadkach wybierz polecenie udostępniania lub łącza. Na Google Drive fokus trafia na kopiowanie linku, jeśli klient udostępnia tę opcję",
+            PanelAction::CloudLinks => "Skopiuj łącze, gdy klient chmury udostępnia jedno rozpoznane polecenie kopiowania. W pozostałych przypadkach otwórz menu udostępniania i łączy",
             PanelAction::ConfigureCloudFolders => "Przypisz lub usuń lokalny folder OneDrive, Google Drive, iCloud Drive lub Dropbox",
             PanelAction::DrivePicker(0) => "Wybierz dysk lewego panelu",
             PanelAction::DrivePicker(_) => "Wybierz dysk prawego panelu",
