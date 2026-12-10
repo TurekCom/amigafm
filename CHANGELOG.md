@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 - 2026-12-10
 
 - Alt+F5 otwiera okno pakowania. Alt+F9 wypakowuje do drugiego panelu po potwierdzeniu z nazwą źródła i ścieżką celu. Oba przypisania można zmienić w Ustawieniach.
 
