@@ -63,7 +63,8 @@ Po otwarciu menu poleceń chmury lub łączy NVDA odczytuje pierwszą dostępną
 - Przy przenoszeniu folderu między lokalizacjami Amiga FM sprawdza jego zawartość jeszcze raz pod tymczasową nazwą na serwerze źródłowym. Jeśli wykryje zmianę, zachowuje dane i próbuje przywrócić pierwotną nazwę. Gdy nazwa jest już zajęta, wynik wskazuje ścieżkę roboczą.
 - Lista WebDAV pokazuje właściwe nazwy plików i folderów, w tym polskie litery, spacje i dosłowny znak procentu. Ta sama nazwa jest używana przy kopiowaniu z serwera i zmianie nazwy.
 - Ctrl+Z po F2 lub F6 na WebDAV – w bieżącej sesji przywraca poprzednią ścieżkę pliku po zmianie nazwy lub przeniesieniu na wolną ścieżkę w obrębie tego samego serwera. Dostępność zależy od potwierdzenia niezmienionej wersji przez serwer. Jeśli poprzednią ścieżkę zajęto albo plik zmienił się po operacji, cofanie zatrzymuje się i zachowuje istniejące dane.
-- Podgląd tekstu, HTML, Markdown, DOCX lub odtwarzacz pod `F3`. Podgląd multimediów podczas przechodzenia po liście jest dostępny pod `Shift+F3`.
+- Podgląd tekstu, HTML, Markdown, DOCX lub odtwarzacz pod `F3`. `Shift+F3` włącza lub wyłącza automatyczny odsłuch w panelu i na liście wyników wyszukiwania. Strzałki zmieniają nagranie; przejście na katalog, inny typ pliku lub poza listę wyników zatrzymuje dźwięk.
+- `Plik → Uruchom Amiga FM w trybie administratora` otwiera drugie okno za zgodą Windows (UAC). Aby uruchomić tylko wybrany program EXE lub instalator MSI, wybierz `Uruchom jako administrator` z jego menu kontekstowego. Podniesienie uprawnień Windows nie nadaje uprawnień na serwerach sieciowych.
 - `Ctrl+H` otwiera wspólną historię ostatnio otwieranych plików dostępnych dla Windows.
 - Podgląd multimediów strumieniuje z HTTP/HTTPS, FTP/FTPS i WebDAV, jeśli zasób nie wymaga hasła.
 - Wyszukiwanie lokalne i rekurencyjne z wyrażeniami regularnymi.
@@ -84,11 +85,11 @@ Po otwarciu menu poleceń chmury lub łączy NVDA odczytuje pierwszą dostępną
 - Do podglądu multimediów dołączone są 64-bitowe biblioteki `bass.dll` i pluginy `bass*.dll` w katalogu `x64`; build kopiuje je obok `amiga_fm.exe`.
 - Jeśli BASS albo pluginy BASS nie obsłużą danego pliku video, program spróbuje bezokiennie użyć `ffplay.exe` albo `mpv.exe` z `PATH`.
 
-Instalator zawiera aplikację, `nvdaControllerClient.dll` oraz dostępne biblioteki `bass*.dll`. 7-Zip nie jest dołączony do instalatora.
+Instalator zawiera aplikację, `nvdaControllerClient.dll`, dostępne biblioteki `bass*.dll` i Pandoc 3.14 w katalogu `tools\pandoc`. 7-Zip nie jest dołączony do instalatora.
 
 ### Partycje bez litery i systemy uniksowe
 
-Na liście lokalizacji lub po `Alt+F1` / `Alt+F2` wybierz **Partycje dysków, także ukryte**. W oknie wyboru wskaż partycję i naciśnij Enter. Jej pliki pojawią się w wybranym panelu głównego okna. **Tab** zmienia panel bez opuszczania katalogu ani gubienia zaznaczeń. Przyciski „Wybierz” i „Zamknij” należą tylko do okna wyboru. „Dane Linuksa” oznacza typ partycji, a nie rozpoznany system plików.
+Na liście lokalizacji lub po `Alt+F1` / `Alt+F2` wybierz **Partycje dysków, także ukryte**. Lista pojawi się w wybranym panelu, bez osobnego okna. Po wczytaniu kursor wskazuje pierwszą partycję albo komunikat „Nie znaleziono partycji dysków”. Wskaż partycję strzałkami i naciśnij **Enter**, aby zobaczyć jej pliki w tym samym panelu. **Tab** przechodzi do drugiego panelu również podczas wczytywania listy, a **Backspace** wraca z listy partycji do dysków. „Dane Linuksa” oznacza typ partycji, a nie rozpoznany system plików.
 
 - **Odczyt i zapis przez sterownik**: Enter otwiera wolumin danych w wybranym panelu. Kopiowanie, przenoszenie, tworzenie i usuwanie działają tak samo jak na innym lokalnym dysku, z uprawnieniami nadanymi przez Windows i sterownik.
 - **Przeglądanie bez sterownika**: panel pokazuje format, bieżącą ścieżkę i tryb dostępu. Obsługiwane rodziny to m.in. ext2/3/4, HFS+/HFSX, APFS i UFS1/UFS2; dostępność zależy od cech woluminu. Ustaw fokus **na** pliku lub folderze, naciśnij `Ctrl+C`, a potem `Ctrl+V` w Windows lub drugim panelu. `F5` kopiuje do drugiego panelu. Spacja zaznacza lub odznacza; `Ctrl+A` zaznacza wszystkie pliki i katalogi. Jeśli niczego nie zaznaczono, skrót działa na pozycji z fokusem. Escape i Backspace wracają poziom wyżej. Kopiowanie nie podąża za dowiązaniami.
@@ -414,19 +415,21 @@ W pytaniu o zastąpienie skrótu lub przywrócenie wszystkich przypisań `1` wyb
 
 ## Wyszukiwanie
 
-- `Ctrl+F` – otwórz pole wyszukiwania. Wpisz nazwę lub wzorzec i naciśnij Enter. Amiga zaczyna od bieżącego folderu, a poza lokalnym folderem od folderu użytkownika Windows. Najpierw pokazuje pozycje z folderu początkowego, potem z coraz głębszych podfolderów.
+- `Ctrl+F` – otwórz pole wyszukiwania. Wpisz nazwę lub wzorzec i naciśnij Enter. Wyniki pojawiają się w aktywnym panelu. Możesz używać drugiego panelu również podczas wyszukiwania. Amiga FM zaczyna od bieżącego folderu, a poza lokalnym folderem od folderu użytkownika Windows. Domyślnie pokazuje najpierw wyniki z folderu początkowego, potem z coraz głębszych podfolderów.
 - Długie frazy przewijają się w polu podczas pisania. Poprzedni fragment możesz przeczytać po przejściu kursorem w lewo lub klawiszem Home.
-- `Tab` – przejdź do opcji wyszukiwania. „Tylko wybrane foldery” szuka na pierwszym poziomie każdego folderu w zakresie.
+- `Tab` – z pola wyszukiwania przejdź do pola wyboru **Szukaj w podkatalogach**. Domyślnie jest zaznaczone. Wyłącz je spacją, aby przeszukać tylko pierwszy poziom wskazanych folderów. Enter rozpoczyna wyszukiwanie z wybranym ustawieniem.
+- Wyszukiwanie obejmuje foldery dostępne przez Windows, w tym woluminy wskazane identyfikatorem zamiast litery dysku. Aby przeszukać niezamontowaną partycję widoczną tylko we wbudowanym czytniku, najpierw zamontuj ją do odczytu i otwórz zamontowany wolumin w panelu.
 - `Strzałka w dół` w polu wyszukiwania – pokaż do 30 ostatnich fraz. Enter szuka wybranej frazy w aktualnym zakresie, Delete usuwa ją z historii, a Escape wraca do pola. `Alt+H` również otwiera historię.
 - `Alt+Z` lub przycisk „Zakres…” – wybierz do 8 folderów lub dysków dostępnych dla Windows. Możesz pominąć folder lub wpisać nową ścieżkę. „Użyj tych folderów” zachowuje zmieniony zakres, a Escape przywraca poprzedni zakres. W obu przypadkach wracasz do wpisanej nazwy lub wzorca.
-- `Escape` – anuluj wyszukiwanie lub zamknij wyniki.
-- `Ctrl+F` na liście wyników – wróć do ostatniego zapytania i zakresu. Escape w ponownie otwartym polu wraca do wyników.
-- `Enter` na liście wyników – otwórz plik lub folder. `Ctrl+Enter` przechodzi do folderu wyniku w aktywnym panelu. Strzałka w lewo odczytuje parametry, a `Ctrl+Shift+L` ścieżkę folderu.
-- `Spacja`, `Ctrl+C`, `Alt+Shift+C` – zaznacz plik, skopiuj pliki lub skopiuj ich ścieżki. `Ctrl+Shift+K` lub klawisz Menu kontekstowe otwiera operacje na wynikach, a F1 i Ctrl+F1 pokazują dostępne skróty. Zaznaczenie i operacje plikowe dotyczą widocznych plików.
+- `Escape` lub `Backspace` na liście wyników – przerwij wyszukiwanie i wróć do poprzedniej lokalizacji panelu.
+- `Ctrl+F` na liście wyników – zmień frazę, zakres lub ustawienie podkatalogów. Enter zastępuje wyniki, Escape w formularzu zachowuje dotychczasowe wyniki. Każdy panel ma własne wyszukiwanie.
+- `Enter` – otwórz plik lub folder. `Ctrl+Enter` przechodzi do folderu wyniku i wskazuje go na liście. Strzałka w lewo odczytuje parametry, `Ctrl+Shift+L` ścieżkę folderu, a `Shift+F3` włącza lub wyłącza automatyczny odsłuch.
+- `Tab` – przełącz panel. `F5` kopiuje do drugiego panelu, `F6` przenosi, a `Delete` lub `F8` przenosi do Kosza, jeśli jest dostępny. Operacje dotyczą bieżącej pozycji lub widocznych pozycji zaznaczonych spacją. Folder zaznaczony razem z zawartością jest przetwarzany tylko raz.
+- `Ctrl+C` – skopiuj do schowka, `Alt+Shift+C` – skopiuj ścieżki. `Ctrl+Shift+K` otwiera paletę poleceń, `Shift+F10` menu kontekstowe, a `Ctrl+K` filtruje wyniki.
 - `Shift+strzałka w górę lub w dół` – zaznacz zakres od wskazanego pliku. Cofnięcie w stronę początku zakresu odznacza pozycje dodane w tym zakresie. Skrót działa również w historii otwarć, w nowych i zmienionych plikach, w obserwowanych folderach i w odłożonych plikach.
 - `Ctrl+X` – wytnij widoczne zaznaczone pliki albo bieżący plik. `Ctrl+Shift+V` otwiera „Przenieś do”. Możesz też zamknąć wyniki i wkleić przez `Ctrl+V` w zwykłym folderze. Tak samo wycina się pliki z historii, obserwowanych folderów i odłożonych plików. Z listy odłożonych plików przejdź do panelu przed wklejeniem.
-- „Zakres i pominięte miejsca…” podaje przeszukiwane foldery, niedostępne ścieżki i ewentualne zakończenie po osiągnięciu 2000 wyników.
-- „Zapisz wyszukiwanie…” na liście wyników – zapisz nazwę, wzorzec, foldery i ustawienie podfolderów.
+- Edycja → „Zakres i pominięte miejsca…” podaje przeszukiwane foldery, niedostępne ścieżki i ewentualne zakończenie po osiągnięciu 2000 wyników.
+- Edycja → „Zapisz wyszukiwanie…” – zapisz nazwę, wzorzec, foldery i ustawienie podfolderów.
 - `Alt+W` w oknie wyszukiwania albo Edycja → „Zapisane wyszukiwania…” – otwórz listę zapisanych wyszukiwań. Enter przelicza wyniki w zapisanych folderach. Delete po potwierdzeniu usuwa zapis z listy. Pliki pozostają na dysku.
 
 Dotychczasowe zapisane wyszukiwania, historia fraz i przypisanie polecenia „Wyszukaj” działają po aktualizacji. Własny skrót dawnego polecenia „Wyszukaj w wybranych folderach” można przypisać do „Wyszukaj” na karcie „Skróty klawiszowe”.
@@ -503,7 +506,7 @@ Wynik znajduje się w `target\release\amiga_fm.exe`. Skrypt budowania przygotowu
 
 ## Budowanie instalatora
 
-Wymagany jest Inno Setup 6.
+Wymagany jest Inno Setup 6. Przed zbudowaniem instalatora pobierz [Pandoc 3.14 dla Windows x64](https://github.com/jgm/pandoc/releases/download/3.14/pandoc-3.14-windows-x86_64.zip) (SHA-256 archiwum: `0144b96e8c7b023fd382ec5ef5bdc475e873f1019d6fa72502492df2c9a94a3b`). Umieść `pandoc.exe`, `COPYING.rtf` i `COPYRIGHT.txt` z archiwum bezpośrednio w `target\release\tools\pandoc`. Skrypt sprawdza sumę SHA-256 programu Pandoc przed pakowaniem.
 
 ```powershell
 .\scripts\build-release.ps1
@@ -512,6 +515,8 @@ Wymagany jest Inno Setup 6.
 Instalator i manifest `AmigaFM-update.json` powstaną w `installer\output`. Oficjalne wydanie o tagu `v<wersja>` powinno zawierać oba pliki. Aktualizator korzysta z kanału zwykłego.
 
 ## Licencje i zależności
+
+Pandoc 3.14 jest osobnym programem (GPL 2 lub nowsza z wyjątkami opisanymi w `tools\pandoc\COPYRIGHT.txt`). [Kod źródłowy Pandoca 3.14](https://github.com/jgm/pandoc/archive/refs/tags/3.14.tar.gz). Tekst licencji: `tools\pandoc\COPYING.rtf`.
 
 `nvdaControllerClient.dll` jest dystrybuowany na licencji LGPL 2.1. Pełna treść licencji znajduje się w `license.txt`.
 

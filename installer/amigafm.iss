@@ -3,7 +3,7 @@
 #define MyAppDisplayName MyAppName
 #endif
 #ifndef MyAppVersion
-#define MyAppVersion "0.3.0"
+#define MyAppVersion "0.4.0"
 #endif
 #define MyAppPublisher "TurekCom"
 #define MyAppExeName "amiga_fm.exe"
@@ -57,6 +57,9 @@ Name: "ext4driver"; Description: "Zainstaluj bezpłatny Ext4Windows z WinFsp. Pa
 Source: "{#MyBinaryDir}\amiga_fm.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyBinaryDir}\nvdaControllerClient.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyBinaryDir}\bass*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#MyBinaryDir}\tools\pandoc\pandoc.exe"; DestDir: "{app}\tools\pandoc"; Flags: ignoreversion
+Source: "{#MyBinaryDir}\tools\pandoc\COPYING.rtf"; DestDir: "{app}\tools\pandoc"; Flags: ignoreversion
+Source: "{#MyBinaryDir}\tools\pandoc\COPYRIGHT.txt"; DestDir: "{app}\tools\pandoc"; Flags: ignoreversion
 Source: "{src}\{#Ext4Installer}"; DestDir: "{tmp}"; ExternalSize: 3937891; Hash: "{#Ext4Sha256}"; Flags: external ignoreversion deleteafterinstall; Tasks: ext4driver; Check: LocalExt4Package
 Source: "{#Ext4Release}{#Ext4Installer}"; DestDir: "{tmp}"; DestName: "{#Ext4Installer}"; ExternalSize: 3937891; Hash: "{#Ext4Sha256}"; Flags: external download ignoreversion deleteafterinstall; Tasks: ext4driver; Check: DownloadExt4Package
 Source: "..\readme.md"; DestDir: "{app}"; DestName: "README.md"; Flags: ignoreversion

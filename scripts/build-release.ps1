@@ -37,6 +37,11 @@ try {
     cargo build --release --locked --target-dir $targetPath
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
     $binaryPath = Join-Path $targetPath "release"
+    $pandoc = Join-Path $binaryPath "tools\pandoc\pandoc.exe"
+    if (-not (Test-Path -LiteralPath $pandoc -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $pandoc -Algorithm SHA256).Hash -ne "81B551129AE36FAA420E07223390252547AF92E00E2CC570BC57FEE61CCBC623") {
+        throw "Expected Pandoc 3.14 x86_64 at $pandoc. See README: Budowanie instalatora."
+    }
     & $iscc "/DMyAppVersion=$Version" "/DMyAppDisplayName=$DisplayName" "/DMyBinaryDir=$binaryPath" "installer\amigafm.iss"
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
     $installer = Join-Path $repoRoot "installer\output\AmigaFM-Setup-$Version.exe"

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.4.0 - 2026-12-12
+
+- Wyniki wyszukiwania pojawiają się w aktywnym panelu. Można objąć wyszukiwaniem podfoldery, ponownie otworzyć parametry przez Ctrl+F i wrócić przez Escape. Działają zaznaczanie, kopiowanie, przenoszenie, usuwanie i odsłuch Shift+F3.
+- Lista partycji i ich zawartość są dostępne w panelach. Dodano uruchamianie Amiga FM, programów EXE i instalatorów MSI z uprawnieniami administratora przez UAC.
+- Poprawiono przenoszenie do Kosza Windows ze ścieżek z różnymi separatorami.
+- Instalator zawiera Pandoc 3.14 do konwersji dokumentów.
 - Dodano zapis i wczytanie kopii ustawień JSON oraz ochronę skrótów i Ulubionych po ponownym zapisie przez starszą wersję. F11 wyjaśnia, skąd pochodzą aktualizacje.
 - W Ulubionych (`Ctrl+D` lub `Ctrl+T`) wpisanie liter prowadzi bezpośrednio do folderu, jeśli jest jedynym pasującym wpisem na widocznej liście.
 - Tab i Shift+Tab przełączają listy plików z własnymi etykietami. Pole „Filtruj” ma osobną etykietę dostępną podczas filtrowania.
