@@ -1,7 +1,7 @@
 use std::path::{Component, Prefix};
 
 use super::command_picker::{self, Entry, Mode, Target};
-use super::file_results::{ResultMutation, ResultView};
+use super::panel_navigation::Visit;
 use super::recent_files::HistoryAction;
 use super::search_pattern::Pattern;
 use super::*;
@@ -15,6 +15,8 @@ const SAVED_LIMIT: usize = 50;
 
 pub(super) const MENU_COMMANDS: &[(u16, &str, &str)] = &[
     (IDM_SAVED_SEARCHES, "Zapisane wyszukiwania…", "Otwórz wyszukiwanie ponownie w zapisanych folderach"),
+    (IDM_SAVE_SEARCH, "Zapisz wyszukiwanie…", "Zapisz wzorzec i zakres wyszukiwania z tego panelu"),
+    (IDM_SEARCH_DETAILS, "Zakres i pominięte miejsca…", "Sprawdź zakres wyszukiwania, limit i pominięte ścieżki"),
 ];
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -33,7 +35,7 @@ struct SavedSearch {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct SearchDefinition {
     pub(super) pattern: String,
-    roots: Vec<PathBuf>,
+    pub(super) roots: Vec<PathBuf>,
     pub(super) recursive: bool,
 }
 
@@ -71,160 +73,128 @@ impl SearchLibrary {
     }
 }
 
+pub(super) struct SearchState {
+    pub(super) definition: SearchDefinition,
+    pub(super) query: Pattern,
+    pub(super) origin: Visit,
+    pub(super) report: SearchReport,
+}
+
 #[derive(Default)]
-struct Matches {
-    paths: Vec<PathBuf>,
-    folders: HashSet<PathBuf>,
+pub(super) struct SearchReport {
     skipped: Vec<String>,
     omission_count: usize,
     truncated: bool,
 }
 
-fn scope_rank(roots: &[PathBuf], recursive: bool, path: &Path) -> Option<(usize, usize)> {
-    roots.iter().enumerate().find_map(|(index, root)| {
-        let depth = path.strip_prefix(root).ok()?.components().count();
-        (depth == 1 || recursive && depth > 1).then_some((index, depth))
-    })
-}
+impl SearchReport {
+    fn skip(&mut self, path: &Path, error: &io::Error) {
+        self.omission_count += 1;
+        if self.skipped.len() < OMISSION_LIMIT {
+            self.skipped.push(skipped_message(path, error));
+        }
+    }
 
-fn result_order(roots: &[PathBuf], recursive: bool, paths: &mut [PathBuf]) {
-    paths.sort_by_cached_key(|path| {
-        (scope_rank(roots, recursive, path), display_name(path).to_lowercase(), path.clone())
-    });
-}
-
-fn result_row(index: usize, path: &Path, announce_folder: bool) -> Entry {
-    let name = display_name(path);
-    Entry {
-        target: Target::SearchResult { index, show_folder: false },
-        label: if announce_folder { format!("{name}, folder {}", path.parent().unwrap_or(path).display()) } else { name.clone() },
-        search_name: Some(name),
+    pub(super) fn announcement(&self, count: usize) -> String {
+        let mut message = format!("znaleziono {}", pluralized_elements(count));
+        if self.truncated {
+            message.push_str(". Osiągnięto limit wyników. Zawęź wyszukiwanie.");
+        }
+        if self.omission_count > 0 {
+            message.push_str(&format!(". Pominięte miejsca: {}. Szczegóły w menu Edycja.", self.omission_count));
+        }
+        message
     }
 }
 
-impl Matches {
-    fn reconcile_undo(&mut self, changes: &file_undo::Changes, definition: &SearchDefinition, query: &Pattern) {
-        let included = |path: &Path| {
-            search_name_matches(query, path) && scope_rank(&definition.roots, definition.recursive, path).is_some()
-        };
-        let mut seen = HashSet::new();
-        self.paths = self.paths.drain(..).filter_map(|path| changes.current_path(path))
-            .filter(|path| included(path) && seen.insert(path.clone())).collect();
-        self.folders = self.folders.drain().filter_map(|path| changes.current_path(path))
-            .filter(|path| seen.contains(path)).collect();
-        result_order(&definition.roots, definition.recursive, &mut self.paths);
+impl SearchDefinition {
+    pub(super) fn contains(&self, path: &Path) -> bool {
+        self.roots.iter().any(|root| {
+            path.parent() == Some(root.as_path()) || self.recursive && path != root && path.starts_with(root)
+        })
     }
 
-    fn scan(
-        roots: &[PathBuf],
-        query: &Pattern,
-        recursive: bool,
-        show_hidden: bool,
-        canceled: &AtomicBool,
-    ) -> Self {
-        let mut result = Self::default();
+    pub(super) fn scan(&self, query: &Pattern, show_hidden: bool, canceled: &AtomicBool)
+        -> (Vec<PanelEntry>, SearchReport)
+    {
+        let mut report = SearchReport::default();
+        let mut rows = Vec::new();
         let mut seen = HashSet::new();
-        for root in roots {
-            let first = result.paths.len();
-            let walked = walk_filesystem_entries(
-                root,
-                recursive,
-                show_hidden,
-                canceled,
+        for root in &self.roots {
+            if canceled.load(Ordering::Relaxed) { break; }
+            let mut truncated = false;
+            let walked = walk_filesystem_entries(root, self.recursive, show_hidden, canceled,
                 |path, metadata| {
-                    if search_name_matches(query, &path) && !seen.contains(&path) {
-                        if result.paths.len() == RESULT_LIMIT {
-                            result.truncated = true;
+                    if search_name_matches(query, &path) && seen.insert(path.clone()) {
+                        if rows.len() == RESULT_LIMIT {
+                            truncated = true;
                             return false;
                         }
-                        seen.insert(path.clone());
-                        if metadata.is_dir() {
-                            result.folders.insert(path.clone());
-                        }
-                        result.paths.push(path);
+                        rows.push(PanelEntry::with_metadata(path, metadata));
                     }
                     true
                 },
-                |path, error| {
-                    result.omission_count += 1;
-                    if result.skipped.len() < OMISSION_LIMIT {
-                        result.skipped.push(skipped_message(path, error));
-                    }
-                },
+                |path, error| report.skip(path, error),
             );
-            if let Err(error) = walked {
-                result.omission_count += 1;
-                if result.skipped.len() < OMISSION_LIMIT {
-                    result.skipped.push(skipped_message(root, &error));
-                }
-            }
-            result.paths[first..].sort_by_cached_key(|path| {
-                let depth = path.strip_prefix(root).map_or(0, |relative| relative.components().count());
-                (depth, display_name(path).to_lowercase(), path.clone())
-            });
-            if result.truncated || canceled.load(Ordering::Relaxed) {
+            if let Err(error) = walked { report.skip(root, &error); }
+            if truncated {
+                report.truncated = true;
                 break;
             }
         }
-        result
+        if canceled.load(Ordering::Relaxed) { rows.clear(); }
+        (rows, report)
     }
 
-    fn file(&self, index: usize) -> Option<&Path> {
-        self.paths.get(index).filter(|path| !self.folders.contains(*path)).map(PathBuf::as_path)
-    }
-
-    fn preferred(&self, path: Option<&Path>) -> Option<Target> {
-        let path = path?;
-        self.paths.iter().position(|candidate| candidate == path)
-            .map(|index| Target::SearchResult { index, show_folder: false })
-    }
-
-    fn rows(&self, announce_folder: bool) -> Vec<Entry> {
-        let mut result: Vec<_> = self
-            .paths
-            .iter()
-            .enumerate()
-            .map(|(index, path)| result_row(index, path, announce_folder))
-            .collect();
-        let details = if result.is_empty() {
-            "Brak wyników. Sprawdź zakres i pominięte miejsca…"
-        } else {
-            "Zakres i pominięte miejsca…"
-        };
-        result.push(Entry {
-            search_name: None,
-            target: Target::SearchScopeDetails,
-            label: details.to_owned(),
+    pub(super) fn sort(&self, entries: &mut [PanelEntry], sort: PanelSort) {
+        if sort != PanelSort::default() {
+            sort.apply(entries);
+            return;
+        }
+        // Keep nearby matches first in the default view, even for overlapping roots.
+        entries.sort_by_cached_key(|entry| {
+            let rank = entry.path.as_ref().and_then(|path| {
+                self.roots.iter().enumerate().find_map(|(index, root)| {
+                    let depth = path.strip_prefix(root).ok()?.components().count();
+                    (depth == 1 || self.recursive && depth > 1).then_some((index, depth))
+                })
+            });
+            (rank, entry.kind != EntryKind::Directory, entry.name.to_lowercase(), entry.path.clone())
         });
-        result
+    }
+}
+
+impl PanelModel {
+    pub(super) fn saved_location(&self) -> &PanelLocation {
+        self.search_state.as_ref().map_or(&self.location, |s| s.origin.location())
     }
 
-    fn details(&self, roots: &[PathBuf], recursive: bool) -> Vec<String> {
-        let mut lines = vec![
-            if recursive {
-                "Szukano z podfolderami."
-            } else {
-                "Szukano w wybranych folderach."
-            }
-            .to_owned(),
-            format!("Liczba wyników: {}.", self.paths.len()),
-        ];
-        lines.extend(
-            roots
-                .iter()
-                .map(|path| format!("Wybrany folder {}", path.display())),
-        );
-        lines.extend(self.skipped.iter().cloned());
-        if self.omission_count > self.skipped.len() {
-            lines.push(format!(
-                "Pozostałe pominięte ścieżki: {}.",
-                self.omission_count - self.skipped.len()
-            ));
+    pub(super) fn leave_search(&mut self) -> Option<Visit> {
+        let search = self.search_state.take()?;
+        self.marked.clear();
+        self.entries.clear();
+        self.search_in_progress = false;
+        Some(search.origin)
+    }
+
+    pub(super) fn begin_search(&mut self, definition: SearchDefinition, query: Pattern) {
+        let origin = self.search_state.take().map(|search| search.origin).unwrap_or_else(|| {
+            let selected = self.filter.row_index(self.selected, self.entries.len()).and_then(|_| self.entries.get(self.selected));
+            self.history.save_cursor(selected);
+            Visit::from_panel(self)
+        });
+        self.location = PanelLocation::Filesystem(definition.roots[0].clone());
+        self.search_state = Some(SearchState { definition, query, origin, report: SearchReport::default() });
+        self.marked.clear();
+        self.range_selection = None;
+        self.fallback_to_drives_on_load_error = false;
+    }
+
+    pub(super) fn includes_local_path(&self, path: &Path) -> bool {
+        match &self.search_state {
+            Some(search) => search.definition.contains(path),
+            None => self.current_dir().is_some_and(|folder| path.parent() == Some(folder)),
         }
-        if self.truncated {
-            lines.push(format!("Osiągnięto limit {RESULT_LIMIT} wyników. Nie sprawdzono pozostałej części zakresu. Zawęź wyszukiwanie."));
-        }
-        lines
     }
 }
 
@@ -241,7 +211,11 @@ fn skipped_message(path: &Path, error: &io::Error) -> String {
 fn valid_root(path: &Path) -> bool {
     path.is_absolute()
         && matches!(path.components().next(), Some(Component::Prefix(prefix))
-        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
+        if match prefix.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+            Prefix::Verbatim(_) => prefix.as_os_str().to_str().is_some_and(|s| partitions::volume_root(&format!("{s}\\"))),
+            _ => false,
+        })
 }
 
 fn library_rows<T>(items: &[T], label: impl Fn(&T) -> &str) -> Vec<Entry> {
@@ -254,18 +228,27 @@ fn library_rows<T>(items: &[T], label: impl Fn(&T) -> &str) -> Vec<Entry> {
 
 impl AppState {
     pub(super) unsafe fn show_wide_search(&mut self, panel: usize) {
-        let roots = self.panels[panel].current_dir_owned().filter(|root| valid_root(root))
-            .or_else(|| panel_navigation::windows_folder(&FOLDERID_Profile).ok().filter(|root| valid_root(root)))
-            .into_iter().collect();
-        if let Some((definition, query)) = self.prompt_for_search(panel, roots, String::new()) {
+        let initial = self.panels[panel].search_state.as_ref().map(|s| s.definition.clone())
+            .unwrap_or_else(|| SearchDefinition {
+                pattern: String::new(),
+                roots: self.panels[panel].current_dir_owned().filter(|root| valid_root(root))
+                    .or_else(|| panel_navigation::windows_folder(&FOLDERID_Profile).ok().filter(|root| valid_root(root)))
+                    .into_iter().collect(),
+                recursive: true,
+            });
+        if let Some((definition, query)) = self.prompt_for_search(panel, initial.roots, initial.pattern, initial.recursive) {
             self.browse_search(panel, definition, query);
         }
     }
 
-    unsafe fn browse_search(&mut self, panel: usize, mut definition: SearchDefinition, mut query: Pattern) {
-        while let Some(next) = self.show_wide_search_results(panel, &definition, query) {
-            (definition, query) = next;
-        }
+    unsafe fn browse_search(&mut self, panel: usize, definition: SearchDefinition, query: Pattern) {
+        self.panels[panel].begin_search(definition, query);
+        self.reset_panel_filter(panel);
+        self.start_panel_load(panel, None);
+        self.panels[panel].pending_select = None;
+        self.panels[panel].pending_key = None;
+        self.focus_panel(panel, false);
+        self.notify("trwa wyszukiwanie");
     }
 
     unsafe fn prompt_for_search(
@@ -273,12 +256,14 @@ impl AppState {
         panel: usize,
         mut roots: Vec<PathBuf>,
         mut draft: String,
+        mut recursive: bool,
     ) -> Option<(SearchDefinition, Pattern)> {
         while let Some(action) = show_search_dialog(
             self.hwnd,
             Some(&self.nvda),
             &roots,
             &draft,
+            &mut recursive,
         ) {
             let (pattern, recursive) = match action {
                 SearchDialogResult::ChangeScope(current) => {
@@ -291,7 +276,7 @@ impl AppState {
                 SearchDialogResult::ShowHistory(current) => {
                     draft = current;
                     let Some(phrase) = self.choose_search_phrase() else { continue; };
-                    (phrase, true)
+                    (phrase, recursive)
                 }
                 SearchDialogResult::ShowSavedSearches(current) => {
                     draft = current;
@@ -509,169 +494,30 @@ impl AppState {
         }
     }
 
-    unsafe fn scan_wide_search(&mut self, definition: &SearchDefinition, query: &Pattern) -> Option<Matches> {
-        let recursive = definition.recursive;
-        let roots = definition.roots.clone();
-        let folder_labels = roots.iter().map(|root| root.display().to_string()).collect();
-        let query = query.clone();
-        let show_hidden = self.view_options.show_hidden;
-        match run_read_only_worker(self.hwnd, "Wyszukiwanie w wybranych folderach", folder_labels, &self.nvda,
-            move |canceled| Matches::scan(&roots, &query, recursive, show_hidden, canceled),
-        ) {
-            Ok(result) => result,
-            Err(error) => {
-                self.report_error(error);
-                None
-            }
+    pub(super) unsafe fn save_panel_search(&mut self, panel: usize) {
+        if let Some(search) = &self.panels[panel].search_state {
+            self.save_search(&search.definition.clone());
         }
     }
 
-    unsafe fn show_wide_search_results(
-        &mut self,
-        panel: usize,
-        definition: &SearchDefinition,
-        query: Pattern,
-    ) -> Option<(SearchDefinition, Pattern)> {
-        let roots = &definition.roots;
-        let recursive = definition.recursive;
-        let mut matches = self.scan_wide_search(definition, &query)?;
-        let mut view = ResultView::default();
-        let mut preferred = None;
-        let search_keys = self.settings.keyboard_shortcuts.labels(PanelAction::Search);
-        let repeat_search = Entry {
-            label: if search_keys.is_empty() { "Zmień wyszukiwanie…".to_owned() } else { format!("Zmień wyszukiwanie…, {search_keys}") },
-            search_name: Some("Zmień wyszukiwanie".to_owned()),
-            target: Target::SearchAgain,
-        };
-        loop {
-            let mut rows = matches.rows(self.view_options.announce_collection_folder);
-            rows.extend([
-                Entry { search_name: None, target: Target::SaveSearch, label: "Zapisz wyszukiwanie…".to_owned() },
-                Entry { search_name: None, target: Target::FileResultFilters(None), label: "Szybkie filtry…".to_owned() },
-                Entry { search_name: None, target: Target::FileResultCommands, label: "Operacje na wynikach…".to_owned() },
-                repeat_search.clone(),
-            ]);
-            let (mut selection, position) = match command_picker::show_file_results(
-                self.hwnd,
-                Mode::WideSearchResults,
-                &rows,
-                &matches.paths,
-                Some(&matches.folders),
-                preferred,
-                &self.nvda,
-                self.view_options,
-                &self.settings.keyboard_shortcuts,
-                &self.settings.quick_filters,
-                &mut view,
-                self.file_undo.unavailable(),
-            ) {
-                Ok(result) => result,
-                Err(error) => {
-                    self.report_error(error);
-                    return None;
-                }
-            };
-            let mut focused = position.focused.and_then(|index| matches.paths.get(index)).cloned();
-            preferred = matches.preferred(focused.as_deref());
-            if selection == Some(Target::FileResultCommands) {
-                let files = position.files(Mode::WideSearchResults, |index| matches.file(index));
-                let extra = (repeat_search.clone(), "Wróć do wzorca i ustawień zakresu wyszukiwania");
-                match self.choose_file_result_command(&files, &view.marked, Some(extra)) {
-                    Ok(Some(command)) => selection = Some(command),
-                    Ok(None) => continue,
-                    Err(error) => { self.report_error(error); continue; }
-                }
-            }
-            match selection {
-                Some(Target::SearchAgain) => {
-                    if let Some(next) = self.prompt_for_search(panel, definition.roots.clone(), definition.pattern.clone()) {
-                        return Some(next);
-                    }
-                }
-                Some(Target::FileResultCommand(command)) => {
-                    let files = position.files(Mode::WideSearchResults, |index| matches.file(index));
-                    let action = command.prepare(&files, &mut view.marked, clipboard_files::has_file_paths());
-                    match self.run_file_result_action(panel, action) {
-                        ResultMutation::Copied(copied) => {
-                            view.marked.retain(|path| !copied.contains(path));
-                        }
-                        ResultMutation::Moved(moved) => {
-                            if let Some(index) = position.focused && focused.as_ref().is_some_and(|path| moved.contains(path)) {
-                                focused = super::changed_files::neighboring_file(&matches.paths, &position.visible, index, |path| !moved.contains(path));
-                            }
-                            matches.paths.retain(|path| !moved.contains(path));
-                            matches.folders.retain(|path| !moved.contains(path));
-                            view.marked.retain(|path| !moved.contains(path));
-                        }
-                        ResultMutation::Undone(changes) => {
-                            view.reconcile_undo(&mut focused, &changes);
-                            if roots.iter().any(|root| changes.touched(root)) {
-                                if let Some(scanned) = self.scan_wide_search(definition, &query) {
-                                    matches = scanned;
-                                } else {
-                                    matches.reconcile_undo(&changes, definition, &query);
-                                }
-                                if focused.as_deref().is_none_or(|path| matches.preferred(Some(path)).is_none()) {
-                                    focused = changes.restored_paths().find(|path| matches.preferred(Some(path)).is_some())
-                                        .map(Path::to_path_buf);
-                                }
-                                view.marked.retain(|path| matches.paths.contains(path));
-                            }
-                        }
-                        ResultMutation::Focused(path) => focused = Some(path),
-                        ResultMutation::None | ResultMutation::Renamed(..) => {}
-                    }
-                    preferred = matches.preferred(focused.as_deref());
-                }
-                Some(Target::FileResultFilters(index)) => {
-                    let path = index.and_then(|index| matches.paths.get(index)).or(focused.as_ref());
-                    if let Some(filter) = self.choose_file_result_filter(
-                        path.map(PathBuf::as_path), view.filter.is_some(), Mode::FileResultFilters { search: true },
-                    ) {
-                        self.nvda.speak_non_interrupting(view.apply_filter(filter));
-                    }
-                }
-                Some(Target::SaveSearch) => {
-                    self.save_search(definition);
-                    preferred = Some(Target::SaveSearch);
-                }
-                Some(Target::SearchScopeDetails) => {
-                    show_info_prompt(
-                        self.hwnd,
-                        "Zakres wyszukiwania i pominięte miejsca",
-                        matches.details(roots, recursive),
-                        Some(&self.nvda),
-                    );
-                    preferred = Some(Target::SearchScopeDetails);
-                }
-                Some(Target::SearchResult { index, show_folder }) => {
-                    let Some(path) = matches.paths.get(index).cloned() else {
-                        return None;
-                    };
-                    if show_folder {
-                        if let Some(parent) = path.parent().filter(|parent| parent.is_dir()) {
-                            self.open_local_location(panel, parent.to_path_buf(), Some(path));
-                            return None;
-                        }
-                    } else if path.is_dir() {
-                        self.open_local_location(panel, path, None);
-                        return None;
-                    } else if path.is_file() {
-                        match self.open_and_record_local_file(&path) {
-                            Ok(()) => self.notify(format!("Otwieram {}", display_name(&path))),
-                            Err(error) => self.report_error(error),
-                        }
-                        return None;
-                    }
-                    self.notify_non_interrupting("Wynik jest niedostępny.");
-                    preferred = Some(Target::SearchResult {
-                        index,
-                        show_folder: false,
-                    });
-                }
-                _ => return None,
-            }
+    pub(super) unsafe fn show_search_details(&self, index: usize) {
+        let panel = &self.panels[index];
+        let Some(search) = &panel.search_state else { return; };
+        let report = &search.report;
+        let mut lines = vec![
+            format!("Wzorzec: {}", search.definition.pattern),
+            if search.definition.recursive { "Szukano z podfolderami." } else { "Szukano bez podfolderów." }.to_owned(),
+            format!("Liczba wyników: {}.", panel.entries.iter().filter(|e| e.is_operable()).count()),
+        ];
+        lines.extend(search.definition.roots.iter().map(|p| format!("Wybrany folder {}", p.display())));
+        lines.extend(report.skipped.iter().cloned());
+        if report.omission_count > report.skipped.len() {
+            lines.push(format!("Pozostałe pominięte ścieżki: {}.", report.omission_count - report.skipped.len()));
         }
+        if report.truncated {
+            lines.push(format!("Osiągnięto limit {RESULT_LIMIT} wyników. Nie sprawdzono pozostałej części zakresu. Zawęź wyszukiwanie."));
+        }
+        show_info_prompt(self.hwnd, "Zakres wyszukiwania i pominięte miejsca", lines, Some(&self.nvda));
     }
 }
 
@@ -686,6 +532,9 @@ mod tests {
         assert!(!valid_root(Path::new(r"C:Pobrane")));
         assert!(!valid_root(Path::new("Pobrane")));
         assert!(!valid_root(Path::new(r"\\.\COM1")));
+        assert!(valid_root(Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\folder")));
+        assert!(!valid_root(Path::new(r"\\?\Volume{invalid}\folder")));
+        assert!(!valid_root(Path::new(r"\\?\GLOBALROOT\Device\Harddisk0")));
     }
 
     #[test]
@@ -706,14 +555,99 @@ mod tests {
         fs::create_dir(&matching_folder).unwrap();
         let query = Pattern::filename("raport").unwrap();
         let canceled = AtomicBool::new(false);
-        let scope = [nearby, distant];
-        let exact = Matches::scan(&scope, &query, false, false, &canceled);
-        let recursive = Matches::scan(&scope, &query, true, false, &canceled);
+        let mut definition = SearchDefinition {
+            pattern: "raport".into(), roots: vec![nearby.clone(), distant, nearby.join("jeden")], recursive: false,
+        };
+        let paths = |d: &SearchDefinition| {
+            let (mut entries, _) = d.scan(&query, false, &canceled);
+            d.sort(&mut entries, PanelSort::default());
+            assert_eq!(entries[0].kind, EntryKind::Directory);
+            assert_eq!(entries[1].kind, EntryKind::File);
+            entries.into_iter().map(|row| row.path.unwrap()).collect::<Vec<_>>()
+        };
+        let exact = paths(&definition);
+        definition.recursive = true;
+        let recursive = paths(&definition);
         fs::remove_dir_all(&root).unwrap();
-        assert_eq!(exact.paths, [matching_folder.clone(), first.clone(), fourth.clone()]);
-        assert_eq!(recursive.paths, [matching_folder, first.clone(), second, third, fourth]);
-        assert_eq!(recursive.file(0), None);
-        assert_eq!(recursive.file(1), Some(first.as_path()));
+        assert_eq!(exact, [matching_folder.clone(), first.clone(), fourth.clone(), second.clone()]);
+        assert_eq!(recursive, [matching_folder, first, second, third, fourth]);
+    }
+
+    #[test]
+    fn search_panel_keeps_full_paths_marks_and_original_location_across_queries() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        let original = PanelLocation::Drives;
+        app.panels[0].location = original.clone();
+        let target = PanelLocation::Filesystem(PathBuf::from(r"D:\Cel"));
+        app.panels[1].location = target.clone();
+        let folder = PathBuf::from(r"C:\Pierwszy\Album");
+        let song = folder.join("plik.wav");
+        let other = PathBuf::from(r"C:\Drugi\plik.wav");
+        let definition = SearchDefinition {
+            pattern: "*".into(), roots: vec![PathBuf::from(r"C:\Pierwszy"), PathBuf::from(r"C:\Drugi")],
+            recursive: true,
+        };
+        app.panels[0].begin_search(definition.clone(), Pattern::filename("*").unwrap());
+        app.panels[0].entries = [&song, &other, &folder].into_iter().map(|path| PanelEntry {
+            name: display_name(path),
+            kind: if path == &folder { EntryKind::Directory } else { EntryKind::File },
+            path: Some(path.clone()), ..PanelEntry::loading()
+        }).collect();
+        app.panels[0].selected = 0;
+        let removed = HashSet::from([folder.clone()]);
+        assert_eq!(app.panels[0].preferred_path_after_removal(&removed), Some(other.clone()));
+        app.panels[0].selected = 1;
+        assert_eq!(app.recursive_targets(0).unwrap(), [other.clone()]);
+        assert!(app.panels[0].includes_local_path(&other));
+        assert!(app.panels[0].includes_local_path(&song));
+        assert_eq!(app.focused_media_preview_source().unwrap().path(), other);
+        assert!(app.menu_command_available(0, IDM_SAVE_SEARCH));
+        assert!(app.menu_command_available(0, IDM_SEARCH_DETAILS));
+        assert!(!app.menu_command_available(1, IDM_SAVE_SEARCH));
+        for action in [PanelAction::Copy, PanelAction::Move, PanelAction::DeletePermanently, PanelAction::ExitSearch] {
+            assert_eq!(app.action_unavailable(0, action), None);
+        }
+        app.panels[0].marked.extend([song.clone(), other.clone()]);
+        assert_eq!(app.recursive_targets(0).unwrap().len(), 2);
+        app.panels[0].marked.insert(folder.clone());
+        let targets = app.recursive_targets(0).unwrap();
+        assert_eq!(targets.len(), 2);
+        assert!(targets.contains(&folder) && targets.contains(&other));
+        assert!(!targets.contains(&song));
+        let next = SearchDefinition { pattern: "*.wav".into(), recursive: false, ..definition };
+        app.panels[0].begin_search(next, Pattern::filename("*.wav").unwrap());
+        assert!(!app.panels[0].includes_local_path(&song));
+        assert!(app.panels[0].includes_local_path(&other));
+        assert!(app.panels[0].marked.is_empty());
+        assert_eq!(app.panels[0].saved_location(), &original);
+        assert_eq!(app.panels[0].leave_search().unwrap().location(), &original);
+        assert!(!app.panels[0].is_search_active());
+        assert_eq!(app.panels[1].location, target);
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
+    fn missing_search_root_does_not_hide_other_results_and_refresh_drops_moved_files() {
+        let root = unique_temp_file_path("amigafm-search-test", "refresh").unwrap();
+        let folder = root.join("source");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("test.txt");
+        fs::write(&file, b"example").unwrap();
+        let definition = SearchDefinition {
+            pattern: "*.txt".into(), roots: vec![root.join("missing"), folder], recursive: true,
+        };
+        let query = Pattern::filename(&definition.pattern).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (rows, report) = definition.scan(&query, false, &cancel);
+        assert_eq!(report.omission_count, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path.as_ref(), Some(&file));
+        fs::rename(&file, root.join("moved.txt")).unwrap();
+        assert!(definition.scan(&query, false, &cancel).0.is_empty());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

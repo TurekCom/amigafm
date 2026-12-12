@@ -1,8 +1,8 @@
 use crate::{
     AppState, EntryKind, PanelAction, PanelEntry, PanelLocation, PanelModel, WorkerOutcome,
-    command_picker, partition_reader,
+    partition_reader,
     partitions::{self, Partition, Role},
-    run_read_only_worker, run_simple_worker_dialog, show_info_prompt, show_input_dialog,
+    run_simple_worker_dialog, show_info_prompt, show_input_dialog,
 };
 use crate::{
     DialogButton, ID_DIALOG_CANCEL, ID_DIALOG_OK,
@@ -34,6 +34,130 @@ pub(super) struct Status {
 pub(super) struct Row {
     item: Item,
     pub(super) mark: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum List {
+    Disks,
+    Wsl,
+}
+
+pub(super) enum Target {
+    Disk(Partition, Option<partitions::NativeVolume>),
+    Mounted(partitions::MountedExt),
+    Driver,
+    Wsl,
+    Distribution(String, PathBuf),
+}
+
+impl List {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Disks => partitions::TITLE,
+            Self::Wsl => "Systemy plików uruchomionych dystrybucji WSL",
+        }
+    }
+
+    pub(super) fn parent_entry(self) -> PanelEntry {
+        match self {
+            Self::Disks => PanelEntry::go_to_drives(),
+            Self::Wsl => PanelEntry {
+                kind: EntryKind::Parent,
+                name: "Wróć do listy partycji".into(),
+                ..PanelEntry::loading()
+            },
+        }
+    }
+
+    pub(super) fn read(self) -> io::Result<Vec<PanelEntry>> {
+        match self {
+            Self::Disks => {
+                let disks = partitions::discover()?.into_iter().map(|p| {
+                    let native = p.native();
+                    Target::Disk(p, native)
+                });
+                let mounted = partitions::mounted_ext_drives()
+                    .into_iter()
+                    .map(Target::Mounted);
+                Ok(Self::disk_rows(disks.chain(mounted)))
+            }
+            Self::Wsl => {
+                let mut entries: Vec<_> = partitions::running_wsl()?
+                    .into_iter()
+                    .map(|(name, path)| Target::Distribution(name, path).entry())
+                    .collect();
+                if entries.is_empty() {
+                    entries.push(PanelEntry {
+                        kind: EntryKind::EmptyFolder,
+                        name: "Brak uruchomionych dystrybucji WSL".into(),
+                        ..PanelEntry::loading()
+                    });
+                }
+                Ok(entries)
+            }
+        }
+    }
+
+    fn disk_rows(targets: impl Iterator<Item = Target>) -> Vec<PanelEntry> {
+        let mut rows: Vec<_> = targets.map(Target::entry).collect();
+        if rows.is_empty() {
+            rows.push(PanelEntry {
+                name: "Nie znaleziono partycji dysków".into(),
+                kind: EntryKind::EmptyFolder,
+                ..PanelEntry::loading()
+            });
+        }
+        rows.extend([Target::Driver.entry(), Target::Wsl.entry()]);
+        rows
+    }
+}
+
+fn disk_label(p: &Partition, volume: Option<&partitions::NativeVolume>) -> String {
+    let access = match (p.offline, p.role(), volume) {
+        (true, _, _) | (_, Role::NotFiles(_), _) => "brak dostępu do plików".into(),
+        (_, _, Some(v)) => format!(
+            "{}; {}",
+            v.fs,
+            if v.readonly {
+                "tylko odczyt"
+            } else {
+                "odczyt i zapis przez sterownik"
+            }
+        ),
+        (_, Role::Protected(_), _) => "chroniona; tylko odczyt".into(),
+        _ if p.offline_write_candidate() => {
+            "sprawdź format; możliwość dodawania na zgodnym ext4".into()
+        }
+        _ => "sprawdź system plików; czytnik tylko do odczytu".into(),
+    };
+    format!("{}; {access}", p.label())
+}
+
+impl Target {
+    fn entry(self) -> PanelEntry {
+        let name = match &self {
+            Self::Disk(p, v) => disk_label(p, v.as_ref()),
+            Self::Mounted(v) => format!(
+                "Zamontowany wolumin ext: {} {}, {}",
+                v.path.display(),
+                v.name,
+                if v.readonly {
+                    "tylko odczyt"
+                } else {
+                    "odczyt i zapis"
+                }
+            ),
+            Self::Driver => "Sterownik ext4 w Windows: instalacja i montowanie".into(),
+            Self::Wsl => List::Wsl.title().into(),
+            Self::Distribution(name, _) => name.clone(),
+        };
+        PanelEntry {
+            name,
+            kind: EntryKind::PartitionTarget,
+            partition_target: Some(Arc::new(self)),
+            ..PanelEntry::loading()
+        }
+    }
 }
 
 impl Location {
@@ -158,6 +282,51 @@ impl Row {
 mod tests {
     use super::*;
 
+    #[test]
+    fn empty_inventory_explains_why_only_tools_are_available() {
+        let rows = List::disk_rows(std::iter::empty());
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[0].accessible_label(false, Default::default(), None),
+            "Nie znaleziono partycji dysków"
+        );
+        assert!(!rows[0].is_operable());
+        assert!(matches!(
+            rows[1].partition_target.as_deref(),
+            Some(Target::Driver)
+        ));
+        assert!(matches!(
+            rows[2].partition_target.as_deref(),
+            Some(Target::Wsl)
+        ));
+    }
+
+    #[test]
+    fn inventory_navigation_uses_panel_rows_not_windows_paths() {
+        let disks = PanelLocation::PartitionList(List::Disks);
+        let wsl = PanelLocation::PartitionList(List::Wsl);
+        assert_eq!(
+            PanelModel::base_entries(&disks)[0].kind,
+            EntryKind::GoToDrives
+        );
+        assert_eq!(PanelModel::base_entries(&wsl)[0].kind, EntryKind::Parent);
+        assert!(!disks.can_sort() && !wsl.can_sort());
+        for target in [
+            Target::Driver,
+            Target::Wsl,
+            Target::Distribution("Linux".into(), r"\\wsl.localhost\Linux".into()),
+        ] {
+            let entry = target.entry();
+            assert_eq!(entry.kind, EntryKind::PartitionTarget);
+            assert!(!entry.is_operable() && entry.path.is_none());
+            assert_eq!(
+                entry.accessible_label(false, Default::default(), None),
+                entry.name
+            );
+            assert!(entry.partition_target.is_some());
+        }
+    }
+
     fn file(name: &[u8]) -> PanelEntry {
         Location::entry(Item {
             key: Key::Ext(name.to_vec()),
@@ -195,124 +364,83 @@ mod tests {
 }
 
 impl AppState {
-    pub(super) unsafe fn show_partitions(&mut self, panel: usize) {
-        if let Err(e) = self.choose_partition(panel) {
-            self.report_error(e);
-        }
+    unsafe fn visit_partition_view(
+        &mut self,
+        panel: usize,
+        location: PanelLocation,
+        selected: Option<(EntryKind, String)>,
+    ) {
+        let p = &mut self.panels[panel];
+        p.location = location;
+        p.search_state = None;
+        p.marked.clear();
+        p.range_selection = None;
+        self.start_panel_load(panel, None);
+        self.panels[panel].pending_select = None;
+        self.panels[panel].pending_key = selected;
+        self.focus_panel(panel, false);
     }
 
-    unsafe fn choose_partition(&mut self, panel: usize) -> io::Result<()> {
-        let rows = run_read_only_worker(
-            self.hwnd,
-            partitions::TITLE,
-            vec!["Windows wyszukuje partycje.".into()],
-            &self.nvda,
-            |_| {
-                partitions::discover().map(|list| {
-                    let rows = list
-                        .into_iter()
-                        .map(|p| {
-                            let volume = p.native();
-                            (p, volume)
-                        })
-                        .collect::<Vec<_>>();
-                    (rows, partitions::mounted_ext_drives())
-                })
-            },
-        )?;
-        let Some((rows, mounted)) = rows.transpose()? else {
-            return Ok(());
+    pub(super) unsafe fn show_partitions(&mut self, panel: usize) {
+        self.visit_partition_view(panel, PanelLocation::PartitionList(List::Disks), None);
+    }
+
+    pub(super) unsafe fn partition_list_up(&mut self, panel: usize, list: List) {
+        let (location, selected) = match list {
+            List::Disks => (
+                PanelLocation::Drives,
+                (EntryKind::Partitions, partitions::TITLE.into()),
+            ),
+            List::Wsl => (
+                PanelLocation::PartitionList(List::Disks),
+                (EntryKind::PartitionTarget, List::Wsl.title().into()),
+            ),
         };
-        let mut labels: Vec<_> = rows
-            .iter()
-            .map(|(p, vol)| {
-                let access = match (p.offline, p.role(), vol) {
-                    (true, _, _) | (_, Role::NotFiles(_), _) => "brak dostępu do plików".into(),
-                    (_, _, Some(v)) => format!(
-                        "{}; {}",
-                        v.fs,
-                        if v.readonly {
-                            "tylko odczyt"
-                        } else {
-                            "odczyt i zapis przez sterownik"
-                        }
-                    ),
-                    (_, Role::Protected(_), _) => "chroniona; tylko odczyt".into(),
-                    _ if p.offline_write_candidate() => {
-                        "sprawdź format; możliwość dodawania na zgodnym ext4".into()
-                    }
-                    _ => "sprawdź system plików; czytnik tylko do odczytu".into(),
-                };
-                format!("{}; {access}", p.label())
-            })
-            .collect();
-        let letters_start = labels.len();
-        labels.extend(mounted.iter().map(|v| {
-            format!(
-                "Zamontowany wolumin ext: {} {}, {}",
-                v.path.display(),
-                v.name,
-                if v.readonly {
-                    "tylko odczyt"
-                } else {
-                    "odczyt i zapis"
-                }
-            )
-        }));
-        let driver_row = labels.len();
-        labels.push("Sterownik ext4 w Windows: instalacja i montowanie".into());
-        labels.push("Systemy plików uruchomionych dystrybucji WSL".into());
-        let mut preferred = 0;
-        loop {
-            let Some(i) = command_picker::partition_choice(
-                self.hwnd,
-                partitions::TITLE,
-                &labels,
-                preferred,
-                &self.nvda,
-            )
-            .map_err(io::Error::other)?
-            else {
-                return Ok(());
-            };
-            preferred = i;
-            if i == driver_row {
-                self.ext4_driver_options()?;
-                return Ok(());
+        self.visit_partition_view(panel, location, Some(selected));
+    }
+
+    pub(super) unsafe fn open_partition_target(
+        &mut self,
+        panel: usize,
+        target: &Target,
+    ) -> io::Result<()> {
+        match target {
+            Target::Driver => self.ext4_driver_options()?,
+            Target::Wsl => {
+                self.visit_partition_view(panel, PanelLocation::PartitionList(List::Wsl), None)
             }
-            if let Some(selected) = i.checked_sub(letters_start).and_then(|n| mounted.get(n)) {
+            Target::Distribution(_, path) => self.open_local_location(panel, path.clone(), None),
+            Target::Mounted(selected) => {
                 if !partitions::mounted_ext_drives().contains(selected) {
                     return Err(io::Error::other(
-                        "Zamontowany wolumin zmienił się. Otwórz listę ponownie.",
+                        "Zamontowany wolumin zmienił się. Odśwież listę partycji.",
                     ));
                 }
                 self.open_local_location(panel, selected.path.clone(), None);
-                return Ok(());
             }
-            let Some((p, native)) = rows.get(i) else {
-                if self.pick_wsl(panel)? {
-                    return Ok(());
-                }
-                continue;
-            };
-            if p.offline || matches!(p.role(), Role::NotFiles(_)) {
-                show_info_prompt(self.hwnd, "Informacja o partycji", vec![p.label(), "To nie jest dostępny samodzielny system plików. Amiga FM nie będzie go modyfikować.".into()], Some(&self.nvda));
-            } else if let Some(volume) = native {
-                // Recheck the volume GUID and driver before handing a regular filesystem path to the panel.
-                if let Some(now) = p.native().filter(|v| {
-                    v.path == volume.path && v.fs == volume.fs && v.readonly == volume.readonly
-                }) {
+            Target::Disk(p, native) => {
+                if p.offline || matches!(p.role(), Role::NotFiles(_)) {
+                    show_info_prompt(self.hwnd, "Informacja o partycji", vec![p.label(), "To nie jest dostępny samodzielny system plików. Amiga FM nie będzie go modyfikować.".into()], Some(&self.nvda));
+                } else if let Some(volume) = native {
+                    let now = p
+                        .native()
+                        .filter(|v| {
+                            v.path == volume.path
+                                && v.fs == volume.fs
+                                && v.readonly == volume.readonly
+                        })
+                        .ok_or_else(|| {
+                            io::Error::other(
+                                "Dostęp do woluminu zmienił się. Odśwież listę partycji.",
+                            )
+                        })?;
                     self.open_local_location(panel, now.path, None);
-                    return Ok(());
+                } else {
+                    self.visit_partition(panel, Location::new(p.clone()), None);
                 }
-                return Err(io::Error::other(
-                    "Dostęp do woluminu zmienił się. Otwórz listę partycji ponownie.",
-                ));
-            } else {
-                self.visit_partition(panel, Location::new(p.clone()), None);
-                return Ok(());
             }
         }
+        Ok(())
     }
 
     unsafe fn ext4_driver_options(&mut self) -> io::Result<()> {
@@ -348,74 +476,24 @@ impl AppState {
         Ok(())
     }
 
-    unsafe fn pick_wsl(&mut self, panel: usize) -> io::Result<bool> {
-        let result = run_read_only_worker(
-            self.hwnd,
-            "Dystrybucje WSL",
-            vec!["Sprawdzanie uruchomionych dystrybucji.".into()],
-            &self.nvda,
-            |_| partitions::running_wsl(),
-        )?;
-        let Some(list) = result else {
-            return Ok(false);
-        };
-        let list = list?;
-        if list.is_empty() {
-            show_info_prompt(
-                self.hwnd,
-                "WSL",
-                vec![
-                    "Brak uruchomionych dystrybucji WSL. Program nie podłącza dysków do WSL."
-                        .into(),
-                ],
-                Some(&self.nvda),
-            );
-            return Ok(false);
-        }
-        let labels = list.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>();
-        let idx = command_picker::partition_choice(
-            self.hwnd,
-            "Wybierz uruchomioną dystrybucję WSL",
-            &labels,
-            0,
-            &self.nvda,
-        )
-        .map_err(io::Error::other)?;
-        if let Some((_, path)) = idx.and_then(|i| list.get(i)) {
-            self.open_local_location(panel, path.clone(), None);
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
     unsafe fn visit_partition(
         &mut self,
         panel: usize,
         location: Location,
         selected: Option<(EntryKind, String)>,
     ) {
-        let p = &mut self.panels[panel];
-        p.location = PanelLocation::Partition(location);
-        p.search_state = None;
-        p.marked.clear();
-        p.range_selection = None;
-        self.start_panel_load(panel, None);
-        self.panels[panel].pending_select = None;
-        self.panels[panel].pending_key = selected;
-        self.focus_panel(panel, false);
+        self.visit_partition_view(panel, PanelLocation::Partition(location), selected);
     }
 
     pub(super) unsafe fn partition_up(&mut self, panel: usize, mut location: Location) {
         if let Some((name, _)) = location.trail.pop() {
             self.visit_partition(panel, location, Some((EntryKind::Directory, name)));
         } else {
-            self.panels[panel].location = PanelLocation::Drives;
-            self.panels[panel].marked.clear();
-            self.start_panel_load(panel, None);
-            self.panels[panel].pending_key =
-                Some((EntryKind::Partitions, partitions::TITLE.into()));
-            self.focus_panel(panel, false);
-            self.show_partitions(panel);
+            self.visit_partition_view(
+                panel,
+                PanelLocation::PartitionList(List::Disks),
+                Some((EntryKind::PartitionTarget, disk_label(&location.disk, None))),
+            );
         }
     }
 

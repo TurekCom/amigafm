@@ -106,13 +106,14 @@ impl AppState {
 
     pub(super) fn open_and_record_local_file(&mut self, path: &Path) -> io::Result<()> {
         let target = path.display().to_string();
-        if try_open_with_system_target(&target) {
-            if history_path(path) && path.is_file() {
-                self.record_local_file_open(path);
+        match admin_launch::open(self.hwnd, path) {
+            Ok(()) => {
+                if history_path(path) && path.is_file() { self.record_local_file_open(path); }
+                Ok(())
             }
-            Ok(())
-        } else {
-            choose_system_application(&target)
+            Err(e) if admin_launch::cancelled(&e) => Ok(()),
+            Err(e) if admin_launch::no_association(&e) => choose_system_application(&target),
+            Err(e) => Err(e),
         }
     }
 
@@ -123,7 +124,7 @@ impl AppState {
             let paths = &self.settings.recent_files.0;
             let rows = self.settings.recent_files.entries(self.view_options.announce_collection_folder);
             let (mut result, position) = match command_picker::show_file_results(
-                self.hwnd, Mode::RecentFiles, &rows, paths, None, preferred,
+                self.hwnd, Mode::RecentFiles, &rows, paths, preferred,
                 &self.nvda, self.view_options, &self.settings.keyboard_shortcuts, &self.settings.quick_filters, &mut view,
                 self.file_undo.unavailable(),
             ) {

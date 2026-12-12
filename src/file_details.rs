@@ -224,15 +224,12 @@ fn is_drive_path(path: &Path) -> bool {
             if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
 }
 
-fn is_local_volume(path: &Path) -> bool {
+pub(super) fn is_local_volume(path: &Path) -> bool {
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
     const DRIVE_CDROM: u32 = 5;
     const DRIVE_RAMDISK: u32 = 6;
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let parent = path_wide(parent);
+    let parent = path_wide(path.parent().unwrap_or(path));
     let mut root = vec![0u16; 32_768];
     unsafe {
         GetVolumePathNameW(parent.as_ptr(), root.as_mut_ptr(), root.len() as u32) != 0

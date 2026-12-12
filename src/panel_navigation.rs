@@ -26,6 +26,23 @@ pub(super) struct Visit {
 }
 
 impl Visit {
+    pub(super) fn location(&self) -> &PanelLocation {
+        &self.location
+    }
+
+    pub(super) fn from_panel(panel: &PanelModel) -> Self {
+        Self::to_location(panel.location.clone(), panel.selected_entry().map(Position::at))
+    }
+
+    fn follow_local_moves(&mut self, changes: &file_undo::Changes) {
+        self.location.follow_local_moves(changes);
+        if !matches!(self.location, PanelLocation::Remote(_))
+            && let Some(Position::Path(path)) = &mut self.selection
+        {
+            changes.follow_moves(path);
+        }
+    }
+
     pub fn to_location(location: PanelLocation, selection: Option<Position>) -> Self {
         Self {
             location,
@@ -44,12 +61,7 @@ pub(super) struct PanelHistory {
 impl PanelHistory {
     fn follow_local_moves(&mut self, changes: &file_undo::Changes) {
         for visit in &mut self.visits {
-            visit.location.follow_local_moves(changes);
-            if !matches!(visit.location, PanelLocation::Remote(_))
-                && let Some(Position::Path(path)) = &mut visit.selection
-            {
-                changes.follow_moves(path);
-            }
+            visit.follow_local_moves(changes);
         }
     }
 
@@ -155,7 +167,14 @@ impl AppState {
             panel.history.follow_local_moves(changes);
             panel.filter.follow_local_moves(changes);
             changes.follow_moves(&mut panel.last_filesystem_path);
-            if !panel.location.follow_local_moves(changes) {
+            let mut scope_changed = false;
+            if let Some(search) = &mut panel.search_state {
+                search.origin.follow_local_moves(changes);
+                for root in &mut search.definition.roots {
+                    scope_changed |= changes.follow_moves(root);
+                }
+            }
+            if !panel.location.follow_local_moves(changes) && !scope_changed {
                 continue;
             }
             if let PanelLocation::Filesystem(path) = &panel.location {
@@ -343,7 +362,7 @@ impl AppState {
     fn set_visited_location(&mut self, panel_index: usize, location: PanelLocation) {
         let panel = &mut self.panels[panel_index];
         panel.location = location;
-        panel.search_state = None;
+        panel.leave_search();
         if let PanelLocation::Filesystem(path) = &panel.location {
             panel.last_filesystem_path = path.clone();
         }

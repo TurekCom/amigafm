@@ -135,7 +135,7 @@ impl ResultCommand {
 
     pub(super) fn applies_in(self, mode: Mode) -> bool {
         match self {
-            Self::Rename => !matches!(mode, Mode::DeferredFiles | Mode::WideSearchResults),
+            Self::Rename => mode != Mode::DeferredFiles,
             Self::PasteToFolder | Self::DeferFiles | Self::ShowDeferredFiles => mode != Mode::DeferredFiles,
             Self::RemoveDeferred => mode == Mode::DeferredFiles,
             _ => true,
@@ -431,7 +431,7 @@ mod tests {
         assert_eq!(action, Some(command.action()));
         assert_eq!(command.label(), "Zmień nazwę pliku pod kursorem");
         let mut marks = HashSet::new();
-        for (mode, enabled) in [(Mode::WideSearchResults, false), (Mode::RecentFiles, true),
+        for (mode, enabled) in [(Mode::RecentFiles, true),
             (Mode::IndexedRecent, true), (Mode::ChangedFiles, true), (Mode::DeferredFiles, false)]
         {
             let files = position.files(mode, |_| Some(path));
@@ -453,7 +453,7 @@ mod tests {
         assert!(ResultCommand::ALL.contains(&command));
         assert_eq!(command.label(), "Wytnij pliki do schowka");
         assert_eq!(bindings.action_for_key(u16::from(b'X'), Modifiers::CONTROL), Some(command.action()));
-        for mode in [Mode::RecentFiles, Mode::DeferredFiles, Mode::WideSearchResults] {
+        for mode in [Mode::RecentFiles, Mode::DeferredFiles, Mode::ChangedFiles] {
             let files = position.files(mode, |index| paths.get(index).copied());
             let mut marks = HashSet::from([paths[2].to_owned()]);
             assert_eq!(command.unavailable(&files, &marks, false), Some(panel_filter::HIDDEN_MARKS_MESSAGE));
@@ -478,7 +478,7 @@ mod tests {
             assert!(ResultCommand::ALL.contains(&command));
             assert_eq!(command.label(), label);
             assert_eq!(bindings.action_for_key(key, Modifiers::SHIFT), Some(command.action()));
-            for mode in [Mode::RecentFiles, Mode::DeferredFiles, Mode::WideSearchResults] {
+            for mode in [Mode::RecentFiles, Mode::DeferredFiles, Mode::ChangedFiles] {
                 let position = ResultPosition { focused: Some(start), visible: vec![0, 1, 2], ..Default::default() };
                 let files = position.files(mode, |index| paths[index]);
                 let mut marks = HashSet::from([PathBuf::from("Poza filtrem")]);
@@ -503,7 +503,7 @@ mod tests {
         assert_eq!(command.label(), "Cofnij");
         let mut marks = HashSet::new();
         let unavailable = file_undo::History::default().unavailable();
-        for mode in [Mode::RecentFiles, Mode::DeferredFiles, Mode::WideSearchResults] {
+        for mode in [Mode::RecentFiles, Mode::DeferredFiles, Mode::ChangedFiles] {
             let empty = ResultPosition { undo_unavailable: unavailable, ..Default::default() };
             let files = empty.files(mode, |_| None);
             assert_eq!(command.unavailable(&files, &marks, false), unavailable);
@@ -527,7 +527,7 @@ mod tests {
             assert_eq!(bindings.action_for_key(key, Modifiers::NONE), Some(command.action()));
             assert_eq!(command.label(), label);
             assert!(ResultCommand::ALL.contains(&command));
-            for mode in [Mode::RecentFiles, Mode::DeferredFiles, Mode::WideSearchResults] {
+            for mode in [Mode::RecentFiles, Mode::DeferredFiles, Mode::ChangedFiles] {
                 let position = ResultPosition { focused: Some(0), visible: vec![0, 1, 2], ..Default::default() };
                 let files = position.files(mode, |index| paths.get(index).copied());
                 assert!(command.unavailable(&files, &marks, false).is_none());

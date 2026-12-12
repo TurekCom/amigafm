@@ -693,6 +693,7 @@ impl AppState {
                     }
                     return;
                 }
+                Err(error) if self.offer_admin_folder(panel_index, &error) => return,
                 Err(error) => {
                     self.report_error(if error.kind() == io::ErrorKind::AlreadyExists {
                         "Plik o tej nazwie już istnieje. Podaj inną nazwę.".to_string()

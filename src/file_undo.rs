@@ -1003,8 +1003,10 @@ impl AppState {
                 continue;
             }
             let PanelLocation::Filesystem(folder) = &panel.location else { continue; };
-            let search = panel.is_search_active();
-            let visible = |path: &Path| path.parent() == Some(folder.as_path()) || (search && path.starts_with(folder));
+            let search = panel.search_state.as_ref();
+            let visible = |path: &Path| search.map_or_else(
+                || path.parent() == Some(folder.as_path()), |s| s.definition.contains(path),
+            );
             let mut relevant = false;
             let mut preferred = None;
             for step in applied {

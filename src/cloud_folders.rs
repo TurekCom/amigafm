@@ -668,7 +668,7 @@ impl AppState {
     }
 
     pub(super) unsafe fn transfer_to_cloud_folder(&mut self, panel: usize, provider: Provider, move_mode: bool) {
-        let targets = match self.current_targets(panel) {
+        let targets = match self.recursive_targets(panel) {
             Ok(targets) => targets,
             Err(error) => return self.notify(error),
         };

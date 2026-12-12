@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod admin_launch;
 mod application_update;
 mod audio_clip;
 mod audio_conversion;
@@ -163,7 +164,7 @@ use windows_sys::Win32::UI::Shell::{
     CMF_CANRENAME, CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, DefSubclassProc,
     RemoveWindowSubclass, SEE_MASK_NOCLOSEPROCESS, SHBindToParent, SHELLEXECUTEINFOW,
     SHOP_FILEPATH, SHObjectProperties, SLGP_UNCPRIORITY,
-    SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass, ShellExecuteExW, ShellExecuteW,
+    SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass, ShellExecuteExW,
     ShellLink,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -202,6 +203,8 @@ const IDM_NEW_FOLDER: u16 = 2004;
 const IDM_DELETE: u16 = 2005;
 const IDM_REFRESH: u16 = 2006;
 const IDM_QUIT: u16 = 2007;
+const IDM_ADMIN_APP: u16 = 2193;
+const IDM_ADMIN_PROGRAM: u16 = 2194;
 const IDM_MARK_ALL: u16 = 2008;
 const IDM_OPTIONS: u16 = 2009;
 const IDM_ABOUT: u16 = 2010;
@@ -268,6 +271,8 @@ const IDM_FILE_DETAILS: u16 = 2074;
 const IDM_RECENT_FILES: u16 = 2075;
 const IDM_CHANGED_FILES: u16 = 2076;
 const IDM_SAVED_SEARCHES: u16 = 2078;
+const IDM_SAVE_SEARCH: u16 = 2195;
+const IDM_SEARCH_DETAILS: u16 = 2196;
 const IDM_PREVIOUS_SAME_EXTENSION: u16 = 2080;
 const IDM_NEXT_SAME_EXTENSION: u16 = 2081;
 const IDM_BACKGROUND_AUDIO_FIRST: u16 = 2082;
@@ -472,6 +477,7 @@ impl Default for ViewOptions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PanelLocation {
     Filesystem(PathBuf),
+    PartitionList(partition_browser::List),
     Partition(partition_browser::Location),
     Remote(RemoteLocation),
     Archive(ArchiveLocation),
@@ -483,7 +489,7 @@ enum PanelLocation {
 
 impl PanelLocation {
     fn can_sort(&self) -> bool {
-        !matches!(self, Self::Drives | Self::NetworkResources)
+        !matches!(self, Self::Drives | Self::NetworkResources | Self::PartitionList(_))
     }
 }
 
@@ -495,6 +501,7 @@ enum EntryKind {
     EmptyFolder,
     GoToDrives,
     Partitions,
+    PartitionTarget,
     NetworkResource,
     FavoritesRoot,
     Parent,
@@ -511,6 +518,7 @@ struct PanelEntry {
     link_target: Option<PathBuf>,
     network_resource: Option<NetworkResource>,
     partition_row: Option<Arc<partition_browser::Row>>,
+    partition_target: Option<Arc<partition_browser::Target>>,
     kind: EntryKind,
     size_bytes: Option<u64>,
     type_label: Option<String>,
@@ -518,11 +526,7 @@ struct PanelEntry {
     modified_label: Option<EntryDate>,
 }
 
-#[derive(Clone)]
-struct SearchState {
-    pattern: String,
-    recursive: bool,
-}
+use wide_search::SearchState;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ArchiveLocation {
@@ -1433,7 +1437,7 @@ impl PersistedNetworkResource {
 impl PersistedPanelLocation {
     fn from_runtime(location: &PanelLocation) -> io::Result<Self> {
         match location {
-            PanelLocation::Drives | PanelLocation::Partition(_) => Ok(Self::Drives),
+            PanelLocation::Drives | PanelLocation::Partition(_) | PanelLocation::PartitionList(_) => Ok(Self::Drives),
             PanelLocation::NetworkResources => Ok(Self::NetworkResources),
             PanelLocation::FavoriteDirectories => Ok(Self::FavoriteDirectories),
             PanelLocation::FavoriteFiles => Ok(Self::FavoriteFiles),
@@ -1840,6 +1844,7 @@ impl PanelEntry {
             link_target: None,
             network_resource: None,
             partition_row: None,
+            partition_target: None,
             kind: EntryKind::Loading,
             size_bytes: None,
             type_label: None,
@@ -1855,6 +1860,7 @@ impl PanelEntry {
             link_target: None,
             network_resource: None,
             partition_row: None,
+            partition_target: None,
             kind: EntryKind::SearchLoading,
             size_bytes: None,
             type_label: None,
@@ -1870,6 +1876,7 @@ impl PanelEntry {
             link_target: None,
             network_resource: None,
             partition_row: None,
+            partition_target: None,
             kind: EntryKind::SearchEmpty,
             size_bytes: None,
             type_label: None,
@@ -1889,6 +1896,7 @@ impl PanelEntry {
             link_target: None,
             network_resource: None,
             partition_row: None,
+            partition_target: None,
             kind: EntryKind::GoToDrives,
             size_bytes: None,
             type_label: None,
@@ -1904,6 +1912,7 @@ impl PanelEntry {
             link_target: None,
             network_resource: None,
             partition_row: None,
+            partition_target: None,
             kind: EntryKind::FavoritesRoot,
             size_bytes: None,
             type_label: Some("ulubione pliki".to_string()),
@@ -1919,6 +1928,7 @@ impl PanelEntry {
             link_target: None,
             network_resource: None,
             partition_row: None,
+            partition_target: None,
             kind: EntryKind::Parent,
             size_bytes: None,
             type_label: None,
@@ -1934,6 +1944,7 @@ impl PanelEntry {
             link_target: None,
             network_resource: None,
             partition_row: None,
+            partition_target: None,
             kind: EntryKind::Drive,
             size_bytes: None,
             type_label: Some("dysk".to_string()),
@@ -1949,6 +1960,7 @@ impl PanelEntry {
             link_target: None,
             network_resource: None,
             partition_row: None,
+            partition_target: None,
             kind: EntryKind::NetworkPlaceholder,
             size_bytes: None,
             type_label: Some("zasób sieciowy".to_string()),
@@ -1976,6 +1988,7 @@ impl PanelEntry {
             link_target,
             network_resource: None,
             partition_row: None,
+            partition_target: None,
             kind,
             size_bytes: (kind == EntryKind::File).then_some(metadata.size),
             type_label: if metadata.is_symlink() {
@@ -2032,6 +2045,7 @@ impl PanelEntry {
             link_target,
             network_resource: None,
             partition_row: None,
+            partition_target: None,
             kind,
             size_bytes: (kind == EntryKind::File).then_some(metadata.len()),
             type_label: if shortcut {
@@ -2064,6 +2078,7 @@ impl PanelEntry {
             link_target: None,
             network_resource: Some(resource.clone()),
             partition_row: None,
+            partition_target: None,
             kind: EntryKind::NetworkResource,
             size_bytes: None,
             type_label: Some(resource.protocol.inferred_type_label().to_string()),
@@ -2150,7 +2165,7 @@ impl PanelEntry {
             EntryKind::SearchLoading => "trwa wyszukiwanie".to_string(),
             EntryKind::SearchEmpty => "brak wyników".to_string(),
             EntryKind::EmptyFolder => self.name.clone(),
-            EntryKind::GoToDrives | EntryKind::FavoritesRoot | EntryKind::Partitions => self.name.clone(),
+            EntryKind::GoToDrives | EntryKind::FavoritesRoot | EntryKind::Partitions | EntryKind::PartitionTarget => self.name.clone(),
             EntryKind::NetworkResource => self
                 .network_resource
                 .as_ref()
@@ -2188,7 +2203,7 @@ impl PanelEntry {
             EntryKind::SearchLoading => "[SZUK] Trwa wyszukiwanie".to_string(),
             EntryKind::SearchEmpty => "[BRAK] Brak wyników".to_string(),
             EntryKind::EmptyFolder => self.name.clone(),
-            EntryKind::GoToDrives | EntryKind::FavoritesRoot | EntryKind::Partitions => self.name.clone(),
+            EntryKind::GoToDrives | EntryKind::FavoritesRoot | EntryKind::Partitions | EntryKind::PartitionTarget => self.name.clone(),
             EntryKind::NetworkResource => format!(
                 "[NET] {}",
                 self.network_resource
@@ -2312,6 +2327,7 @@ impl PanelModel {
     fn base_entries(location: &PanelLocation) -> Vec<PanelEntry> {
         match location {
             PanelLocation::Drives => Vec::new(),
+            PanelLocation::PartitionList(list) => vec![list.parent_entry()],
             PanelLocation::Partition(location) => vec![location.parent_entry()],
             PanelLocation::NetworkResources => vec![PanelEntry::go_to_drives()],
             PanelLocation::Filesystem(path) => {
@@ -2356,7 +2372,7 @@ impl PanelModel {
     fn current_dir(&self) -> Option<&Path> {
         match &self.location {
             PanelLocation::Filesystem(path) => Some(path.as_path()),
-            PanelLocation::Remote(_) | PanelLocation::Archive(_) | PanelLocation::Partition(_) => None,
+            PanelLocation::Remote(_) | PanelLocation::Archive(_) | PanelLocation::Partition(_) | PanelLocation::PartitionList(_) => None,
             PanelLocation::Drives
             | PanelLocation::NetworkResources
             | PanelLocation::FavoriteDirectories
@@ -2378,6 +2394,7 @@ impl PanelModel {
     fn location_label(&self) -> String {
         match &self.location {
             PanelLocation::Partition(location) => format!("{}: {}", self.title, location.label(self.partition_status.as_ref())),
+            PanelLocation::PartitionList(list) => format!("{}: {}{}", self.title, list.title(), if self.loading { " [ładowanie]" } else { "" }),
             PanelLocation::Filesystem(path) => {
                 if let Some(search) = &self.search_state {
                     format!(
@@ -2389,12 +2406,12 @@ impl PanelModel {
                         } else {
                             "wyniki wyszukiwania"
                         },
-                        if search.recursive {
+                        if search.definition.recursive {
                             ", rekurencyjnie"
                         } else {
                             ""
                         },
-                        search.pattern
+                        search.definition.pattern
                     )
                 } else if self.loading {
                     format!("{}: {} [ładowanie]", self.title, path.display())
@@ -2542,7 +2559,10 @@ impl PanelModel {
     fn preferred_path_after_removal(&self, removed: &HashSet<PathBuf>) -> Option<PathBuf> {
         let surviving = |index: usize| {
             let path = self.entries.get(index)?.path.as_ref()?;
-            (!removed.contains(path)).then_some(path)
+            // A recursive result can disappear along with a selected parent directory.
+            let gone = removed.contains(path)
+                || (self.is_search_active() && path.ancestors().skip(1).any(|p| removed.contains(p)));
+            (!gone).then_some(path)
         };
         let visible = || self.filter.indices(self.entries.len());
         visible()
@@ -2578,7 +2598,11 @@ impl PanelModel {
     fn resort_entries(&mut self, sort: PanelSort) {
         let current = self.selected_entry().map(|entry| (entry.kind, entry.path.clone(), entry.name.clone()));
         let first = self.entries.iter().position(PanelEntry::is_operable).unwrap_or(self.entries.len());
-        sort.apply(&mut self.entries[first..]);
+        if let Some(search) = &self.search_state {
+            search.definition.sort(&mut self.entries[first..], sort);
+        } else {
+            sort.apply(&mut self.entries[first..]);
+        }
         if let Some((kind, path, name)) = current
             && let Some(index) = self.entries.iter().position(|entry| entry.kind == kind && entry.path == path && entry.name == name)
         {
@@ -2942,8 +2966,10 @@ enum SearchDialogResult {
     ShowSavedSearches(String),
 }
 
+#[derive(Default)]
 struct SearchDialogState {
     owner: HWND,
+    recursive: bool,
     initial: String,
     result: Option<SearchDialogResult>,
     done: bool,
@@ -2963,8 +2989,8 @@ impl SearchDialogState {
         let order = [
             self.prompt_hwnd,
             self.edit_hwnd,
-            self.local_hwnd,
             self.recursive_hwnd,
+            self.local_hwnd,
             self.scope_hwnd,
             self.history_hwnd,
             self.saved_hwnd,
@@ -3228,6 +3254,7 @@ impl ProgressDialogOptions {
 }
 
 struct PanelLoadMessage {
+    search_report: Option<wide_search::SearchReport>,
     panel_index: usize,
     generation: u64,
     partition_status: Option<partition_browser::Status>,
@@ -3236,7 +3263,7 @@ struct PanelLoadMessage {
     last_chunk: bool,
     stale: bool,
     sort: PanelSort,
-    error: Option<String>,
+    error: Option<io::Error>,
 }
 
 #[derive(Clone)]
@@ -4409,8 +4436,8 @@ impl AppState {
     fn save_settings(&mut self) -> io::Result<()> {
         self.settings.view_options = self.view_options;
         self.settings.discovery_cache = self.discovery_cache.clone();
-        self.settings.left_panel_location = Some(self.panels[0].location.clone());
-        self.settings.right_panel_location = Some(self.panels[1].location.clone());
+        self.settings.left_panel_location = Some(self.panels[0].saved_location().clone());
+        self.settings.right_panel_location = Some(self.panels[1].saved_location().clone());
         save_settings_file(&self.settings)
     }
 
@@ -4554,6 +4581,7 @@ impl AppState {
             wide("Usuń połączenie sieciowe").as_ptr(),
         );
         AppendMenuW(file_menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(file_menu, MF_STRING, IDM_ADMIN_APP as usize, wide("Uruchom Amiga FM w trybie administratora").as_ptr());
         AppendMenuW(
             file_menu,
             MF_STRING,
@@ -4945,7 +4973,7 @@ impl AppState {
     ) {
         self.reset_filter_on_navigation(panel_index);
         let panel = &mut self.panels[panel_index];
-        if !panel.loading {
+        if !panel.loading && !panel.is_search_active() {
             let selected = panel.filter.row_index(panel.selected, panel.entries.len()).and_then(|_| panel.entries.get(panel.selected));
             panel.history.save_cursor(selected);
         }
@@ -4956,7 +4984,7 @@ impl AppState {
         let generation = panel.load_generation;
         let location = panel.location.clone();
         panel.history.retarget(&location);
-        let search = panel.search_state.clone();
+        let search = panel.search_state.as_ref().map(|s| (s.definition.clone(), s.query.clone()));
         panel.pending_select =
             preferred_path.or_else(|| panel.selected_entry().and_then(|e| e.path.clone()));
         panel.pending_key = panel
@@ -4971,7 +4999,7 @@ impl AppState {
         let current_listing = panel.current_remote_listing();
         let retain_remote_rows = current_listing.is_some();
         let stale = reuse_entries && current_listing.is_some_and(|listing| listing.stale);
-        let cached = (reuse_entries && !matches!(location, PanelLocation::Partition(_)) && (!panel.loading || retain_remote_rows)).then(|| {
+        let cached = (reuse_entries && !matches!(location, PanelLocation::Partition(_) | PanelLocation::PartitionList(_)) && (!panel.loading || retain_remote_rows)).then(|| {
             if retain_remote_rows {
                 panel.entries.clone()
             } else {
@@ -5008,12 +5036,18 @@ impl AppState {
         thread::spawn(move || {
             let sortable = location.can_sort();
             let mut partition_status = None;
+            let mut search_report = None;
             let result = if let Some(mut rows) = cached {
                 rows.retain(PanelEntry::is_operable);
                 Ok(rows)
+            } else if let Some((definition, query)) = &search {
+                let (entries, report) = definition.scan(query, show_hidden, &cancel);
+                search_report = Some(report);
+                Ok(entries)
             } else {
                 match &location {
                     PanelLocation::Drives => Ok(read_drive_entries()),
+                    PanelLocation::PartitionList(list) => list.read(),
                     PanelLocation::NetworkResources => Ok(read_network_resource_entries(
                         resources.as_deref().unwrap_or_default(),
                     )),
@@ -5030,14 +5064,15 @@ impl AppState {
                     }),
                     PanelLocation::Remote(remote) => read_remote_entries(remote),
                     PanelLocation::Filesystem(path) => {
-                        read_filesystem_entries(path, search.as_ref(), show_hidden, &cancel)
+                        read_filesystem_entries(path, show_hidden, &cancel)
                     }
                 }
             };
-            let send = |entries, first_chunk, last_chunk, error| {
+            let mut send = |entries, first_chunk, last_chunk, error| {
                 !cancel.load(Ordering::Relaxed)
                     && sender
                         .send(PanelLoadMessage {
+                            search_report: search_report.take(),
                             panel_index,
                             generation,
                             partition_status: if first_chunk { partition_status.clone() } else { None },
@@ -5053,7 +5088,9 @@ impl AppState {
             };
             match result {
                 Ok(mut entries) if !cancel.load(Ordering::Relaxed) => {
-                    if sortable {
+                    if let Some((definition, _)) = &search {
+                        definition.sort(&mut entries, sort);
+                    } else if sortable {
                         sort.apply(&mut entries);
                     }
                     let mut iter = entries.into_iter();
@@ -5068,7 +5105,7 @@ impl AppState {
                     }
                 }
                 Err(error) => {
-                    send(Vec::new(), true, true, Some(error.to_string()));
+                    send(Vec::new(), true, true, Some(error));
                 }
                 _ => {}
             }
@@ -5081,7 +5118,8 @@ impl AppState {
                 return;
             }
 
-            if let Some(error) = message.error {
+            if let Some(cause) = message.error {
+                let error = cause.to_string();
                 let favorite = self.panels[message.panel_index].pending_location_name.take();
                 let location = self.panels[message.panel_index].location.clone();
                 let retry_remote = match location {
@@ -5147,6 +5185,7 @@ impl AppState {
                     PanelModel::base_entries(&panel.location)
                 };
                 self.rebuild_panel(message.panel_index);
+                if self.offer_admin_folder(message.panel_index, &cause) { return; }
                 if let Some(name) = favorite {
                     self.report_error(format!("Nie można otworzyć folderu „{name}”. {error}"));
                 } else {
@@ -5159,6 +5198,9 @@ impl AppState {
             let search = panel.is_search_active();
             let named_location = panel.pending_location_name.is_some();
             if message.first_chunk {
+                if let (Some(state), Some(report)) = (&mut panel.search_state, message.search_report) {
+                    state.report = report;
+                }
                 panel.partition_status = message.partition_status;
                 panel.remote_listing = None;
                 panel.selected = 0;
@@ -5170,6 +5212,11 @@ impl AppState {
             }
             let start = panel.entries.len();
             panel.entries.extend(message.entries);
+            if message.first_chunk && matches!(panel.location, PanelLocation::PartitionList(_))
+                && panel.pending_key.is_none() && panel.pending_select.is_none() && start < panel.entries.len()
+            {
+                panel.selected = start;
+            }
             let matches = panel.entries.len();
             let sort = self.view_options.sort;
             let sort_changed = message.last_chunk && message.sort != sort && panel.location.can_sort();
@@ -5239,7 +5286,7 @@ impl AppState {
                 }
                 let panel = &mut self.panels[message.panel_index];
                 let selected = panel.filter.row_index(panel.selected, panel.entries.len()).and_then(|_| panel.entries.get(panel.selected));
-                panel.history.loaded(&panel.location, selected);
+                if !search { panel.history.loaded(&panel.location, selected); }
                 SetWindowTextW(
                     label,
                     wide(&self.panels[message.panel_index].location_label()).as_ptr(),
@@ -5258,8 +5305,8 @@ impl AppState {
                         if let Some(count) = count {
                             self.notify_non_interrupting(count);
                         }
-                    } else if search {
-                        self.notify(format!("znaleziono {}", pluralized_elements(matches)));
+                    } else if let Some(search) = &self.panels[message.panel_index].search_state {
+                        self.notify(search.report.announcement(matches));
                     } else {
                         self.announce_selection();
                         if let Some(count) = self.panels[message.panel_index].folder_count_announcement(self.view_options) {
@@ -5623,7 +5670,7 @@ impl AppState {
     }
 
     unsafe fn enter_directory(&mut self, panel_index: usize, path: PathBuf) {
-        self.panels[panel_index].search_state = None;
+        self.panels[panel_index].leave_search();
         match &self.panels[panel_index].location {
             PanelLocation::Remote(current) => {
                 self.panels[panel_index].location = PanelLocation::Remote(RemoteLocation {
@@ -5698,7 +5745,7 @@ impl AppState {
                 self.notify(ARCHIVE_REQUIRES_7ZIP);
                 return;
             }
-            self.panels[panel_index].search_state = None;
+            self.panels[panel_index].leave_search();
             self.panels[panel_index].location =
                 PanelLocation::Archive(ArchiveLocation::root(path.clone()));
             if let Err(error) = self.refresh_and_keep(panel_index, None) {
@@ -5793,6 +5840,10 @@ impl AppState {
                 self.notify("Pusty folder");
             }
             EntryKind::GoToDrives => {
+                if matches!(self.panels[panel_index].location, PanelLocation::PartitionList(_)) {
+                    self.go_up(panel_index);
+                    return;
+                }
                 self.panels[panel_index].location = PanelLocation::Drives;
                 if let Err(error) = self.refresh_and_keep(panel_index, None) {
                     self.report_error(error);
@@ -5836,13 +5887,24 @@ impl AppState {
             }
             EntryKind::FavoritesRoot => self.show_favorites(panel_index),
             EntryKind::Partitions => self.show_partitions(panel_index),
+            EntryKind::PartitionTarget => {
+                if let Some(target) = entry.partition_target {
+                    if let Err(error) = self.open_partition_target(panel_index, &target) {
+                        self.report_error(error);
+                    }
+                }
+            }
             EntryKind::Parent => {
+                if let PanelLocation::PartitionList(list) = self.panels[panel_index].location {
+                    self.partition_list_up(panel_index, list);
+                    return;
+                }
                 if let Some(path) = entry.path {
                     let child = match &self.panels[panel_index].location {
                         PanelLocation::Filesystem(current) => Some(current.clone()),
                         PanelLocation::Remote(current) => Some(current.path.clone()),
                         PanelLocation::Archive(current) => Some(current.inside_path.clone()),
-                        PanelLocation::Partition(_) | PanelLocation::Drives
+                        PanelLocation::Partition(_) | PanelLocation::PartitionList(_) | PanelLocation::Drives
                         | PanelLocation::NetworkResources
                         | PanelLocation::FavoriteDirectories
                         | PanelLocation::FavoriteFiles => None,
@@ -6096,9 +6158,14 @@ impl AppState {
     }
 
     unsafe fn go_up(&mut self, panel_index: usize) {
+        if self.panels[panel_index].is_search_active() {
+            self.exit_search_results(panel_index);
+            return;
+        }
         let location = self.panels[panel_index].location.clone();
         match location {
             PanelLocation::Partition(location) => self.partition_up(panel_index, location),
+            PanelLocation::PartitionList(list) => self.partition_list_up(panel_index, list),
             PanelLocation::Drives => {
                 let restore = self.panels[panel_index].last_filesystem_path.clone();
                 self.panels[panel_index].location = PanelLocation::Filesystem(restore.clone());
@@ -6375,61 +6442,15 @@ impl AppState {
         panel_index: usize,
         preferred_path: Option<PathBuf>,
     ) -> io::Result<()> {
-        if let Some(search) = self.panels[panel_index].search_state.clone() {
-            self.apply_search(
-                panel_index,
-                &search.pattern,
-                search.recursive,
-                preferred_path,
-            )?;
-        } else {
-            self.start_panel_load(panel_index, preferred_path);
-        }
-        Ok(())
-    }
-
-    unsafe fn apply_search(
-        &mut self,
-        panel_index: usize,
-        pattern: &str,
-        recursive: bool,
-        preferred_path: Option<PathBuf>,
-    ) -> io::Result<()> {
-        if self.panels[panel_index].current_dir().is_none() {
-            return Err(io::Error::other("wyszukiwanie działa tylko w katalogu"));
-        };
-        let pattern = pattern.trim();
-        if pattern.is_empty() {
-            return Err(io::Error::other(
-                "wyrażenie do wyszukania nie może być puste",
-            ));
-        }
-        self.panels[panel_index].search_state = Some(SearchState {
-            pattern: pattern.to_owned(),
-            recursive,
-        });
         self.start_panel_load(panel_index, preferred_path);
-        if self.active_panel == panel_index {
-            self.notify("trwa wyszukiwanie");
-        }
         Ok(())
     }
 
     unsafe fn exit_search_results(&mut self, panel_index: usize) {
-        if !self.panels[panel_index].is_search_active() {
-            return;
-        }
-        self.panels[panel_index].search_in_progress = false;
-        let preferred = self.panels[panel_index]
-            .selected_entry()
-            .and_then(|entry| entry.path.clone())
-            .filter(|path| path.parent() == self.panels[panel_index].current_dir());
-        self.panels[panel_index].search_state = None;
-        if let Err(error) = self.refresh_and_keep(panel_index, preferred.as_deref()) {
-            self.report_error(error);
-        } else {
-            self.notify("wyjście z wyników wyszukiwania");
-        }
+        let Some(origin) = self.panels[panel_index].leave_search() else { return; };
+        self.reset_panel_filter(panel_index);
+        self.request_visit(panel_index, origin);
+        self.notify("wyjście z wyników wyszukiwania");
     }
 
     unsafe fn mark_by_extension(&mut self, panel_index: usize) {
@@ -6554,8 +6575,27 @@ impl AppState {
             .ok_or_else(|| "nie można wykonać operacji".to_string())
     }
 
+    fn recursive_targets(&self, panel_index: usize) -> Result<Vec<PathBuf>, String> {
+        let mut paths = self.current_targets(panel_index)?;
+        if self.panels[panel_index].is_search_active() {
+            // current_targets sorts by path components, so each subtree is contiguous.
+            paths.dedup_by(|path, previous| path.starts_with(previous.as_path()));
+        }
+        Ok(paths)
+    }
+
+    fn operation_selection(&self, panel: usize, paths: &[PathBuf]) -> String {
+        if self.panels[panel].is_search_active() {
+            let mut labels = paths.iter().take(3).map(|p| p.display().to_string()).collect::<Vec<_>>();
+            if paths.len() > 3 { labels.push(format!("pozostałe: {}", paths.len() - 3)); }
+            labels.join("; ")
+        } else {
+            summarize_targets(paths)
+        }
+    }
+
     unsafe fn copy_selection_to_clipboard(&mut self, panel_index: usize, cut_mode: bool) {
-        let targets = match self.current_targets(panel_index) {
+        let targets = match self.recursive_targets(panel_index) {
             Ok(targets) => targets,
             Err(message) => {
                 self.notify(message);
@@ -6932,7 +6972,8 @@ impl AppState {
                     "Operacja: {}",
                     if move_mode { "przenoszenie" } else { "kopiowanie" }
                 ),
-                format!("Elementy: {}", summarize_targets(&targets)),
+                format!("Elementy: {}", source_panel_index.map_or_else(
+                    || summarize_targets(&targets), |index| self.operation_selection(index, &targets))),
             ];
             if let Some(panel_index) = source_panel_index {
                 lines.push(format!("Źródło: {}", self.panels[panel_index].location_label()));
@@ -7418,9 +7459,11 @@ impl AppState {
         }
 
         if let Some(source_panel_index) = source_panel_index {
-            self.panels[source_panel_index]
-                .marked
-                .retain(|path| !committed.contains(path));
+            let panel = &mut self.panels[source_panel_index];
+            let search = panel.is_search_active();
+            panel.marked.retain(|path| {
+                !committed.contains(path) && !(search && path.ancestors().skip(1).any(|p| committed.contains(p)))
+            });
         }
 
         if let Some(source_panel_index) = source_panel_index
@@ -7440,9 +7483,7 @@ impl AppState {
             for (index, already_loaded) in reloaded.into_iter().enumerate() {
                 if already_loaded || Some(index) == destination_panel_index { continue; }
                 let panel = &mut self.panels[index];
-                let Some(folder) = panel.current_dir() else { continue; };
-                let recursive = panel.search_state.as_ref().is_some_and(|search| search.recursive);
-                if !committed.iter().any(|path| path.parent() == Some(folder) || recursive && path.starts_with(folder)) {
+                if !committed.iter().any(|path| panel.includes_local_path(path)) {
                     continue;
                 }
                 panel.marked.retain(|path| !committed.contains(path));
@@ -9728,7 +9769,8 @@ impl AppState {
     ) -> io::Result<()> {
         let passive = 1 - panel_index;
         let same_folder = match (&self.panels[panel_index].location, &self.panels[passive].location) {
-            (PanelLocation::Filesystem(left), PanelLocation::Filesystem(right)) => left == right,
+            (PanelLocation::Filesystem(left), PanelLocation::Filesystem(right)) =>
+                left == right || deleted.iter().any(|path| self.panels[passive].includes_local_path(path)),
             (PanelLocation::Remote(left), PanelLocation::Remote(right)) => {
                 left.path == right.path && left.resource.stable_key() == right.resource.stable_key()
             }
@@ -9753,7 +9795,7 @@ impl AppState {
     }
 
     unsafe fn recycle_selection(&mut self, panel_index: usize) {
-        let paths = match self.current_targets(panel_index) {
+        let paths = match self.recursive_targets(panel_index) {
             Ok(paths) => paths,
             Err(message) => {
                 self.notify(message);
@@ -9765,7 +9807,7 @@ impl AppState {
             "Przenieś do Kosza Windows",
             vec![
                 "Operacja: przenoszenie do Kosza Windows".to_string(),
-                format!("Elementy: {}", summarize_targets(&paths)),
+                format!("Elementy: {}", self.operation_selection(panel_index, &paths)),
                 format!("Liczba pozycji: {}", paths.len()),
             ],
             Some(&self.nvda),
@@ -9903,7 +9945,7 @@ impl AppState {
             self.delete_selected_archive(panel_index, archive);
             return;
         }
-        let targets = match self.current_targets(panel_index) {
+        let targets = match self.recursive_targets(panel_index) {
             Ok(targets) => targets,
             Err(message) => {
                 self.notify(message);
@@ -9926,7 +9968,7 @@ impl AppState {
             self.hwnd,
             "Usuń trwale",
             vec![
-                format!("Elementy: {}", summarize_targets(&targets)),
+                format!("Elementy: {}", self.operation_selection(panel_index, &targets)),
                 format!("Obiekty: {}", counts_description(counts)),
                 format!("Rozmiar: {}", format_bytes(counts.bytes)),
             ],
@@ -10150,7 +10192,7 @@ impl AppState {
             self.add_selected_to_archive(panel_index, 1 - panel_index, archive, move_mode);
             return;
         }
-        let targets = match self.current_targets(panel_index) {
+        let targets = match self.recursive_targets(panel_index) {
             Ok(targets) => targets,
             Err(message) => {
                 self.notify(message);
@@ -10175,7 +10217,7 @@ impl AppState {
         archive: ArchiveLocation,
         move_mode: bool,
     ) {
-        let targets = match self.current_targets(source_panel_index) {
+        let targets = match self.recursive_targets(source_panel_index) {
             Ok(targets) => targets,
             Err(message) => {
                 self.notify(message);
@@ -10349,6 +10391,18 @@ impl AppState {
         }
 
         match id as u16 {
+            IDM_ADMIN_APP => {
+                if !admin_launch::elevated() {
+                    let result = admin_launch::launch_app(self.hwnd, None);
+                    self.report_launch(result);
+                }
+            }
+            IDM_ADMIN_PROGRAM => {
+                if let Some(path) = self.admin_program(self.active_panel) {
+                    let result = admin_launch::run_program(self.hwnd, path);
+                    self.report_launch(result);
+                }
+            }
             IDM_EXPORT_SETTINGS => self.export_settings(),
             IDM_IMPORT_SETTINGS => self.import_settings(),
             IDM_TERMINAL => {
@@ -10366,6 +10420,8 @@ impl AppState {
                 self.handle_panel_action(self.active_panel, PanelAction::MarkByExtension)
             }
             IDM_MARK_NAME => self.handle_panel_action(self.active_panel, PanelAction::MarkByName),
+            IDM_SAVE_SEARCH => self.save_panel_search(self.active_panel),
+            IDM_SEARCH_DETAILS => self.show_search_details(self.active_panel),
             IDM_SAVED_SEARCHES => {
                 self.show_saved_searches(self.active_panel);
             }
@@ -10551,6 +10607,15 @@ fn run() -> Result<(), String> {
         SetWindowTextW(hwnd, wide(APP_DISPLAY_NAME).as_ptr());
         ShowWindow(hwnd, SW_MAXIMIZE);
         UpdateWindow(hwnd);
+        if let Some(app) = app_state_mut(hwnd) {
+            let args: Vec<_> = std::env::args_os().skip(1).collect();
+            match args.as_slice() {
+                [flag, folder] if flag == "--browse-folder" && Path::new(folder).is_absolute() =>
+                    app.open_local_location(app.active_panel, folder.into(), None),
+                [flag] if flag == "--partition-list" => app.show_partitions(app.active_panel),
+                _ => (),
+            }
+        }
         if let Some(app) = app_state_mut(hwnd) && app.settings.check_updates_on_start {
             app.start_update_check(false);
         }
@@ -11224,9 +11289,9 @@ unsafe extern "system" fn search_dialog_proc(
                 wide("BUTTON").as_ptr(),
                 wide("Szukaj").as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-                12,
+                230,
                 58 + prompt_height,
-                152,
+                90,
                 28,
                 hwnd,
                 ID_DIALOG_SEARCH_LOCAL as HMENU,
@@ -11236,11 +11301,11 @@ unsafe extern "system" fn search_dialog_proc(
             let recursive_hwnd = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
-                wide("Tylko wybrane foldery").as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
-                172,
+                wide("Szukaj w &podkatalogach").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                12,
                 58 + prompt_height,
-                148,
+                210,
                 28,
                 hwnd,
                 ID_DIALOG_SEARCH_RECURSIVE as HMENU,
@@ -11307,7 +11372,7 @@ unsafe extern "system" fn search_dialog_proc(
             SendMessageW(cancel_hwnd, 0x0030, font as WPARAM, 1);
             SetWindowSubclass(edit_hwnd, Some(search_edit_subclass_proc), 6, 0);
             SetWindowSubclass(local_hwnd, Some(dialog_button_subclass_proc), 7, 0);
-            SetWindowSubclass(recursive_hwnd, Some(dialog_button_subclass_proc), 8, 0);
+            set_radio_checked(recursive_hwnd, state.recursive);
             SetWindowSubclass(scope_hwnd, Some(dialog_button_subclass_proc), 11, 0);
             SetWindowSubclass(cancel_hwnd, Some(dialog_button_subclass_proc), 9, 0);
             SetWindowSubclass(
@@ -11347,17 +11412,18 @@ unsafe extern "system" fn search_dialog_proc(
                 }
             }
             match id {
-                ID_DIALOG_SEARCH_LOCAL | ID_DIALOG_SEARCH_RECURSIVE | ID_DIALOG_SEARCH_SCOPE
+                ID_DIALOG_SEARCH_LOCAL | ID_DIALOG_SEARCH_SCOPE
                 | ID_DIALOG_SEARCH_HISTORY | ID_DIALOG_SAVED_SEARCHES => {
                     if let Some(state) = search_dialog_state_mut(hwnd) {
                         let query = read_window_text(state.edit_hwnd);
+                        state.recursive = is_button_checked(state.recursive_hwnd);
                         state.result = Some(match id {
                             ID_DIALOG_SEARCH_SCOPE => SearchDialogResult::ChangeScope(query),
                             ID_DIALOG_SEARCH_HISTORY => SearchDialogResult::ShowHistory(query),
                             ID_DIALOG_SAVED_SEARCHES => SearchDialogResult::ShowSavedSearches(query),
                             _ => SearchDialogResult::Search {
                                 pattern: query,
-                                recursive: id == ID_DIALOG_SEARCH_LOCAL,
+                                recursive: state.recursive,
                             },
                         });
                         DestroyWindow(hwnd);
@@ -13895,29 +13961,24 @@ unsafe fn show_search_dialog(
     nvda: Option<&NvdaController>,
     roots: &[PathBuf],
     initial: &str,
+    recursive: &mut bool,
 ) -> Option<SearchDialogResult> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_DOWN;
 
     let title = "Wyszukiwanie";
     let mut state = Box::new(SearchDialogState {
         owner,
+        recursive: *recursive,
         initial: initial.to_owned(),
         result: None,
         done: false,
         prompt_lines: vec![
             search_pattern::HINT.to_owned(),
-            "Enter szuka także w podfolderach. Strzałka w dół w polu wyszukiwania pokazuje ostatnie frazy.".to_owned(),
+            "Tab przechodzi do opcji Szukaj w podkatalogach. Spacja zmienia opcję, Enter rozpoczyna wyszukiwanie. Strzałka w dół w polu wyszukiwania pokazuje ostatnie frazy.".to_owned(),
             "Alt+H otwiera historię fraz. Alt+W otwiera zapisane wyszukiwania.".to_owned(),
             "Alt+Z zmienia zakres wyszukiwania.".to_owned(),
         ],
-        prompt_hwnd: null_mut(),
-        edit_hwnd: null_mut(),
-        local_hwnd: null_mut(),
-        recursive_hwnd: null_mut(),
-        scope_hwnd: null_mut(),
-        history_hwnd: null_mut(),
-        saved_hwnd: null_mut(),
-        cancel_hwnd: null_mut(),
+        ..Default::default()
     });
     if roots.is_empty() {
         state.prompt_lines.push("Wybierz Zakres, aby dodać folder lub dysk.".to_owned());
@@ -13983,21 +14044,12 @@ unsafe fn show_search_dialog(
                 continue;
             }
             if message.wParam as u32 == 0x0D {
-                if focused == state.edit_hwnd || focused == state.local_hwnd {
+                if focused == state.edit_hwnd || focused == state.local_hwnd || focused == state.recursive_hwnd {
                     SendMessageW(
                         hwnd,
                         WM_COMMAND,
                         ID_DIALOG_SEARCH_LOCAL as WPARAM,
                         state.local_hwnd as LPARAM,
-                    );
-                    continue;
-                }
-                if focused == state.recursive_hwnd {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_SEARCH_RECURSIVE as WPARAM,
-                        state.recursive_hwnd as LPARAM,
                     );
                     continue;
                 }
@@ -14043,6 +14095,7 @@ unsafe fn show_search_dialog(
     } else {
         SetFocus(owner);
     }
+    *recursive = state.recursive;
     state.result.take()
 }
 
@@ -16715,7 +16768,7 @@ fn is_unc_path(path: &Path) -> bool {
 
 fn panel_location_available_for_startup(location: &PanelLocation) -> bool {
     match location {
-        PanelLocation::Partition(_) => false,
+        PanelLocation::Partition(_) | PanelLocation::PartitionList(_) => false,
         PanelLocation::Filesystem(path) => is_unc_path(path) || path.is_dir(),
         PanelLocation::Archive(archive) => archive.archive_path.exists(),
         PanelLocation::Remote(_) => true,
@@ -17611,6 +17664,7 @@ fn is_permission_denied_message(message: &str) -> bool {
         || lowered.contains("operacja niedozwolona")
         || lowered.contains("access denied")
         || lowered.contains("odmowa dostępu")
+        || [5, 740, 1314].iter().any(|code| lowered.contains(&format!("(os error {code})")))
 }
 
 fn is_permission_denied_error(error: &io::Error) -> bool {
@@ -18008,6 +18062,7 @@ fn read_sftp_entries_via_sudo(remote: &RemoteLocation) -> io::Result<Vec<PanelEn
             link_target: None,
             network_resource: None,
             partition_row: None,
+            partition_target: None,
             kind: if kind.is_navigable_directory() {
                 EntryKind::Directory
             } else {
@@ -20168,6 +20223,7 @@ fn read_archive_entries(archive: &ArchiveLocation) -> io::Result<Vec<PanelEntry>
             link_target: None,
             network_resource: None,
             partition_row: None,
+            partition_target: None,
             kind: if item.is_dir {
                 EntryKind::Directory
             } else {
@@ -21559,19 +21615,12 @@ fn probe_banner(host: &str, port: u16, request: Option<String>) -> Option<String
 
 fn read_filesystem_entries(
     root: &Path,
-    search: Option<&SearchState>,
     show_hidden: bool,
     cancel: &AtomicBool,
 ) -> io::Result<Vec<PanelEntry>> {
-    let pattern = search
-        .map(|s| search_pattern::Pattern::filename(&s.pattern))
-        .transpose()?;
-    let recursive = search.is_some_and(|s| s.recursive);
     let mut entries = Vec::new();
-    walk_filesystem_entries(root, recursive, show_hidden, cancel, |path, metadata| {
-        if pattern.as_ref().is_none_or(|query| search_name_matches(query, &path)) {
-            entries.push(PanelEntry::with_metadata(path, metadata));
-        }
+    walk_filesystem_entries(root, false, show_hidden, cancel, |path, metadata| {
+        entries.push(PanelEntry::with_metadata(path, metadata));
         true
     }, |_, _| {})?;
     if cancel.load(Ordering::Relaxed) {
@@ -23209,27 +23258,15 @@ fn open_with_system(path: &Path) -> io::Result<()> {
 }
 
 fn open_with_system_target(target: &str) -> io::Result<()> {
-    if try_open_with_system_target(target) {
-        return Ok(());
+    match admin_launch::open(null_mut(), Path::new(target)) {
+        Err(e) if admin_launch::no_association(&e) => choose_system_application(target),
+        Err(e) if admin_launch::cancelled(&e) => Ok(()),
+        result => result,
     }
-    choose_system_application(target)
 }
 
 fn try_open_with_system_target(target: &str) -> bool {
-    let operation = wide("open");
-    let target_wide = wide(target);
-    let result = unsafe {
-        ShellExecuteW(
-            null_mut(),
-            operation.as_ptr(),
-            target_wide.as_ptr(),
-            null(),
-            null(),
-            SW_SHOW,
-        )
-    } as isize;
-
-    result > 32
+    admin_launch::open(null_mut(), Path::new(target)).is_ok()
 }
 
 fn choose_system_application(target: &str) -> io::Result<()> {
@@ -23607,15 +23644,54 @@ mod tests {
             assert_ne!(unsafe { SetFileAttributesW(path_wide(path).as_ptr(), FILE_ATTRIBUTE_HIDDEN) }, 0);
         }
         let canceled = AtomicBool::new(false);
-        let query = SearchState { pattern: "Raport*".to_string(), recursive: true };
-        let listed = read_filesystem_entries(&root, None, false, &canceled).unwrap();
+        let search = wide_search::SearchDefinition {
+            pattern: "Raport*".to_string(), roots: vec![root.clone()], recursive: true,
+        };
+        let query = search_pattern::Pattern::filename(&search.pattern).unwrap();
+        let listed = read_filesystem_entries(&root, false, &canceled).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].path.as_ref(), Some(&visible_file));
-        let searched = read_filesystem_entries(&root, Some(&query), false, &canceled).unwrap();
+        let searched = search.scan(&query, false, &canceled).0;
         assert_eq!(searched.len(), 1);
         assert_eq!(searched[0].path.as_ref(), Some(&visible_file));
-        assert_eq!(read_filesystem_entries(&root, Some(&query), true, &canceled).unwrap().len(), 3);
+        assert_eq!(search.scan(&query, true, &canceled).0.len(), 3);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn search_checkbox_controls_native_dialog_submission() {
+        unsafe {
+            register_class(SEARCH_DIALOG_CLASS, Some(search_dialog_proc)).unwrap();
+            for (toggle, command) in [(false, ID_DIALOG_SEARCH_LOCAL), (true, ID_DIALOG_SEARCH_LOCAL),
+                (true, ID_DIALOG_SEARCH_SCOPE), (true, ID_DIALOG_SEARCH_HISTORY)] {
+                let mut state = SearchDialogState {
+                    recursive: true,
+                    initial: "*.txt".into(),
+                    ..Default::default()
+                };
+                let window = CreateWindowExW(0, wide(SEARCH_DIALOG_CLASS).as_ptr(), wide("Test").as_ptr(),
+                    WS_CAPTION, 0, 0, 552, 300, null_mut(), null_mut(), GetModuleHandleW(null()),
+                    (&mut state as *mut SearchDialogState).cast());
+                assert!(!window.is_null());
+                assert!(is_button_checked(state.recursive_hwnd));
+                if toggle {
+                    SendMessageW(state.recursive_hwnd, windows_sys::Win32::UI::WindowsAndMessaging::BM_CLICK, 0, 0);
+                }
+                assert!(!state.done);
+                SendMessageW(window, WM_COMMAND, command as WPARAM, 0);
+                assert!(state.done);
+                assert_eq!(state.recursive, !toggle);
+                match (command, state.result) {
+                    (ID_DIALOG_SEARCH_LOCAL, Some(SearchDialogResult::Search { pattern, recursive })) => {
+                        assert_eq!(pattern, "*.txt");
+                        assert_eq!(recursive, !toggle);
+                    }
+                    (ID_DIALOG_SEARCH_SCOPE, Some(SearchDialogResult::ChangeScope(pattern)))
+                    | (ID_DIALOG_SEARCH_HISTORY, Some(SearchDialogResult::ShowHistory(pattern))) => assert_eq!(pattern, "*.txt"),
+                    _ => panic!("Nieprawidłowy wynik dialogu wyszukiwania"),
+                }
+            }
+        }
     }
 
     #[test]

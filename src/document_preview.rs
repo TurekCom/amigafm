@@ -912,8 +912,8 @@ mod tests {
                 "Notatka.html",
                 &[ConversionTarget::PlainText, ConversionTarget::Markdown][..],
             ),
-            ("Notatka.docx", &[ConversionTarget::Html, ConversionTarget::Markdown][..]),
-            ("Notatka.epub", &[ConversionTarget::Html, ConversionTarget::Markdown][..]),
+            ("Notatka.docx", &[ConversionTarget::Html, ConversionTarget::Markdown, ConversionTarget::PlainText][..]),
+            ("Notatka.epub", &[ConversionTarget::Html, ConversionTarget::Markdown, ConversionTarget::PlainText][..]),
             ("Notatka.pdf", &[ConversionTarget::PlainText, ConversionTarget::Html, ConversionTarget::Markdown][..]),
         ];
         for (name, targets) in expected {

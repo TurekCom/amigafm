@@ -182,7 +182,7 @@ impl AppState {
             let paths = &self.settings.deferred_files.0;
             let rows = self.settings.deferred_files.entries(self.view_options.announce_collection_folder);
             let (mut selection, position) = match command_picker::show_file_results(
-                self.hwnd, Mode::DeferredFiles, &rows, paths, None, preferred, &self.nvda,
+                self.hwnd, Mode::DeferredFiles, &rows, paths, preferred, &self.nvda,
                 self.view_options, &self.settings.keyboard_shortcuts, &self.settings.quick_filters, &mut view,
                 self.file_undo.unavailable(),
             ) {

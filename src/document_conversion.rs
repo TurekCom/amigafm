@@ -919,6 +919,33 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Wymaga lokalnego Pandoca"]
+    fn pandoc_round_trip_preserves_polish_text_in_epub_and_docx() {
+        use ConversionTarget::{Epub, PlainText, Word};
+        let root = unique_temp_file_path("AmigaFmTests", "pandoc-documents").unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let text = "Zażółć gęślą jaźń";
+        fs::write(root.join("test.html"), format!("<p>{text}</p>")).unwrap();
+        let canceled = AtomicBool::new(false);
+        for (input, output, target) in [
+            ("test.html", "test.epub", Epub),
+            ("test.epub", "test.docx", Word),
+            ("test.docx", "word.txt", PlainText),
+            ("test.epub", "epub.txt", PlainText),
+        ] {
+            let settings = Conversion { target, folder: 0, keep_both: false };
+            let result = convert_one(&root.join(input), input, &root.join(output), settings, &canceled, &mut None).unwrap();
+            if target == PlainText {
+                assert!(fs::read_to_string(result).unwrap().contains(text));
+            }
+        }
+        for file in ["test.html", "test.epub", "test.docx", "word.txt", "epub.txt"] {
+            fs::remove_file(root.join(file)).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn conversion_keeps_sources_existing_outputs_and_numbered_results() {
         let root = unique_temp_file_path("AmigaFmTests", "convert-documents").unwrap();
         let left = root.join("Źródło");

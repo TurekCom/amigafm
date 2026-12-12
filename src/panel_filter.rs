@@ -404,13 +404,15 @@ impl AppState {
     }
 
     pub(super) unsafe fn reset_filter_on_navigation(&mut self, panel_index: usize) {
+        let panel = &self.panels[panel_index];
+        if panel.filter.location.as_ref().is_some_and(|location| *location != panel.location) {
+            self.reset_panel_filter(panel_index);
+        }
+    }
+
+    pub(super) unsafe fn reset_panel_filter(&mut self, panel_index: usize) {
         let panel = &mut self.panels[panel_index];
-        if panel
-            .filter
-            .location
-            .as_ref()
-            .is_some_and(|location| *location != panel.location)
-        {
+        if panel.filter.field_visible() {
             KillTimer(self.hwnd, FILTER_TIMER_START + panel_index);
             panel.filter = PanelFilter::default();
             SetWindowTextW(panel.filter_hwnd, wide("").as_ptr());

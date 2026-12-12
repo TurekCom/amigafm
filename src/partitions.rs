@@ -245,7 +245,7 @@ pub(super) fn mounted_ext_drives() -> Vec<MountedExt> {
         .collect()
 }
 
-fn volume_root(s: &str) -> bool {
+pub(super) fn volume_root(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 49
         && b[..11].eq_ignore_ascii_case(br"\\?\Volume{")

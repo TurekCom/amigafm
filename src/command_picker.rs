@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
@@ -89,10 +88,6 @@ pub(super) enum Target {
     IndexedStatus,
     ApplySearchScope,
     AddSearchFolder,
-    SearchScopeDetails,
-    SearchResult { index: usize, show_folder: bool },
-    SearchAgain,
-    SaveSearch,
     SearchLibraryItem { index: usize, action: HistoryAction },
 }
 
@@ -101,7 +96,7 @@ impl Target {
     fn file_index(self) -> Option<usize> {
         match self {
             Self::RecentFile { index, .. } | Self::DeferredFile { index, .. }
-            | Self::ChangedFile { index, .. } | Self::SearchResult { index, .. }
+            | Self::ChangedFile { index, .. }
             | Self::IndexedFile { index, .. } => Some(index),
             _ => None,
         }
@@ -127,7 +122,6 @@ pub(super) enum Mode {
     IndexedRecent,
     WatchedFolders,
     WideSearchScope,
-    WideSearchResults,
     SearchHistory,
     SavedSearches,
     QuickFilters,
@@ -141,7 +135,6 @@ pub(super) enum Mode {
     QuickFilterAssignment,
     WebDavCopies,
     Drives(usize),
-    Partitions,
     CloudFolders(super::cloud_folders::Provider),
     CloudDestination { provider: super::cloud_folders::Provider, move_mode: bool },
     CloudFolderSettings,
@@ -170,7 +163,6 @@ impl Mode {
             Self::IndexedRecent => super::indexed_recent::TITLE,
             Self::WatchedFolders => "Obserwowane foldery",
             Self::WideSearchScope => "Zakres wyszukiwania",
-            Self::WideSearchResults => "Wyniki wyszukiwania w wybranych folderach",
             Self::SearchHistory => "Ostatnio wyszukiwane frazy",
             Self::SavedSearches => "Zapisane wyszukiwania",
             Self::QuickFilters => "Szybkie filtry panelu",
@@ -186,7 +178,6 @@ impl Mode {
             Self::WebDavCopies => crate::remote_edit::COPIES_LABEL,
             Self::Drives(0) => "Wybierz dysk lewego panelu",
             Self::Drives(_) => "Wybierz dysk prawego panelu",
-            Self::Partitions => crate::partitions::TITLE,
             Self::CloudFolders(provider) => provider.name(),
             Self::CloudDestination { provider, move_mode } => {
                 if move_mode { provider.move_name() } else { provider.copy_name() }
@@ -216,13 +207,11 @@ impl Mode {
             Self::IndexedRecent => "Szukaj w ostatnich plikach",
             Self::WatchedFolders => "Szukaj obserwowanego folderu",
             Self::WideSearchScope => "Filtruj foldery w zakresie",
-            Self::WideSearchResults => "Filtruj wyniki wyszukiwania",
             Self::SearchHistory => "Filtruj wyszukiwane frazy",
             Self::SavedSearches => "Filtruj zapisane wyszukiwania",
             Self::QuickFilters | Self::FileResultFilters { .. } | Self::QuickFilterDigits | Self::QuickFilterAssignment => "Szukaj filtru lub przypisania",
             Self::WebDavCopies => "Szukaj kopii roboczej",
             Self::Drives(_) => "Szukaj dysku",
-            Self::Partitions => "Filtruj listę",
             Self::CloudFolders(_) | Self::CloudDestination { .. } => "Szukaj folderu chmury",
             Self::CloudFolderSettings => "Szukaj nazwy chmury",
             Self::OpenApplications
@@ -238,13 +227,12 @@ impl Mode {
         match self {
             Self::Favorites(_) => "Przejdź do",
             Self::FavoriteAssignments => "&Wybierz",
-            Self::Partitions => "&Wybierz",
             Self::OpenApplications => "&Otwórz",
             Self::AddApplication => "&Dodaj",
             Self::ChooseEditor | Self::ChooseQuickApplication => "&Otwórz i zapamiętaj",
             Self::ConfigureApplications => "&Wykonaj",
             Self::TransferDestinations { .. } | Self::RecentFiles | Self::ChangedFiles | Self::WatchedFolders
-            | Self::WideSearchScope | Self::WideSearchResults => "&Wybierz",
+            | Self::WideSearchScope => "&Wybierz",
             Self::SearchHistory | Self::SavedSearches => "&Szukaj",
             Self::IndexedRecent => "&Wybierz",
             Self::DeferredFiles => "&Otwórz",
@@ -292,12 +280,12 @@ impl Mode {
 
     fn file_history(self) -> bool {
         matches!(self, Self::RecentFiles | Self::ChangedFiles | Self::IndexedRecent
-            | Self::WideSearchResults | Self::SearchHistory | Self::SavedSearches | Self::DeferredFiles)
+            | Self::SearchHistory | Self::SavedSearches | Self::DeferredFiles)
     }
 
     fn pattern_scope(self) -> Scope {
         if matches!(self, Self::Favorites(_) | Self::RecentFiles | Self::DeferredFiles | Self::ChangedFiles
-            | Self::IndexedRecent | Self::WatchedFolders | Self::WideSearchResults | Self::WebDavCopies)
+            | Self::IndexedRecent | Self::WatchedFolders | Self::WebDavCopies)
         {
             Scope::FileFilter
         } else {
@@ -337,7 +325,6 @@ impl Mode {
             Self::DeferredFiles => "Enter otwiera plik. Ctrl+Enter przechodzi do jego folderu. Usunięcie wpisu pozostawia plik na dysku.",
             Self::ChangedFiles => "Enter otwiera plik. Ctrl+Enter przechodzi do folderu. F5 sprawdza foldery w tle. Zachowujesz dostęp do listy, a Escape zamyka ją i anuluje oczekiwanie. Delete ukrywa wpis do następnej zmiany. Wynik ostatniego sprawdzenia podaje niedostępne foldery.",
             Self::IndexedRecent => "Enter otwiera plik. Ctrl+Enter przechodzi do folderu. F5 odświeża indeks w tle. Na końcu listy są obserwowane foldery i zakres indeksu. Wykluczone foldery otwierają ustawienia historii plików.",
-            Self::WideSearchResults => "Enter otwiera wynik. Ctrl+Enter przechodzi do jego folderu. Zapisz wyszukiwanie oraz Zakres i pominięte miejsca są na końcu listy.",
             Self::SearchHistory => "Enter wyszukuje wybraną frazę. Delete usuwa frazę z historii.",
             Self::SavedSearches => "Enter ponownie przeszukuje zapisane foldery. Delete usuwa zapisane wyszukiwanie.",
             _ => HISTORY_KEYS,
@@ -408,14 +395,12 @@ struct FileList<'a> {
     paths: Cow<'a, [PathBuf]>,
     bindings: &'a Bindings,
     options: ViewOptions,
-    folders: Option<&'a HashSet<PathBuf>>,
     undo_unavailable: Option<&'static str>,
 }
 
 impl FileList<'_> {
     fn file(&self, index: usize) -> Option<&Path> {
         self.paths.get(index)
-            .filter(|path| self.folders.is_none_or(|folders| !folders.contains(*path)))
             .map(PathBuf::as_path)
     }
 }
@@ -435,7 +420,6 @@ impl Drop for PendingDetails {
 
 #[derive(Default)]
 struct PickerOptions<'a> {
-    title: Option<&'a str>,
     palette_search: Option<Vec<PaletteSearch>>,
     favorite_list: Option<FavoriteList<'a>>,
     quiet_history: bool,
@@ -498,15 +482,6 @@ pub(super) unsafe fn show_at(
     show_history_at(owner, mode, entries, preferred, nvda, true)
 }
 
-pub(super) unsafe fn partition_choice(owner: HWND, title: &str, labels: &[String], preferred: usize, nvda: &NvdaController) -> Result<Option<usize>, String> {
-    let entries = labels.iter().enumerate().map(|(index, label)| Entry {
-        target: Target::Choice(index), label: label.clone(), search_name: None,
-    }).collect();
-    let result = show_dialog(owner, Mode::Partitions, Cow::Owned(entries), Some(Target::Choice(preferred)), nvda,
-        PickerOptions { title: Some(title), ..Default::default() })?;
-    Ok(match result { Some(Target::Choice(i)) => Some(i), _ => None })
-}
-
 pub(super) unsafe fn show_history_at(
     owner: HWND,
     mode: Mode,
@@ -538,14 +513,14 @@ pub(super) unsafe fn show_indexed_recent(
         quiet_history: !options.announce_history_views,
         index: Some(IndexList { snapshot, request: None, filters, position: &mut position }),
         refresh_index: refresh,
-        files: Some(FileList { paths: Cow::Borrowed(&[]), bindings, options, folders: None, undo_unavailable }),
+        files: Some(FileList { paths: Cow::Borrowed(&[]), bindings, options, undo_unavailable }),
         ..Default::default()
     })?;
     Ok((target, position))
 }
 
 pub(super) unsafe fn show_file_results(
-    owner: HWND, mode: Mode, entries: &[Entry], paths: &[PathBuf], folders: Option<&HashSet<PathBuf>>, preferred: Option<Target>,
+    owner: HWND, mode: Mode, entries: &[Entry], paths: &[PathBuf], preferred: Option<Target>,
     nvda: &NvdaController, options: ViewOptions, bindings: &Bindings, filters: &Slots,
     view: &mut ResultView,
     undo_unavailable: Option<&'static str>,
@@ -554,7 +529,7 @@ pub(super) unsafe fn show_file_results(
     let target = show_dialog(owner, mode, Cow::Borrowed(entries), preferred, nvda, PickerOptions {
         quiet_history: !options.announce_history_views,
         watched: Some(WatchedList { view, filters, position: &mut position }),
-        files: Some(FileList { paths: Cow::Borrowed(paths), bindings, options, folders, undo_unavailable }),
+        files: Some(FileList { paths: Cow::Borrowed(paths), bindings, options, undo_unavailable }),
         ..Default::default()
     })?;
     Ok((target, position))
@@ -572,7 +547,7 @@ pub(super) unsafe fn show_watched_changes(
         quiet_history: !options.announce_history_views,
         watched: Some(WatchedList { view, filters, position: &mut position }),
         watch_scan: Some(history),
-        files: Some(FileList { paths, bindings, options, folders: None, undo_unavailable }),
+        files: Some(FileList { paths, bindings, options, undo_unavailable }),
         ..Default::default()
     })?;
     Ok((target, position))
@@ -663,7 +638,7 @@ unsafe fn show_dialog<'a>(
     let hwnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
         wide(CLASS).as_ptr(),
-        wide(options.title.unwrap_or_else(|| mode.title())).as_ptr(),
+        wide(mode.title()).as_ptr(),
         WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -1026,7 +1001,7 @@ impl Picker<'_> {
             && let Some(files) = &self.files
         {
             self.visible.retain(|&row| match self.entries[row].target {
-                Target::ChangedFile { index, .. } | Target::SearchResult { index, .. } => files.paths.get(index).is_some_and(|path| watched.view.matches(path)),
+                Target::ChangedFile { index, .. } => files.paths.get(index).is_some_and(|path| watched.view.matches(path)),
                 _ => true,
             });
         }
@@ -1367,16 +1342,6 @@ impl Picker<'_> {
                     self.nvda.speak(&folder.display().to_string());
                 }
             }
-            Some(PanelAction::Search) if self.mode == Mode::WideSearchResults => {
-                if message.lParam & (1 << 30) == 0 {
-                    if self.result_help {
-                        self.nvda.speak("Zmień wyszukiwanie");
-                    } else {
-                        self.result = Some(Target::SearchAgain);
-                        self.done = true;
-                    }
-                }
-            }
             _ => return false,
         }
         true
@@ -1539,7 +1504,7 @@ impl Picker<'_> {
         let action = match (key, modifiers) {
             (VK_RETURN, Modifiers::CONTROL) if focus == self.list || focus == self.query => HistoryAction::ShowFolder,
             (VK_DELETE, Modifiers::NONE) if focus == self.list
-                && !matches!(self.mode, Mode::WideSearchResults | Mode::IndexedRecent | Mode::DeferredFiles) => HistoryAction::Remove,
+                && !matches!(self.mode, Mode::IndexedRecent | Mode::DeferredFiles) => HistoryAction::Remove,
             (VK_F5, Modifiers::NONE) if self.mode == Mode::IndexedRecent => {
                 if message.lParam & (1 << 30) == 0 {
                     self.start_index_refresh(GetParent(self.list));
@@ -1595,12 +1560,6 @@ impl Picker<'_> {
                             help.push_str(&format!(" {folder} odczytuje ścieżkę folderu."));
                         }
                     }
-                    if self.mode == Mode::WideSearchResults && let Some(files) = &self.files {
-                        let search = files.bindings.labels(PanelAction::Search);
-                        if !search.is_empty() {
-                            help.push_str(&format!(" {search} pozwala zmienić wyszukiwanie."));
-                        }
-                    }
                     self.nvda.speak(&help);
                 }
                 return true;
@@ -1615,8 +1574,6 @@ impl Picker<'_> {
                 Target::ChangedFile { index, .. } => Some(Target::ChangedFile { index, action }),
                 Target::IndexedFile { index, .. } if action == HistoryAction::ShowFolder =>
                     Some(Target::IndexedFile { index, action }),
-                Target::SearchResult { index, .. } if action == HistoryAction::ShowFolder =>
-                    Some(Target::SearchResult { index, show_folder: true }),
                 Target::SearchLibraryItem { index, .. } if action == HistoryAction::Remove =>
                     Some(Target::SearchLibraryItem { index, action }),
                 _ => None,
@@ -2211,27 +2168,27 @@ mod tests {
     fn file_patterns_can_match_the_entire_name_or_the_displayed_folder() {
         let rows = [
             Entry {
-                target: Target::SearchResult { index: 0, show_folder: false },
+                target: Target::RecentFile { index: 0, action: HistoryAction::Open },
                 label: r"Raport, folder 01.txt, folder D:\Archiwum".into(),
                 search_name: Some("Raport, folder 01.txt".into()),
             },
             Entry {
-                target: Target::SearchResult { index: 1, show_folder: false },
+                target: Target::RecentFile { index: 1, action: HistoryAction::Open },
                 label: r"Raport.md, folder D:\Dokumenty".into(),
                 search_name: Some("Raport.md".into()),
             },
         ];
         for (query, expected) in [(r"re:^Raport, folder \d+\.txt$", 0), (r"re:D:\\Dokumenty$", 1)] {
             let pattern = Pattern::filter_expression(query, Scope::FileFilter).unwrap().unwrap();
-            assert_eq!(matching_pattern_entries(&rows, &pattern, Mode::WideSearchResults), [expected]);
+            assert_eq!(matching_pattern_entries(&rows, &pattern, Mode::RecentFiles), [expected]);
         }
         let rows = [rows[0].clone(), Entry {
-            target: Target::SearchResult { index: 1, show_folder: false },
+            target: Target::RecentFile { index: 1, action: HistoryAction::Open },
             label: r"Raport.txt.bak, folder D:\Kopia.txt".into(),
             search_name: Some("Raport.txt.bak".into()),
         }];
         let pattern = Pattern::file_filter("*.txt").unwrap();
-        assert_eq!(matching_pattern_entries(&rows, &pattern, Mode::WideSearchResults), [0]);
+        assert_eq!(matching_pattern_entries(&rows, &pattern, Mode::RecentFiles), [0]);
     }
 
     #[test]

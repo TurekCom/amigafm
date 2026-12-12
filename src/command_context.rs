@@ -230,7 +230,7 @@ impl AppState {
             PanelAction::DeferFiles => "Odłóż wskazany plik lub widoczne zaznaczenie do wspólnej listy. Każda ścieżka trafia na listę raz",
             PanelAction::DeferredFiles => "Otwórz odłożone pliki. Skopiuj zaznaczone pliki do schowka lub folderu albo usuń wpis z listy",
             PanelAction::MarkAll => "Zaznacz wszystko",
-            PanelAction::Search => "Wyszukaj pliki i foldery według nazwy, maski lub wyrażenia po re:. Enter szuka także w podfolderach, Alt+Z zmienia zakres, a strzałka w dół w polu wyszukiwania pokazuje historię fraz",
+            PanelAction::Search => "Wyszukaj pliki i foldery według nazwy, maski lub wyrażenia po re:. Opcja Szukaj w podkatalogach włącza lub wyłącza wyszukiwanie rekurencyjne. Alt+Z zmienia zakres, a strzałka w dół w polu wyszukiwania pokazuje historię fraz",
             PanelAction::ExitSearch => "Wyjdź z wyników wyszukiwania",
             PanelAction::MarkByExtension => "Zaznacz pliki po rozszerzeniu",
             PanelAction::MarkByName => "Zaznacz widoczne pozycje według fragmentu nazwy, maski całej nazwy lub wyrażenia po re:",
@@ -691,7 +691,11 @@ impl AppState {
         let available = |action| self.action_unavailable(panel_index, action).is_none();
         match id {
             IDM_SAVED_SEARCHES => true,
+            IDM_SAVE_SEARCH => panel.is_search_active(),
+            IDM_SEARCH_DETAILS => panel.is_search_active() && !panel.loading,
             IDM_ADD_CURRENT_FOLDER => self.can_favorite_current_folder(panel_index),
+            IDM_ADMIN_APP => !admin_launch::elevated(),
+            IDM_ADMIN_PROGRAM => self.admin_program(panel_index).is_some(),
             IDM_TERMINAL => self.terminal_command(panel_index).is_some(),
             IDM_PROPERTIES => local && self.current_single_target(panel_index).is_ok(),
             IDM_PERMISSIONS => {
@@ -971,6 +975,11 @@ impl AppState {
             self.cloud_link_provider(panel_index).is_some(),
             self.menu_command_available(panel_index, IDM_ADD_TO_FAVORITES),
         );
+        if self.admin_program(panel_index).is_some() {
+            windows_sys::Win32::UI::WindowsAndMessaging::InsertMenuW(menu, 0,
+                windows_sys::Win32::UI::WindowsAndMessaging::MF_BYPOSITION | MF_STRING,
+                IDM_ADMIN_PROGRAM as usize, wide("Uruchom jako administrator").as_ptr());
+        }
         for id in [IDM_MOVE_TO_FOLDER, IDM_PASTE_TO_FOLDER] {
             self.refresh_context_command_caption(menu, panel_index, id);
         }
@@ -1943,7 +1952,9 @@ mod tests {
         entry.path = Some(PathBuf::from(r"C:\Próba\Znalezione\Dokument.md"));
         entry.kind = EntryKind::File;
         app.panels[0].entries = vec![entry];
-        app.panels[0].search_state = Some(SearchState { pattern: "Dokument".into(), recursive: true });
+        app.panels[0].begin_search(wide_search::SearchDefinition {
+            pattern: "Dokument".into(), roots: vec![PathBuf::from(r"C:\Próba")], recursive: true,
+        }, search_pattern::Pattern::filename("Dokument").unwrap());
         assert_eq!(app.contextual_binding(0, chord, binding), Some(action));
         assert_eq!(app.command_keys(0, action), "Ctrl+Enter");
         assert!(app.command_keys(0, PanelAction::QuickFileApplication).is_empty());
@@ -2153,7 +2164,7 @@ mod tests {
         let mut app = AppState::with_settings(AppSettings::default()).unwrap();
         app.panels[0].location = PanelLocation::Filesystem(directory.clone());
         app.panels[0].entries =
-            read_filesystem_entries(&directory, None, false, &AtomicBool::new(false)).unwrap();
+            read_filesystem_entries(&directory, false, &AtomicBool::new(false)).unwrap();
         app.panels[0].selected = app.panels[0].entries.iter()
             .position(|entry| entry.path.as_deref() == Some(archive.as_path())).unwrap();
         app.panels[1].location = PanelLocation::Filesystem(directory.clone());
@@ -2206,7 +2217,7 @@ mod tests {
         let mut app = AppState::with_settings(AppSettings::default()).unwrap();
         app.panels[0].location = PanelLocation::Filesystem(directory.clone());
         app.panels[0].entries =
-            read_filesystem_entries(&directory, None, false, &AtomicBool::new(false)).unwrap();
+            read_filesystem_entries(&directory, false, &AtomicBool::new(false)).unwrap();
         app.panels[0].selected = app.panels[0].entries.iter()
             .position(|entry| entry.path.as_deref() == Some(first.as_path())).unwrap();
         app.panels[0].marked.insert(first);
@@ -2251,7 +2262,7 @@ mod tests {
         fs::write(&target, b"sample").unwrap();
         let mut app = AppState::with_settings(AppSettings::default()).unwrap();
         app.panels[0].entries =
-            read_filesystem_entries(&directory, None, false, &AtomicBool::new(false)).unwrap();
+            read_filesystem_entries(&directory, false, &AtomicBool::new(false)).unwrap();
         let local = app.panels[0]
             .entries
             .iter()
@@ -2475,7 +2486,7 @@ mod tests {
         fs::write(&file, b"sample").unwrap();
         let mut app = AppState::with_settings(AppSettings::default()).unwrap();
         app.panels[0].entries =
-            read_filesystem_entries(&fixture, None, false, &AtomicBool::new(false)).unwrap();
+            read_filesystem_entries(&fixture, false, &AtomicBool::new(false)).unwrap();
         app.panels[0].location = PanelLocation::Filesystem(fixture.clone());
         app.panels[1].location = PanelLocation::Drives;
         let rows = [
@@ -2637,7 +2648,7 @@ mod tests {
         let mut app = AppState::with_settings(AppSettings::default()).unwrap();
         app.panels[0].location = PanelLocation::Filesystem(directory.clone());
         app.panels[0].entries =
-            read_filesystem_entries(&directory, None, false, &AtomicBool::new(false)).unwrap();
+            read_filesystem_entries(&directory, false, &AtomicBool::new(false)).unwrap();
         let commands = [&panel_commands::DEFER_FILES, &panel_commands::DEFERRED_FILES];
         assert_eq!(app.shortcut_action(u16::from(b'B'), Modifiers::CONTROL), Some(PanelAction::DeferFiles));
         assert_eq!(app.shortcut_action(u16::from(b'B'), Modifiers::CONTROL_SHIFT), Some(PanelAction::DeferredFiles));
@@ -2764,7 +2775,7 @@ mod tests {
         let mut app = AppState::with_settings(AppSettings::default()).unwrap();
         app.panels[0].location = PanelLocation::Filesystem(directory.clone());
         app.panels[0].entries =
-            read_filesystem_entries(&directory, None, false, &AtomicBool::new(false)).unwrap();
+            read_filesystem_entries(&directory, false, &AtomicBool::new(false)).unwrap();
         let command = &panel_commands::CONVERT_DOCUMENT;
         let action = PanelAction::ConvertDocument;
         let target = Target::Menu(command.menu_id);
@@ -2827,7 +2838,7 @@ mod tests {
         let mut app = AppState::with_settings(AppSettings::default()).unwrap();
         app.panels[0].location = PanelLocation::Filesystem(directory.clone());
         app.panels[0].entries =
-            read_filesystem_entries(&directory, None, false, &AtomicBool::new(false)).unwrap();
+            read_filesystem_entries(&directory, false, &AtomicBool::new(false)).unwrap();
         app.panels[0].selected = app.panels[0]
             .entries
             .iter()

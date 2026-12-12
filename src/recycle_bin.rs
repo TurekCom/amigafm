@@ -260,8 +260,23 @@ fn dos_shell_path(path: &Path) -> PathBuf {
     }
 }
 
+fn shell_item_name(path: &Path) -> Vec<u16> {
+    let mut name = path_wide(path);
+    // Shell parsing differs from filesystem I/O for mixed DOS separators.
+    if matches!(path.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::Disk(_)))
+    {
+        for unit in &mut name {
+            if *unit == u16::from(b'/') {
+                *unit = u16::from(b'\\');
+            }
+        }
+    }
+    name
+}
+
 fn shell_item(path: &Path) -> io::Result<IShellItem> {
-    let name = path_wide(path);
+    let name = shell_item_name(path);
     unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None::<&IBindCtx>) }
         .map_err(recycle_error)
 }
@@ -269,6 +284,16 @@ fn shell_item(path: &Path) -> io::Result<IShellItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_receives_native_separators_for_mixed_search_paths() {
+        assert_eq!(
+            shell_item_name(Path::new(r"C:/Moje dane/Wyniki\plik.txt")),
+            path_wide(Path::new(r"C:\Moje dane\Wyniki\plik.txt")),
+        );
+        let verbatim = Path::new(r"\\?\C:\Dane\plik.txt");
+        assert_eq!(shell_item_name(verbatim), path_wide(verbatim));
+    }
 
     #[test]
     fn recycle_errors_report_the_reason_in_user_facing_language() {

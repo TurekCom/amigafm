@@ -378,7 +378,7 @@ impl AppState {
         panel_index: usize,
         move_mode: bool,
     ) {
-        let targets = match self.current_targets(panel_index) {
+        let targets = match self.recursive_targets(panel_index) {
             Ok(targets) => targets,
             Err(error) => {
                 self.notify(error);

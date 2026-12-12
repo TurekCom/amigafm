@@ -834,7 +834,7 @@ fn loopback_smb_round_trip() {
         unsafe { copy_item(&source, &target, target.parent().unwrap(), summarize_path(&source).unwrap(), &mut progress) }.unwrap().0,
         OperationResult::Done,
     ));
-    let entries = read_filesystem_entries(&smb, None, false, &AtomicBool::new(false)).unwrap();
+    let entries = read_filesystem_entries(&smb, false, &AtomicBool::new(false)).unwrap();
     assert!(
         entries
             .iter()
@@ -1238,15 +1238,15 @@ fn large_directory_listing_and_search() {
         }
         let cancel = AtomicBool::new(false);
         let start = Instant::now();
-        let mut rows = read_filesystem_entries(&root, None, false, &cancel)?;
+        let mut rows = read_filesystem_entries(&root, false, &cancel)?;
         PanelSort::default().apply(&mut rows);
         let listing = start.elapsed();
-        let query = SearchState {
-            pattern: "^hit-".into(),
-            recursive: true,
+        let search = wide_search::SearchDefinition {
+            pattern: "re:^hit-".into(), roots: vec![root.clone()], recursive: true,
         };
+        let query = search_pattern::Pattern::filename(&search.pattern)?;
         let start = Instant::now();
-        let matches = read_filesystem_entries(&root, Some(&query), false, &cancel)?;
+        let matches = search.scan(&query, false, &cancel).0;
         eprintln!(
             "10 000 wpisów: odczyt i sortowanie {listing:?}, wyszukanie 100 nazw {:?}",
             start.elapsed()
@@ -1270,14 +1270,14 @@ fn recursive_search_filters_before_listing_and_observes_cancellation() {
         fs::write(root.join("tone.wav"), b"12")?;
         fs::write(nested.join("tone.WAV"), b"123456")?;
         fs::write(nested.join("other.txt"), b"x")?;
-        let mut query = SearchState {
-            pattern: r"(?i)^tone\.wav$".into(),
-            recursive: false,
+        let mut search = wide_search::SearchDefinition {
+            pattern: r"re:(?i)^tone\.wav$".into(), roots: vec![root.clone()], recursive: false,
         };
+        let query = search_pattern::Pattern::filename(&search.pattern)?;
         let cancel = AtomicBool::new(false);
-        let here = read_filesystem_entries(&root, Some(&query), false, &cancel)?.len();
-        query.recursive = true;
-        let mut matches = read_filesystem_entries(&root, Some(&query), false, &cancel)?;
+        let here = search.scan(&query, false, &cancel).0.len();
+        search.recursive = true;
+        let mut matches = search.scan(&query, false, &cancel).0;
         PanelSort {
             by: SortBy::Size,
             descending: true,
@@ -1288,7 +1288,7 @@ fn recursive_search_filters_before_listing_and_observes_cancellation() {
         Ok((
             here,
             matches,
-            read_filesystem_entries(&root, Some(&query), false, &cancel)?.len(),
+            search.scan(&query, false, &cancel).0.len(),
         ))
     })();
     fs::remove_dir_all(&root).unwrap();
@@ -1300,7 +1300,9 @@ fn recursive_search_filters_before_listing_and_observes_cancellation() {
     );
 
     let mut panel = PanelModel::new("Lewy", PanelLocation::Filesystem(root.clone()), root.clone(), false).unwrap();
-    panel.search_state = Some(SearchState { pattern: "tone".into(), recursive: true });
+    panel.begin_search(wide_search::SearchDefinition {
+        pattern: "tone".into(), roots: vec![root.clone()], recursive: true,
+    }, search_pattern::Pattern::filename("tone").unwrap());
     let options = ViewOptions { announce_collection_folder: true, ..ViewOptions::default() };
     let folder = panel.result_folder(&matches[0], options);
     assert_eq!(folder, Some(root.join("sub").as_path()));
