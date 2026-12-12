@@ -9,6 +9,7 @@ pub(super) const PICKER_HELP: &str = "Na liście wpisz początek nazwy lub inicj
 pub(super) struct NameJump {
     query: String,
     matched: Option<usize>,
+    matched_continuous_query: bool,
     previous: Option<(String, usize)>,
     last_key_at: Option<Instant>,
     pending_index: Option<usize>,
@@ -40,6 +41,18 @@ impl NameJump {
         )
     }
 
+    pub fn unique_match<'a>(
+        &self,
+        names: impl Iterator<Item = (usize, (&'a str, &'a str))>,
+    ) -> Option<usize> {
+        let matched = self.matched.filter(|_| self.matched_continuous_query)?;
+        let allow_initials = self.query.chars().nth(1).is_some();
+        let another_match = names.filter(|(index, _)| *index != matched).any(|(_, (name, words))| {
+            name_starts_with(name, &self.query) || (allow_initials && initials_start_with(words, &self.query))
+        });
+        (!another_match).then_some(matched)
+    }
+
     fn start_new_query(&mut self) {
         let query = std::mem::take(&mut self.query);
         self.previous = self.matched.take().map(|index| (query, index));
@@ -53,6 +66,7 @@ impl NameJump {
         ch: char,
         names: impl Fn(usize) -> Option<(&'a str, &'a str)>,
     ) -> Option<usize> {
+        self.matched_continuous_query = false;
         if len == 0 {
             self.reset();
             return None;
@@ -119,6 +133,7 @@ impl NameJump {
             }
         }
         let mut found = found.or(first_initials);
+        self.matched_continuous_query = found.is_some();
 
         if found.is_none()
             && previous_len > 0
@@ -265,6 +280,49 @@ mod tests {
         assert_eq!(jump.advance(names.len(), 2, now, 'm', find), None);
         jump.reset();
         assert_eq!(jump.advance(0, 0, now, 'n', find), None);
+    }
+
+    #[test]
+    fn a_letter_cycles_while_a_longer_prefix_can_resolve_a_unique_match() {
+        let names = ["Archiwum", "Ekonomia", "Ewidencje"];
+        let find = |row| Some((names[row], names[row]));
+        let visible = || names.into_iter().map(|name| (name, name)).enumerate();
+        let now = Instant::now();
+        let mut jump = NameJump::default();
+        assert_eq!(jump.advance(names.len(), 0, now, 'E', find), Some(1));
+        assert_eq!(jump.unique_match(visible()), None);
+        assert_eq!(jump.advance(names.len(), 1, now, 'e', find), Some(2));
+        assert_eq!(jump.unique_match(visible()), None);
+        assert_eq!(jump.advance(names.len(), 2, now, 'w', find), Some(2));
+        assert_eq!(jump.unique_match(visible()), Some(2));
+
+        jump.reset();
+        assert_eq!(jump.advance(1, 0, now, 'a', find), Some(0));
+        assert_eq!(jump.unique_match(visible().take(1)), Some(0));
+    }
+
+    #[test]
+    fn automatic_selection_requires_the_typed_sequence_to_resolve_to_one_row() {
+        let names = ["Egzamin", "Ewidencje", "Etaty wiosenne"];
+        let find = |row| Some((names[row], names[row]));
+        let visible = || names.into_iter().map(|name| (name, name)).enumerate();
+        let now = Instant::now();
+        let mut jump = NameJump::default();
+        assert_eq!(jump.advance(names.len(), 0, now, 'e', find), Some(1));
+        assert_eq!(jump.advance(names.len(), 1, now, 'w', find), Some(1));
+        assert_eq!(jump.unique_match(visible()), None);
+        assert_eq!(jump.advance(names.len(), 1, now, 'i', find), Some(1));
+        assert_eq!(jump.unique_match(visible()), Some(1));
+
+        assert_eq!(jump.advance(names.len(), 1, now, 'x', find), None);
+        assert_eq!(jump.unique_match(visible()), None);
+
+        jump.reset();
+        let names = ["Gałęcki", "Ekonomia"];
+        let find = |row| Some((names[row], names[row]));
+        assert_eq!(jump.advance(names.len(), 1, now, 'g', find), Some(0));
+        assert_eq!(jump.advance(names.len(), 0, now, 'e', find), Some(1));
+        assert_eq!(jump.unique_match(names.into_iter().map(|name| (name, name)).enumerate()), None);
     }
 
     #[test]
