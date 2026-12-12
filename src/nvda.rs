@@ -22,6 +22,11 @@ struct NvdaClient {
 }
 
 impl NvdaController {
+    #[cfg(test)]
+    pub(super) fn silent() -> Self {
+        Self { client: None }
+    }
+
     pub fn new() -> Self {
         Self {
             client: Self::candidate_paths()

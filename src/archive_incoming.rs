@@ -173,6 +173,7 @@ impl SourceUndo {
 pub(super) struct Outcome {
     pub(super) history: Vec<UndoStep>,
     pub(super) kept: Vec<String>,
+    pub(super) moved: HashSet<PathBuf>,
 }
 
 pub(super) fn add_to_existing(
@@ -191,11 +192,14 @@ pub(super) fn add_to_existing(
         }
         Ok(())
     })?;
-    let mut outcome = Outcome { history: vec![UndoStep::Archive(Box::new(rewind))], kept: Vec::new() };
+    let mut outcome = Outcome { history: vec![UndoStep::Archive(Box::new(rewind))], ..Outcome::default() };
     for input in sources {
         let held = transfer_io::hold_archive_source(&input.path, &input.before, cancel, |path| input.contents.verify(path, cancel));
         match held {
-            Ok(source) => outcome.history.push(UndoStep::ArchiveSource(Box::new(SourceUndo { source, contents: input.contents }))),
+            Ok(source) => {
+                outcome.moved.insert(input.path);
+                outcome.history.push(UndoStep::ArchiveSource(Box::new(SourceUndo { source, contents: input.contents })));
+            }
             Err(error) if is_canceled_io_error(&error) => {
                 outcome.kept.push(format!("{} – pozostał po anulowaniu", display_name(&input.path)));
             }

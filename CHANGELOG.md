@@ -4,8 +4,17 @@
 
 - Dodano zapis i wczytanie kopii ustawień JSON oraz ochronę skrótów i Ulubionych po ponownym zapisie przez starszą wersję. F11 wyjaśnia, skąd pochodzą aktualizacje.
 - W Ulubionych (`Ctrl+D` lub `Ctrl+T`) wpisanie liter prowadzi bezpośrednio do folderu, jeśli jest jedynym pasującym wpisem na widocznej liście.
+- Tab i Shift+Tab przełączają listy plików z własnymi etykietami. Pole „Filtruj” ma osobną etykietę dostępną podczas filtrowania.
 
-## Unreleased
+- W konflikcie nazw „Wykonaj dla wszystkich” pozwala zastosować decyzję do kolejnych zgodnych konfliktów bieżącego transferu. Pomijanie konfliktów zachowuje działanie dla nowych plików.
+
+- Alt+F5 pozostawia fokus w panelu źródłowym. Przy zapisaniu archiwum w innym folderze zachowuje wskazany plik i odświeża widoczny folder docelowy.
+- Alt+Shift+K konwertuje TXT i HTML do DOCX i EPUB z Pandocem. Obsługuje także konwersję między DOCX i EPUB oraz zapis z obu tych formatów do TXT.
+- Delete na liście Ulubionych odczytuje potwierdzenie usunięcia i pozostawia fokus na sąsiedniej pozycji tej samej listy.
+
+- Przypisanie skrótu z listy ulubionych pozostawia fokus na wskazanym wpisie i odczytuje potwierdzenie. Enter i skrót przejścia otwierają lokalizację.
+
+- Po kopiowaniu, przenoszeniu i wypakowaniu do drugiego panelu fokus pozostaje w panelu źródłowym. Po przeniesieniu wskazanej pozycji kursor pozostaje przy najbliższej widocznej pozycji źródłowej.
 
 ## 0.3.0
 

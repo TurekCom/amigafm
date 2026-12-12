@@ -42,7 +42,7 @@ impl SavedTransferFolder {
     }
 }
 
-fn same_path(left: &Path, right: &Path) -> bool {
+pub(super) fn same_path(left: &Path, right: &Path) -> bool {
     left == right
         || left
             .to_string_lossy()
