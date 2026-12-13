@@ -32,8 +32,8 @@ impl Engine {
             .map(|directory| directory.join("tools").join("pandoc")));
         let windows_installs = [local.as_ref().map(|directory| directory.join("Pandoc")),
             env::var_os("ProgramFiles").map(|directory| PathBuf::from(directory).join("Pandoc")),
-            local.map(|directory| directory.join("AmigaFmNative").join("tools").join("pandoc")), portable];
-        env::split_paths(&paths).chain(windows_installs.into_iter().flatten())
+            local.map(|directory| directory.join("AmigaFmNative").join("tools").join("pandoc"))];
+        portable.into_iter().chain(env::split_paths(&paths)).chain(windows_installs.into_iter().flatten())
             .filter(|directory| directory.is_absolute())
             .map(|directory| directory.join("pandoc.exe"))
             .find(|path| path.is_file()).map(Self)

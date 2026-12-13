@@ -586,7 +586,7 @@ impl AppState {
                     "Aktualizacja Amiga FM",
                     vec![
                         format!("Amiga FM {CURRENT_VERSION} jest aktualny."),
-                        "F11 sprawdza oficjalne wydania z instalatorem w repozytorium TurekCom/amigafm.".to_string(),
+                        "F11 sprawdza oficjalne wydania Amiga FM. Instalator aktualizuje również FFmpeg, FFprobe i Pandoc.".to_string(),
                     ],
                     Some(&self.nvda),
                 );

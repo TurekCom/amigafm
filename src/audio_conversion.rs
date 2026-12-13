@@ -8,7 +8,7 @@ use std::time::Duration;
 use super::{AtomicBool, CREATE_NO_WINDOW_FLAG, Ordering, Path, PathBuf, io};
 
 pub(super) const ENGINE_REQUIRED: &str =
-    "Konwersja audio wymaga programów FFmpeg i FFprobe dostępnych w tej samej lokalizacji w ścieżce systemowej.";
+    "Konwersja audio wymaga programów FFmpeg i FFprobe z instalatora Amigi lub z jednego folderu w ścieżce systemowej.";
 const LOCAL_RECORDING_INPUT: [&str; 4] = [
     "-protocol_whitelist", "file",
     "-format_whitelist",
@@ -84,8 +84,10 @@ impl Engine {
     pub(super) fn discover() -> Option<Self> {
         static ENGINE: OnceLock<Option<Engine>> = OnceLock::new();
         ENGINE.get_or_init(|| {
-            let search = std::env::var_os("PATH")?;
-            std::env::split_paths(&search).filter(|path| path.is_absolute()).find_map(|path| {
+            let search = std::env::var_os("PATH").unwrap_or_default();
+            let bundled = std::env::current_exe().ok()
+                .and_then(|exe| Some(exe.parent()?.join("tools").join("ffmpeg")));
+            bundled.into_iter().chain(std::env::split_paths(&search)).filter(|path| path.is_absolute()).find_map(|path| {
                 let ffmpeg = path.join("ffmpeg.exe");
                 let ffprobe = path.join("ffprobe.exe");
                 (ffmpeg.is_file() && ffprobe.is_file()).then_some(Self { ffmpeg, ffprobe })
