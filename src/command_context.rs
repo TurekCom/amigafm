@@ -309,7 +309,7 @@ impl AppState {
             PanelAction::GoToCloud(provider) => provider.description(),
             PanelAction::CopyToCloud(provider) => provider.copy_description(),
             PanelAction::MoveToCloud(_) => "Wybierz lokalny folder tej chmury i potwierdź przeniesienie wskazanych pozycji. Synchronizację wykonuje aplikacja chmury",
-            PanelAction::CloudWindowsMenu(_) => "Otwórz polecenia dostawcy dostępne w klasycznym menu Windows. Fokus zaczyna na pierwszej dostępnej pozycji",
+            PanelAction::CloudWindowsMenu(_) => "Otwórz menu chmury dla zaznaczenia. Najpierw dostępne polecenia przechowywania offline i zwalniania miejsca z Eksploratora. Escape wraca do panelu",
             PanelAction::RevealInExplorer => "Otwórz Eksplorator plików i zaznacz wskazane pozycje w ich folderze",
             PanelAction::CloudLinks => "Skopiuj łącze, gdy klient chmury udostępnia jedno rozpoznane polecenie kopiowania. W pozostałych przypadkach otwórz menu udostępniania i łączy",
             PanelAction::ConfigureCloudFolders => "Przypisz lub usuń lokalny folder OneDrive, Google Drive, iCloud Drive lub Dropbox",
@@ -1806,7 +1806,7 @@ mod tests {
                 assert_eq!(palette.iter().any(|entry| entry.target == target && entry.label.starts_with(command.name)), enabled);
             }
             assert_eq!(app.shortcut_help_entries(index).any(|entry| entry.target == Target::Panel(provider)
-                && entry.label.contains("Ctrl+Shift+I") && entry.label.contains("klasycznym menu Windows")), index == 0);
+                && entry.label.contains("Ctrl+Shift+I") && entry.label.contains("przechowywania offline")), index == 0);
             assert_eq!(app.action_unavailable(index, PanelAction::CloudWindowsMenu(Provider::GoogleDrive)),
                 Some("Wskaż pozycje w Google Drive"));
             assert_eq!(app.shortcut_action(b'I' as u16, Modifiers::CONTROL_SHIFT), Some(provider));

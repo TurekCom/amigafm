@@ -578,7 +578,12 @@ const fn cloud_windows(provider: Provider, key: u8, shortcut: &'static str) -> P
     PanelCommand {
         menu_id: IDM_CLOUD_WINDOWS_FIRST + provider as u16,
         action: PanelAction::CloudWindowsMenu(provider),
-        name: provider.name(), key: key as u16, modifiers: Modifiers::CONTROL_SHIFT, shortcut,
+        name: match provider {
+            Provider::ICloudDrive => "iCloud Drive – polecenia chmury…",
+            Provider::OneDrive => "OneDrive – polecenia chmury…",
+            Provider::Dropbox => "Dropbox – polecenia chmury…",
+            Provider::GoogleDrive => "Google Drive – polecenia chmury…",
+        }, key: key as u16, modifiers: Modifiers::CONTROL_SHIFT, shortcut,
     }
 }
 
