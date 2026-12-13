@@ -208,13 +208,27 @@ impl Snapshot {
         self.verify_source(source)?;
         if inventory(staged)? != self.streams {
             return Err(io::Error::other(
-                "Cel nie zachował dodatkowych strumieni danych pliku",
+                "Dysk docelowy nie zachował dodatkowych danych pliku. Wybierz inny folder, na przykład na dysku NTFS.",
             ));
         }
         Ok(())
     }
 
-    fn verify_source(&self, file: &File) -> io::Result<()> {
+    pub(super) fn has_streams(&self) -> bool {
+        !self.streams.is_empty()
+    }
+
+    pub(super) fn requires_consent(&self, limited: bool) -> io::Result<bool> {
+        if !limited || self.streams.is_empty() {
+            return Ok(false);
+        }
+        if matches!(self.streams.as_slice(), [one] if one.suffix.eq_ignore_ascii_case(":Zone.Identifier:$DATA")) {
+            return Ok(true);
+        }
+        Err(io::Error::other("Dysk docelowy nie obsługuje dodatkowych danych tego pliku. Aby je zachować, wybierz folder na dysku NTFS."))
+    }
+
+    pub(super) fn verify_source(&self, file: &File) -> io::Result<()> {
         if inventory(file)? != self.streams {
             return Err(source_changed());
         }
@@ -266,6 +280,21 @@ impl NamedStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_single_download_mark_can_be_omitted() {
+        let zone = NamedStream { suffix: ":ZONE.Identifier:$DATA".into(), bytes: 89 };
+        let other = NamedStream { suffix: ":Zone.Identifier.copy:$DATA".into(), bytes: 89 };
+        let mut snapshot = Snapshot { streams: vec![], change_time: None };
+        assert!(!snapshot.requires_consent(true).unwrap());
+        snapshot.streams.push(zone);
+        assert!(snapshot.requires_consent(true).unwrap());
+        assert!(!snapshot.requires_consent(false).unwrap());
+        snapshot.streams.push(other);
+        assert!(snapshot.requires_consent(true).is_err());
+        snapshot.streams.remove(0);
+        assert!(snapshot.requires_consent(true).is_err());
+    }
 
     fn record(name: &str, size: i64, next: usize) -> Vec<u8> {
         let name: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();

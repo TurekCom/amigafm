@@ -917,6 +917,19 @@ pub(super) fn hold_archive_source(
     }
 }
 
+// Only a positive volume capability query may enable the loss-of-mark prompt.
+pub(super) fn lacks_streams(directory: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    const FILE_NAMED_STREAMS: u32 = 0x40000;
+    let mut root = vec![0u16; 32768];
+    let mut flags = 0;
+    unsafe {
+        GetVolumePathNameW(path_wide(directory).as_ptr(), root.as_mut_ptr(), root.len() as u32) != 0
+            && GetVolumeInformationW(root.as_ptr(), null_mut(), 0, null_mut(), null_mut(), &mut flags, null_mut(), 0) != 0
+            && flags & FILE_NAMED_STREAMS == 0
+    }
+}
+
 pub(super) fn copy_staged_file(source: &Path, target: &Path, cancel: &AtomicBool) -> io::Result<()> {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::HANDLE;
@@ -1183,6 +1196,10 @@ impl MoveSourceSnapshot {
             MoveSourceState::Remote(expected) => expected.remove_after_copy(client, source, progress),
             _ => Err(io::Error::other("Brak stanu źródła sieciowego do sprawdzenia.")),
         }
+    }
+
+    pub(super) fn has_streams(&self) -> bool {
+        matches!(&self.0, MoveSourceState::Local(entries) if entries.values().any(|entry| !entry.streams.is_empty()))
     }
 
     pub(super) fn can_copy_for_undo(&self) -> bool {
