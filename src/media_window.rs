@@ -289,12 +289,20 @@ pub(super) struct AudioSession {
     position_at_stop: Option<u64>,
     clip: Option<audio_clip::Selection>,
     clip_folder: Option<PathBuf>,
+    edited: bool,
 }
 
 impl AudioSession {
     fn new(id: u64, source: MediaPreviewSource, sender: Sender<MediaPreviewCommand>, resume_at: Option<u64>,
         clips_supported: bool, clip_folder: Option<PathBuf>) -> Self
     {
+        let clip = clips_supported.then(|| {
+            let mut selection = audio_clip::Selection::default();
+            if let MediaPreviewSource::Local { path, .. } = &source {
+                selection.edit_version = audio_conversion::cut::source_version(path);
+            }
+            selection
+        });
         Self {
             id,
             source,
@@ -304,7 +312,8 @@ impl AudioSession {
             resume_at,
             keep_playing: false,
             position_at_stop: None,
-            clip: clips_supported.then(audio_clip::Selection::default),
+            clip,
+            edited: false,
             clip_folder,
         }
     }
@@ -379,13 +388,13 @@ impl AudioSession {
         })
     }
 
-    fn clip_command(&mut self, command: ClipCommand, window: HWND, nvda: &NvdaController) -> bool {
+    fn clip_command(&mut self, command: ClipCommand, window: HWND, nvda: &NvdaController) -> Option<ClipCommand> {
         let state = self.snapshot();
         let can_prepare = self.can_prepare_clip();
-        let Some(clip) = self.clip.as_mut() else { return false; };
+        let Some(clip) = self.clip.as_mut() else { return None; };
         if let Some(reason) = command.unavailable(clip, state.can_seek, can_prepare) {
             nvda.speak(reason);
-            return false;
+            return None;
         }
         match command {
             ClipCommand::Prepare => {
@@ -408,13 +417,82 @@ impl AudioSession {
                     self.control(Transport::SeekMillis(millis));
                 }
             }
-            ClipCommand::Save => return true,
+            ClipCommand::Save | ClipCommand::Cut => return Some(command),
             ClipCommand::Clear => {
                 clip.clear();
                 nvda.speak("Wyczyszczono granice fragmentu.");
             }
         }
-        false
+        None
+    }
+
+    unsafe fn cut(&mut self, owner: HWND, nvda: &NvdaController) -> io::Result<()> {
+        use audio_conversion::cut::{self, ResultFile};
+        let export = self.clip_export()?;
+        let path = export.original;
+        let range = export.range;
+        let Some(expected) = self.clip.as_ref().and_then(|c| c.edit_version.clone()) else { return Ok(()); };
+        if export.input.temporary || export.input.path != path || !matches!(self.source, MediaPreviewSource::Local { .. }) {
+            return Err(io::Error::other("Wybierz nagranie w folderze Windows."));
+        }
+        let summary = format!("{} od {} do {}. Długość fragmentu {}.", display_name(&path),
+            audio_clip::clock(range.start), audio_clip::clock(range.end), audio_clip::clock(range.length()));
+        if show_choice_prompt(owner, "Wytnij fragment z nagrania", vec![summary.clone(),
+            "Nagranie zostanie skrócone. Oryginał pozostanie obok z dopiskiem „przed edycją”.".into(),
+            "Dźwięk będzie ponownie kodowany. Jeśli plik jest zablokowany, powstanie kopia „po edycji”.".into()],
+            vec![DialogButton { id: ID_DIALOG_NO, label: "&Nie, pozostaw plik", is_default: true },
+                 DialogButton { id: ID_DIALOG_YES, label: "&Tak, wytnij fragment", is_default: false }],
+            Some(nvda)) != ID_DIALOG_YES { return Ok(()); }
+
+        let before = self.snapshot();
+        self.stop();
+        let rewritten = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&rewritten);
+        let source = path.clone();
+        let outcome = run_progress_dialog(owner, "Wycinanie fragmentu audio", vec![summary.clone()], Some(nvda),
+            ProgressDialogOptions::file_transfer(), move |window, sender, canceled, _| {
+                let mut last = 0;
+                let result = cut::remove(&source, &expected, range, &canceled, |percent| {
+                    if percent > last {
+                        last = percent;
+                        let _ = sender.send(ProgressEvent::Measured(
+                            vec![summary.clone(), format!("Postęp: {percent} procent")], Some(percent)));
+                        PostMessageW(window, WM_PROGRESS_EVENT, 0, 0);
+                    }
+                });
+                let (outcome, speech) = match result {
+                    Ok(ResultFile::Edited(backup)) => {
+                        flag.store(true, Ordering::Release);
+                        (WorkerOutcome::Success, format!("Wycięto fragment. Oryginał w pliku {}.", display_name(&backup)))
+                    }
+                    Ok(ResultFile::Copy(copy)) => (WorkerOutcome::Success,
+                        format!("Oryginał bez zmian. Zapisano kopię {}.", display_name(&copy))),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted =>
+                        (WorkerOutcome::Canceled, "Anulowano wycinanie.".into()),
+                    Err(e) => {
+                        let text = format!("Nie udało się wyciąć fragmentu. {e}");
+                        (WorkerOutcome::Error(text.clone()), text)
+                    }
+                };
+                let _ = sender.send(ProgressEvent::Finished { lines: vec![speech.clone()], speech, outcome });
+                PostMessageW(window, WM_PROGRESS_EVENT, 0, 0);
+            });
+        self.edited |= matches!(outcome, Ok(WorkerOutcome::Success));
+        let changed = rewritten.load(Ordering::Acquire);
+        if changed && let Some(clip) = self.clip.as_mut() {
+            clip.clear();
+            clip.edit_version = cut::source_version(&path);
+        }
+        let resume_ms = if before.duration.is_some_and(|s| range.end + 500 >= s * 1000) {
+            range.start.saturating_sub(1000)
+        } else { range.start };
+        self.resume_at = if changed { Some(resume_ms / 1000) } else { before.position };
+        self.position_at_stop = self.resume_at;
+        if before.status == PlaybackStatus::Playing {
+            self.play_or_pause();
+            if changed { self.control(Transport::SeekMillis(resume_ms)); }
+        }
+        outcome.map(|_| ())
     }
 
     fn clip_export(&self) -> io::Result<audio_clip::Export> {
@@ -635,7 +713,7 @@ struct View<'a> {
     restore_play_focus: bool,
     clip_menu: bool,
     clip_help: bool,
-    clip_save: bool,
+    pending_clip: Option<ClipCommand>,
     ended: bool,
 }
 
@@ -827,6 +905,11 @@ impl AppState {
                 controller.active = true;
                 controller.follow_selection = false;
             }
+            if audio.edited {
+                let path = audio.source.path();
+                let _ = self.refresh_panel_after_mutation(panel_index, Some(path.to_path_buf()));
+                if position_key.is_some() { position_key = SavedPosition::for_path(path.to_path_buf()); }
+            }
             if let Some(mut item) = position_key
                 && (matches!(state.status, PlaybackStatus::Stopped | PlaybackStatus::Ended) || state.can_seek)
             {
@@ -988,7 +1071,7 @@ unsafe fn show(
         restore_play_focus: false,
         clip_menu: false,
         clip_help: false,
-        clip_save: false,
+        pending_clip: None,
         ended: false,
     };
     EnableWindow(owner, 0);
@@ -1032,18 +1115,22 @@ unsafe fn show(
         if std::mem::take(&mut view.clip_menu) {
             let focus = GetFocus();
             if let Some(command) = pick_clip_command(hwnd, &view.contents, nvda) && let Contents::Audio(audio) = &mut view.contents {
-                view.clip_save = audio.clip_command(command, hwnd, nvda);
+                view.pending_clip = audio.clip_command(command, hwnd, nvda);
             }
             SetFocus(focus);
         }
-        if std::mem::take(&mut view.clip_save) {
+        if let Some(action) = view.pending_clip.take() {
             let focus = GetFocus();
-            if let Contents::Audio(audio) = &view.contents
-                && let Err(error) = audio.clip_export().and_then(|export| audio_clip::export(hwnd, export, nvda))
-            {
-                nvda.speak(&format!("Nie udało się zapisać fragmentu. {error}"));
+            if let Contents::Audio(audio) = &mut view.contents {
+                if action == ClipCommand::Cut {
+                    if let Err(error) = audio.cut(hwnd, nvda) {
+                        nvda.speak(&format!("Nie udało się wyciąć fragmentu. {error}"));
+                    }
+                } else if let Err(error) = audio.clip_export().and_then(|export| audio_clip::export(hwnd, export, nvda)) {
+                    nvda.speak(&format!("Nie udało się zapisać fragmentu. {error}"));
+                }
             }
-            SetFocus(focus);
+            SetFocus(if IsWindowEnabled(focus) != 0 { focus } else { view.play });
         }
         match GetMessageW(&mut message, null_mut(), 0, 0) {
             -1 => break,
@@ -1073,7 +1160,7 @@ unsafe fn show(
             }
             if let Contents::Audio(audio) = &mut view.contents {
                 if audio.clip.is_some()
-                    && handle_clip_key(hwnd, &mut view.clip_help, &mut view.clip_save,
+                    && handle_clip_key(hwnd, &mut view.clip_help, &mut view.pending_clip,
                         audio, key, modifiers, message.lParam & (1 << 30) != 0, bindings, view.conversion, view.nvda)
                 {
                     continue;
@@ -1259,7 +1346,7 @@ unsafe fn show_audio_palette(hwnd: HWND, view: &mut View<'_>) {
                     audio.control(command);
                 }
             }
-            Some(Clip(command)) => view.clip_save = audio.clip_command(command, hwnd, view.nvda),
+            Some(Clip(command)) => view.pending_clip = audio.clip_command(command, hwnd, view.nvda),
             Some(Background) => {
                 if matches!(audio.snapshot().status, PlaybackStatus::Playing | PlaybackStatus::Paused) {
                     audio.keep_playing = true;
@@ -1295,7 +1382,7 @@ unsafe fn pick_clip_command(owner: HWND, contents: &Contents, nvda: &NvdaControl
 }
 
 unsafe fn handle_clip_key(
-    window: HWND, help: &mut bool, save: &mut bool, audio: &mut AudioSession,
+    window: HWND, help: &mut bool, save: &mut Option<ClipCommand>, audio: &mut AudioSession,
     key: u16, modifiers: Modifiers, repeated: bool, bindings: &shortcut_bindings::Bindings,
     conversion: Option<&shortcut_bindings::Bindings>, nvda: &NvdaController,
 ) -> bool {
@@ -1371,6 +1458,9 @@ unsafe fn show_audio_help(
             lines.push("W menu Fragment wybierz „Przygotuj nagranie do zaznaczania”, aby pobrać plik do przewijania.".into());
         } else if !can_seek {
             lines.push("Uruchom odtwarzanie, aby ustawić granice fragmentu.".into());
+        }
+        if audio.clip.as_ref().is_some_and(|clip| clip.edit_version.is_some()) {
+            lines.push("Po ustawieniu I i O możesz wyciąć fragment przez Ctrl+X. Potwierdź wycięcie lub naciśnij Escape, aby pozostawić plik.".into());
         }
         lines.push("Przycisk Fragment otwiera polecenia fragmentu. Dostępne czynności są też bezpośrednio w palecie odtwarzacza.".into());
         lines.push("Ctrl+F1 – włącz lub wyłącz objaśnianie skrótów fragmentu.".into());
@@ -1660,6 +1750,39 @@ mod tests {
         assert_eq!(text_preview_help(Some(&unassigned)), button_only);
     }
 
+
+    #[test]
+    #[ignore = "requires FFmpeg and FFprobe"]
+    fn audio_cut_shortcut_menu_help_and_dispatch_share_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fragment.wav");
+        fs::write(&path, b"fixture").unwrap();
+        let (sender, _commands) = std::sync::mpsc::channel();
+        let mut audio = AudioSession::new(1, MediaPreviewSource::Local {
+            path: path.clone(), name: "Próba".into(),
+        }, sender, None, true, None);
+        let key = KeyChord::new(b'X'.into(), Modifiers::CONTROL);
+        let action = ClipCommand::from_chord(key).unwrap();
+        assert!(action == ClipCommand::Cut);
+        assert!(action.caption().starts_with("Ctrl+X – Wytnij fragment"));
+        assert!(audio_conversion_overlaps(key,true));
+        assert!(!audio.available_clip_commands(true).any(|c| c==action));
+        let clip = audio.clip.as_mut().unwrap();
+        clip.mark(ClipPoint::Start,50).unwrap();
+        clip.mark(ClipPoint::End,500).unwrap();
+        assert!(audio.available_clip_commands(true).any(|c| c==action));
+        let mut pending = None;
+        let bindings = shortcut_bindings::Bindings::default();
+        for (in_help, repeated) in [(true,false),(false,true),(false,false)] {
+            let mut help = in_help;
+            unsafe { assert!(handle_clip_key(null_mut(), &mut help, &mut pending, &mut audio,
+                b'X'.into(), Modifiers::CONTROL, repeated, &bindings, None, &NvdaController::silent())); }
+            assert_eq!(pending.take()==Some(action), !in_help && !repeated);
+        }
+        audio.clip.as_mut().unwrap().edit_version = None;
+        assert!(!audio.available_clip_commands(true).any(|c| c==action));
+        assert!(audio.available_clip_commands(true).any(|c| c==ClipCommand::Save));
+    }
     #[test]
     fn audio_conversion_help_and_palette_respect_the_fragment_shortcuts() {
         let mut bindings = shortcut_bindings::Bindings::default();

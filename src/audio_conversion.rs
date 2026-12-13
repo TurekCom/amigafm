@@ -244,3 +244,6 @@ fn run(command: &mut Command, canceled: &AtomicBool, mut receive: impl FnMut(&st
         Err(io::Error::other(message))
     }
 }
+
+#[path = "audio_cut.rs"]
+pub(super) mod cut;
