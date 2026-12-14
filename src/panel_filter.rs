@@ -514,6 +514,32 @@ mod tests {
     }
 
     #[test]
+    fn automatic_refresh_preserves_filter_cursor_and_hidden_marks() {
+        let root = PathBuf::from(r"C:\Dokumenty");
+        let mut panel = PanelModel::new("Test", PanelLocation::Filesystem(root.clone()), root, false).unwrap();
+        let view = ViewOptions::default();
+        let mut rows = vec![file("b.txt"), file("c.txt"), file("hidden.wav")];
+        panel.filter.set_query("txt".into());
+        panel.replace_local_rows(rows.clone(), view);
+        panel.selected = 1;
+        panel.marked.extend(["b.txt", "hidden.wav"].map(PathBuf::from));
+        rows.insert(0, file("a.txt"));
+        assert_eq!(panel.replace_local_rows(rows.clone(), view), (0, 0, 1));
+        assert_eq!(panel.selected_entry().unwrap().name, "b.txt");
+        assert_eq!(panel.marked.len(), 2);
+        rows[1].size_bytes = Some(42);
+        let (start, end, _) = panel.replace_local_rows(rows.clone(), view);
+        assert_eq!(start, end);
+        assert_eq!(panel.selected_entry().unwrap().size_bytes, Some(42));
+        rows.remove(1);
+        panel.replace_local_rows(rows, view);
+        assert_eq!(panel.selected_entry().unwrap().name, "c.txt");
+        assert_eq!(panel.marked, HashSet::from([PathBuf::from("hidden.wav")]));
+        assert_eq!(panel.filter.query, "txt");
+        assert_eq!(panel.visible_entries().count(), 2);
+    }
+
+    #[test]
     fn native_panel_and_filter_keep_separate_accessibility_labels() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, GetWindow, GetWindowTextLengthW};
 

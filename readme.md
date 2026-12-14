@@ -190,6 +190,7 @@ Systemowe „Otwórz za pomocą” i udostępnianie korzystają z pulpitu, któr
 - Przy konflikcie nazwy w folderze dostępnym przez Windows wybierz „Zachowaj obie wersje”, aby dodać numer do nazwy zapisywanej pozycji, np. `Plan (2).md`. To domyślny wybór po naciśnięciu Entera na opisie konfliktu.
 - `Ctrl+N` lub `F7` – utwórz nowy katalog.
 - `Ctrl+R` lub `F12` – odśwież aktywny panel.
+- Foldery lokalne odświeżają się też automatycznie po zmianach w innych programach. Filtr i zaznaczenia pozostają aktywne. Gdy plik pod kursorem zniknie, fokus przechodzi do sąsiedniej pozycji. Aby wyłączyć tę funkcję, naciśnij `Ctrl+przecinek` i na karcie „Operacje plikowe” odznacz „Automatycznie odświeżaj lokalne foldery po zmianach w innych programach”. Funkcja nie odświeża serwerów, archiwów ani wyników wyszukiwania.
 - `Ctrl+F1` – włącz lub wyłącz tryb pomocy klawiaturowej. Klawisze w trybie pomocy zapowiadają działanie. Escape wyłącza tryb.
 - `F1` – pokaż listę dostępnych skrótów. Możesz filtrować listę po nazwie działania lub kombinacji klawiszy.
 - `F11` – sprawdź dostępność aktualizacji Amiga FM. Instalator automatycznie wymienia również dołączone FFmpeg, FFprobe i Pandoc. Amiga preferuje te kopie. Instalacje systemowe pozostają bez zmian.

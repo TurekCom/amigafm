@@ -1,0 +1,328 @@
+use super::*;
+use windows_sys::Win32::{
+    Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Storage::FileSystem::{
+        FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FindCloseChangeNotification,
+        FindFirstChangeNotificationW, FindNextChangeNotification,
+    },
+    System::Threading::WaitForSingleObject,
+    UI::{
+        Input::KeyboardAndMouse::IsWindowEnabled,
+        WindowsAndMessaging::{
+            LB_DELETESTRING, LB_GETCARETINDEX, LB_GETTOPINDEX, LB_INSERTSTRING, WM_SETREDRAW,
+        },
+    },
+};
+
+pub(super) struct Watch<'a> {
+    path: &'a Path,
+    handle: HANDLE,
+}
+
+impl Drop for Watch<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            FindCloseChangeNotification(self.handle);
+        }
+    }
+}
+
+impl<'a> Watch<'a> {
+    pub(super) fn open(path: &'a Path) -> Option<Self> {
+        if is_unc_path(path) || !file_details::is_local_volume(path) {
+            return None;
+        }
+        let flags = FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_ATTRIBUTES
+            | FILE_NOTIFY_CHANGE_SIZE
+            | FILE_NOTIFY_CHANGE_LAST_WRITE;
+        let handle = unsafe { FindFirstChangeNotificationW(path_wide(path).as_ptr(), 0, flags) };
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        Some(Self { path, handle })
+    }
+
+    // Keep the original loader alive. Its cancellation token and generation also
+    // guard rescan results when the user has already navigated somewhere else.
+    pub(super) fn run(
+        self,
+        cancel: &AtomicBool,
+        owner: HWND,
+        show_hidden: bool,
+        sort: PanelSort,
+        mut dirty: bool,
+        mut publish: impl FnMut(Vec<PanelEntry>) -> bool,
+    ) {
+        while !cancel.load(Ordering::Relaxed) {
+            match unsafe { WaitForSingleObject(self.handle, 350) } {
+                WAIT_OBJECT_0 => {
+                    if unsafe { FindNextChangeNotification(self.handle) } == 0 {
+                        break;
+                    }
+                    dirty = true;
+                }
+                WAIT_TIMEOUT
+                    if dirty && (owner.is_null() || unsafe { IsWindowEnabled(owner) } != 0) =>
+                {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(mut rows) = read_filesystem_entries(self.path, show_hidden, cancel)
+                    else {
+                        // Do not replace a usable listing or open an error dialog in the background.
+                        dirty = false;
+                        continue;
+                    };
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    sort.apply(&mut rows);
+                    if !publish(rows) {
+                        break;
+                    }
+                    dirty = false;
+                }
+                WAIT_TIMEOUT => {}
+                _ => break,
+            }
+        }
+    }
+}
+
+fn same_label(a: &PanelEntry, b: &PanelEntry, options: ViewOptions) -> bool {
+    a.path == b.path
+        && a.kind == b.kind
+        && a.name == b.name
+        && a.link_target.is_some() == b.link_target.is_some()
+        && (!options.show_size || a.size_bytes == b.size_bytes)
+        && (!options.show_type || a.type_label == b.type_label)
+        && (!options.show_created || a.created_label == b.created_label)
+        && (!options.show_modified || a.modified_label == b.modified_label)
+}
+
+impl PanelModel {
+    // Return the changed middle of the visible list, leaving unchanged rows in
+    // the native listbox so that a new file does not reset focus or scroll.
+    pub(super) fn replace_local_rows(
+        &mut self,
+        rows: Vec<PanelEntry>,
+        options: ViewOptions,
+    ) -> (usize, usize, usize) {
+        let old_rows: Vec<_> = self.filter.indices(self.entries.len()).collect();
+        let old_row = self
+            .filter
+            .row_index(self.selected, self.entries.len())
+            .unwrap_or(0);
+        let mut entries = Self::base_entries(&self.location);
+        entries.extend(rows);
+        let old = std::mem::replace(&mut self.entries, entries);
+        self.filter.rebuild(&self.entries);
+        let new_len = self.filter.len(self.entries.len());
+        let entry_at = |row| {
+            self.filter
+                .entry_index(row, self.entries.len())
+                .map(|i| &self.entries[i])
+        };
+        let same = |a: usize, b| same_label(&old[old_rows[a]], entry_at(b).unwrap(), options);
+        let common = old_rows.len().min(new_len);
+        let start = (0..common).take_while(|&i| same(i, i)).count();
+        let tail = (0..common - start)
+            .take_while(|&i| same(old_rows.len() - 1 - i, new_len - 1 - i))
+            .count();
+
+        let original = old.get(self.selected);
+        self.selected = original
+            .and_then(|selected| {
+                self.filter.indices(self.entries.len()).find(|&index| {
+                    let entry = &self.entries[index];
+                    entry.path == selected.path && entry.kind == selected.kind
+                })
+            })
+            .or_else(|| {
+                self.filter
+                    .entry_index(old_row.min(new_len.saturating_sub(1)), self.entries.len())
+            })
+            .unwrap_or(0);
+        if !self.marked.is_empty() {
+            let present: HashSet<_> = self
+                .entries
+                .iter()
+                .filter_map(PanelEntry::mark_key)
+                .collect();
+            self.marked.retain(|p| present.contains(p));
+        }
+        if start + tail != old_rows.len() || start + tail != new_len {
+            self.range_selection = None;
+            self.name_jump.reset();
+        }
+        (start, old_rows.len() - tail, new_len - tail)
+    }
+}
+
+impl AppState {
+    pub(super) unsafe fn apply_folder_update(
+        &mut self,
+        index: usize,
+        mut entries: Vec<PanelEntry>,
+        sort: PanelSort,
+    ) {
+        let panel = &mut self.panels[index];
+        let options = self.view_options;
+        if !options.auto_refresh_local
+            || panel.loading
+            || panel.is_search_active()
+            || !matches!(panel.location, PanelLocation::Filesystem(_))
+        {
+            return;
+        }
+        if options.sort != sort {
+            options.sort.apply(&mut entries);
+        }
+        let list = panel.list_hwnd;
+        let old_row = panel.filter.row_index(panel.selected, panel.entries.len());
+        let (start, old_end, new_end) = panel.replace_local_rows(entries, options);
+        if start == old_end && start == new_end {
+            return;
+        }
+        let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
+        let selected = panel.filter.row_index(panel.selected, panel.entries.len());
+        SendMessageW(list, WM_SETREDRAW, 0, 0);
+        for row in (start..old_end).rev() {
+            SendMessageW(list, LB_DELETESTRING, row, 0);
+        }
+        for row in start..new_end {
+            let index = panel.filter.entry_index(row, panel.entries.len()).unwrap();
+            let entry = &panel.entries[index];
+            let marked = entry.mark_key().is_some_and(|p| panel.marked.contains(p));
+            let label = wide(&entry.visual_label(marked, options, None));
+            SendMessageW(list, LB_INSERTSTRING, row, label.as_ptr() as LPARAM);
+        }
+        let cursor = selected.unwrap_or(usize::MAX);
+        // Inserting before the selection shifts LB_GETCURSEL but can leave the
+        // keyboard caret (and the accessible focus) at the old row.
+        if SendMessageW(list, LB_GETCURSEL, 0, 0) as usize != cursor
+            || (selected.is_some() && SendMessageW(list, LB_GETCARETINDEX, 0, 0) as usize != cursor)
+        {
+            SendMessageW(list, LB_SETCURSEL, cursor, 0);
+        }
+        if let Some(row) = selected {
+            let offset = old_row.unwrap_or(0).saturating_sub(top);
+            SendMessageW(list, LB_SETTOPINDEX, row.saturating_sub(offset), 0);
+        }
+        SendMessageW(list, WM_SETREDRAW, 1, 0);
+        InvalidateRect(list, null(), 1);
+        if self.active_panel == index && GetFocus() == list {
+            self.update_media_preview_for_focus();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listbox_caret_tracks_selection_when_a_previous_file_appears_and_disappears() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        let root = PathBuf::from(r"C:\Test");
+        let file = |name: &str| PanelEntry {
+            name: name.into(),
+            path: Some(root.join(name)),
+            kind: EntryKind::File,
+            ..PanelEntry::loading()
+        };
+        unsafe {
+            let parent = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                null(),
+                0,
+                0,
+                0,
+                800,
+                600,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!parent.is_null());
+            app.hwnd = parent;
+            app.create_controls().unwrap();
+            let panel = &mut app.panels[0];
+            panel.location = PanelLocation::Filesystem(root.clone());
+            panel.entries = PanelModel::base_entries(&panel.location);
+            panel.entries.extend([file("B"), file("D")]);
+            panel.loading = false;
+            panel.selected = 1;
+            let list = panel.list_hwnd;
+            app.rebuild_panel(0);
+            for (names, expected) in [(vec!["A", "B", "D"], 2), (vec!["B", "D"], 1)] {
+                app.apply_folder_update(
+                    0,
+                    names.into_iter().map(file).collect(),
+                    PanelSort::default(),
+                );
+                assert_eq!(SendMessageW(list, LB_GETCURSEL, 0, 0), expected);
+                assert_eq!(SendMessageW(list, LB_GETCARETINDEX, 0, 0), expected);
+            }
+            DestroyWindow(parent);
+        }
+    }
+
+    #[test]
+    fn watcher_reports_local_add_resize_and_removal_and_can_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.wav");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let root = dir.path().to_owned();
+        let (tx, rx) = mpsc::channel();
+        let task = thread::spawn(move || {
+            let watcher = Watch::open(&root).expect("local folder");
+            tx.send(None).unwrap();
+            watcher.run(
+                &stop,
+                null_mut(),
+                false,
+                PanelSort::default(),
+                false,
+                |entries| tx.send(Some(entries)).is_ok(),
+            );
+        });
+        let next = || {
+            rx.recv_timeout(Duration::from_secs(8))
+                .expect("folder update")
+        };
+        assert!(next().is_none());
+        fs::write(&path, b"abc").unwrap();
+        let rows = next().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].size_bytes, Some(3));
+        fs::write(&path, b"abcdef").unwrap();
+        assert_eq!(next().unwrap()[0].size_bytes, Some(6));
+        fs::remove_file(&path).unwrap();
+        assert!(next().unwrap().is_empty());
+        cancel.store(true, Ordering::Relaxed);
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn auto_refresh_defaults_on_and_respects_saved_opt_out() {
+        let old: ViewOptions = serde_json::from_str("{}").unwrap();
+        assert!(old.auto_refresh_local);
+        let disabled = ViewOptions {
+            auto_refresh_local: false,
+            ..old
+        };
+        let saved = serde_json::to_string(&disabled).unwrap();
+        assert!(
+            !serde_json::from_str::<ViewOptions>(&saved)
+                .unwrap()
+                .auto_refresh_local
+        );
+    }
+}

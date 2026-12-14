@@ -34,6 +34,7 @@ mod nvda;
 mod operation_tests;
 mod panel_commands;
 mod panel_filter;
+mod panel_watch;
 mod quick_filters;
 mod panel_navigation;
 mod partition_browser;
@@ -424,6 +425,7 @@ struct ViewOptions {
     show_created: bool,
     show_modified: bool,
     show_hidden: bool,
+    auto_refresh_local: bool,
     omit_application_folders_from_recent: bool,
     announce_panel_switches: bool,
     speak_mark_changes: bool,
@@ -452,6 +454,7 @@ impl Default for ViewOptions {
             show_created: false,
             show_modified: false,
             show_hidden: false,
+            auto_refresh_local: true,
             omit_application_folders_from_recent: true,
             announce_panel_switches: true,
             speak_mark_changes: true,
@@ -3254,6 +3257,7 @@ impl ProgressDialogOptions {
 }
 
 struct PanelLoadMessage {
+    automatic: bool,
     search_report: Option<wide_search::SearchReport>,
     panel_index: usize,
     generation: u64,
@@ -5031,11 +5035,17 @@ impl AppState {
         };
         let resources = matches!(location, PanelLocation::NetworkResources)
             .then(|| self.settings.network_resources.clone());
-        let ViewOptions { sort, show_hidden, .. } = self.view_options;
+        let ViewOptions { sort, show_hidden, auto_refresh_local, .. } = self.view_options;
         let sender = self.panel_load_sender.clone();
         let hwnd = self.hwnd as usize;
         thread::spawn(move || {
             let sortable = location.can_sort();
+            // Subscribe before reading so changes during the initial scan are not lost.
+            let watch = match &location {
+                PanelLocation::Filesystem(path) if auto_refresh_local && search.is_none() =>
+                    panel_watch::Watch::open(path),
+                _ => None,
+            };
             let mut partition_status = None;
             let mut search_report = None;
             let result = if let Some(mut rows) = cached {
@@ -5069,10 +5079,11 @@ impl AppState {
                     }
                 }
             };
-            let mut send = |entries, first_chunk, last_chunk, error| {
+            let mut send = |entries, first_chunk, last_chunk, error, automatic| {
                 !cancel.load(Ordering::Relaxed)
                     && sender
                         .send(PanelLoadMessage {
+                            automatic,
                             search_report: search_report.take(),
                             panel_index,
                             generation,
@@ -5099,14 +5110,21 @@ impl AppState {
                     loop {
                         let chunk = iter.by_ref().take(PANEL_LOAD_CHUNK_SIZE).collect();
                         let last = iter.len() == 0;
-                        if !send(chunk, first, last, None) || last {
+                        if !send(chunk, first, last, None, false) {
+                            return;
+                        }
+                        if last {
                             break;
                         }
                         first = false;
                     }
+                    if let Some(watch) = watch {
+                        watch.run(&cancel, hwnd as HWND, show_hidden, sort, reuse_entries,
+                            |rows| send(rows, true, true, None, true));
+                    }
                 }
                 Err(error) => {
-                    send(Vec::new(), true, true, Some(error));
+                    send(Vec::new(), true, true, Some(error), false);
                 }
                 _ => {}
             }
@@ -5116,6 +5134,10 @@ impl AppState {
     unsafe fn process_panel_load_messages(&mut self) {
         if let Ok(message) = self.panel_load_receiver.try_recv() {
             if self.panels[message.panel_index].load_generation != message.generation {
+                return;
+            }
+            if message.automatic {
+                self.apply_folder_update(message.panel_index, message.entries, message.sort);
                 return;
             }
 

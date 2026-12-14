@@ -55,7 +55,7 @@ const EXCLUSIONS_HINT: &str = "Wpisz jedną pełną ścieżkę w każdym wierszu
 const GENERAL_OPTION_COUNT: usize = 11;
 const AUDIO_OPTIONS_START: usize = 20;
 const FILE_OPTIONS_START: usize = 23;
-const CHECK_OPTIONS: [&str; 25] = [
+const CHECK_OPTIONS: [&str; 26] = [
     "Podawaj rozmiar pliku",
     "Podawaj typ pliku",
     "Podawaj datę utworzenia",
@@ -81,6 +81,7 @@ const CHECK_OPTIONS: [&str; 25] = [
     media_window::AUDIO_ANNOUNCEMENTS_LABEL,
     "Potwierdzaj przenoszenie plików do Kosza Windows",
     "Potwierdzaj trwałe usuwanie plików",
+    "Automatycznie odświeżaj lokalne foldery po zmianach w innych programach",
 ];
 const PROGRESS_LABEL: &str = "Odczyt procentów pozostałych operacji";
 const PROGRESS_OPTIONS: [(ProgressSpeech, &str); 5] = [
@@ -134,6 +135,7 @@ impl Draft {
             self.view.audio_announcements,
             self.view.confirm_recycle,
             self.view.confirm_permanent_delete,
+            self.view.auto_refresh_local,
         ]
     }
 
@@ -164,6 +166,7 @@ impl Draft {
             audio_announcements,
             confirm_recycle,
             confirm_permanent_delete,
+            auto_refresh_local,
         ] = values;
         self.view.show_size = size;
         self.view.show_type = kind;
@@ -190,6 +193,7 @@ impl Draft {
         self.view.audio_announcements = audio_announcements;
         self.view.confirm_recycle = confirm_recycle;
         self.view.confirm_permanent_delete = confirm_permanent_delete;
+        self.view.auto_refresh_local = auto_refresh_local;
     }
 }
 
@@ -303,7 +307,8 @@ impl AppState {
             page = selected_page;
             let old_view = self.view_options;
             let old_settings = self.settings.clone();
-            let reload_local = old_view.show_hidden != draft.view.show_hidden;
+            let reload_local = old_view.show_hidden != draft.view.show_hidden
+                || old_view.auto_refresh_local != draft.view.auto_refresh_local;
             let changed_view = ViewOptions {
                 announce_panel_switches: draft.view.announce_panel_switches,
                 speak_mark_changes: draft.view.speak_mark_changes,
