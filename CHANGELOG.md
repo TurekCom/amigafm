@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.5.0 - 2026-12-14
+
+- Lokalne foldery odświeżają się po zmianach z innych programów, bez komunikatu o przeładowaniu. Opcję można wyłączyć na karcie „Operacje plikowe”.
+- W odtwarzaczu F3 można wyciąć fragment lokalnego nagrania (I, O, Ctrl+X) z zachowaniem oryginału.
+- Instalator przygotowuje zweryfikowane FFmpeg, FFprobe i Pandoca również dla aktualizacji przez F11.
+- Przy transferze pobranych plików na dysk bez obsługi strumieni NTFS program pyta o zgodę na pominięcie oznaczenia pobrania. Inne dodatkowe strumienie pozostają chronione.
 - Skróty chmur otwierają najpierw dostępne w Eksploratorze opcje przechowywania offline i zwalniania miejsca dla zaznaczenia.
 
 ## 0.4.0 - 2026-12-12
