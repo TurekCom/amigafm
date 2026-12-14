@@ -1,5 +1,7 @@
 param([Parameter(Mandatory)][string]$BinaryPath, [string]$Cache = (Join-Path $BinaryPath 'archives'))
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 function Install-AmigaToolFiles($Repo, $Version, $Package, $Hash, $Directory, $Members) {
     $archive = Join-Path $Cache $Package
