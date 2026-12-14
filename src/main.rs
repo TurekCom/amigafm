@@ -16427,12 +16427,14 @@ unsafe fn show_shell_context_menu(
                 }
             }
             ShellMenuMode::Provider(provider) => {
-                if let Some(submenu) = windows_actions::cloud_shell_submenu(menu, provider, context_menu_ptr) {
-                    windows_actions::track_shell_menu(owner, point, submenu, context_menu_ptr, select_first)
-                } else if provider == cloud_folders::Provider::GoogleDrive
-                    && let Some(popup) = windows_actions::google_provider_commands(menu)
-                {
+                let submenu = windows_actions::cloud_shell_submenu(menu, provider, context_menu_ptr);
+                let google = if submenu.is_none() && provider == cloud_folders::Provider::GoogleDrive {
+                    windows_actions::google_provider_commands(menu)
+                } else { None };
+                if let Some(popup) = google.or_else(|| windows_actions::storage_commands(menu, provider, submenu)) {
                     windows_actions::track_shell_menu(owner, point, popup.menu, context_menu_ptr, select_first)
+                } else if let Some(submenu) = submenu {
+                    windows_actions::track_shell_menu(owner, point, submenu, context_menu_ptr, select_first)
                 } else {
                     windows_actions::track_shell_menu(owner, point, menu, context_menu_ptr, select_first)
                 }

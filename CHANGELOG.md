@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Skróty chmur otwierają najpierw dostępne w Eksploratorze opcje przechowywania offline i zwalniania miejsca dla zaznaczenia.
+
 ## 0.4.0 - 2026-12-12
 
 - Wyniki wyszukiwania pojawiają się w aktywnym panelu. Można objąć wyszukiwaniem podfoldery, ponownie otworzyć parametry przez Ctrl+F i wrócić przez Escape. Działają zaznaczanie, kopiowanie, przenoszenie, usuwanie i odsłuch Shift+F3.

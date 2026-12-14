@@ -284,8 +284,21 @@ impl Snapshot {
                 return candidates.next().is_none().then_some(provider);
             }
         }
-        None
+        // A runtime mount can differ from DriveFS's preferred letter. Use the
+        // Explorer registration only for context commands, never transfer targets.
+        let letter = char::from(b'A' + drive_index(path)?);
+        let key = format!(r"Software\Classes\Applications\Explorer.exe\Drives\{letter}\DefaultIcon");
+        let icon = registry_text(HKEY_CURRENT_USER, &key, "")?;
+        google_drive_icon(icon.to_str()?).then_some(Provider::GoogleDrive)
     }
+}
+
+fn google_drive_icon(icon: &str) -> bool {
+    let path = icon.split(',').next().unwrap_or_default().trim().trim_matches('"');
+    let path = Path::new(path);
+    path.is_absolute()
+        && path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("GoogleDriveFS.exe"))
+        && path.components().any(|part| part.as_os_str().eq_ignore_ascii_case("Drive File Stream"))
 }
 
 fn google_mounts(preferences: &str) -> Vec<PathBuf> {
@@ -383,6 +396,22 @@ mod tests {
         assert_eq!(folders[0].path, Path::new(r"D:\OneDrive – Żółkiew"));
         assert_eq!(folders[1].path, Path::new(r"D:\OneDrive – Firma"));
         assert!(!snapshot.available(Provider::ICloudDrive));
+    }
+
+    #[test]
+    fn cloud_explorer_drive_registration_is_provider_specific() {
+        assert!(google_drive_icon(r"C:\Program Files\Google\Drive File Stream\134.0\GoogleDriveFS.exe"));
+        assert!(!google_drive_icon(r"C:\Other\GoogleDriveFS.exe"));
+        assert!(!google_drive_icon(r"C:\Google\Drive File Stream\old-GoogleDriveFS.exe"));
+    }
+
+    #[test]
+    #[ignore = "requires active Google Drive mounts specified by the tester"]
+    fn cloud_live_google_menus() {
+        let snapshot = Snapshot::discover(&AssignedFolders::default());
+        for drive in std::env::var("AMIGA_TEST_DRIVES").unwrap().split(';') {
+            assert_eq!(snapshot.registered_provider(Path::new(drive)), Some(Provider::GoogleDrive));
+        }
     }
 
     #[test]
