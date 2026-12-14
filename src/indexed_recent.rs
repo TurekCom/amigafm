@@ -1,3 +1,5 @@
+#[path="indexed_cloud.rs"]
+mod cloud;
 use super::command_picker::{self, Entry, Mode, Target};
 use super::file_results::{ResultCommand, ResultMutation, ResultPosition, ResultView};
 use super::panel_navigation::windows_folder;
@@ -7,7 +9,7 @@ use super::*;
 use std::{path::{Component, Prefix}, sync::atomic::AtomicUsize};
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
 
-pub(super) const TITLE: &str = "Ostatnie pliki z indeksu Windows";
+pub(super) const TITLE: &str = "Ostatnie pliki z indeksu Windows i chmur";
 pub(super) const RESULTS_READY: u32 = WM_APP + 14;
 pub(super) const LOADING: &str = "Wczytywanie ostatnich plików…";
 const LIMIT: usize = 200;
@@ -150,6 +152,7 @@ impl IndexedFile {
 struct Scope {
     show_hidden: bool,
     omit_work_files: bool,
+    cloud_roots: Vec<PathBuf>,
     excluded_folders: Vec<PathBuf>,
 }
 
@@ -242,7 +245,7 @@ impl Scope {
         let mut seen = HashSet::new();
         excluded_folders = excluded_folders.iter().filter_map(|path| exclusion_path(path))
             .filter(|path| seen.insert(folder_key(path))).collect();
-        Self { show_hidden: options.show_hidden, omit_work_files: options.omit_application_folders_from_recent, excluded_folders }
+        Self { show_hidden: options.show_hidden, omit_work_files: options.omit_application_folders_from_recent, cloud_roots: Vec::new(), excluded_folders }
     }
 
     fn where_clause(&self) -> String {
@@ -449,7 +452,7 @@ impl Snapshot {
         let scope = self.scope.clone();
         let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         thread::Builder::new().spawn(move || {
-            let result = query_index(&scope, &worker_cancel);
+            let result = cloud::query(&scope, &worker_cancel);
             if !worker_cancel.load(Ordering::Relaxed) && sender.send(result).is_ok() {
                 unsafe { PostMessageW(window as HWND, RESULTS_READY, id, 0) };
             }
@@ -550,8 +553,23 @@ fn query_index(scope: &Scope, canceled: &AtomicBool) -> io::Result<Vec<IndexedFi
 }
 
 impl AppState {
+    fn recent_scope(&self, panel: usize) -> Scope {
+        let mut scope = Scope::for_options(self.view_options, &self.settings.excluded_recent_folders);
+        let mut roots = self.cloud_folders.recent_roots();
+        if let Some(current) = self.panels[panel].current_dir_owned() {
+            let path = folder_key(&current);
+            if roots.iter().any(|root| path.starts_with(&(folder_key(root) + "/"))) {
+                roots.insert(0, current);
+            }
+        }
+        let mut seen = HashSet::new();
+        roots.retain(|root| seen.insert(folder_key(root)));
+        scope.cloud_roots = roots;
+        scope
+    }
+
     pub(super) unsafe fn show_changed_files(&mut self, panel: usize) {
-        self.indexed_recent.set_scope(Scope::for_options(self.view_options, &self.settings.excluded_recent_folders));
+        self.indexed_recent.set_scope(self.recent_scope(panel));
         self.indexed_recent.view = ResultView::default();
         self.indexed_recent.mutations.clear();
         let mut refresh = true;
@@ -613,7 +631,7 @@ impl AppState {
                 }
                 Some(Target::IndexedExclusions) => {
                     self.show_recent_file_preferences();
-                    let scope = Scope::for_options(self.view_options, &self.settings.excluded_recent_folders);
+                    let scope = self.recent_scope(panel);
                     let changed = self.indexed_recent.set_scope(scope);
                     refresh |= changed;
                     preferred = Some(position.focused.filter(|_| !changed)
@@ -621,7 +639,7 @@ impl AppState {
                 }
                 Some(Target::IndexedScope) => {
                     show_info_prompt(self.hwnd, "Zakres indeksu Windows", vec![
-                        "Lista obejmuje pliki z miejsc indeksowanych przez Windows.".to_owned(),
+                        "Lista łączy wyniki indeksu Windows i dostępnych folderów chmur. W dużej chmurze otwórz wybrany folder w panelu i ponownie naciśnij Ctrl+Shift+H.".to_owned(),
                         "Kolejność wynika z dat utworzenia i modyfikacji plików.".to_owned(),
                         if self.view_options.omit_application_folders_from_recent {
                             "Foldery systemu i aplikacji są pomijane. Zmienisz to w Ustawieniach na karcie Ogólne."
@@ -870,6 +888,7 @@ mod tests {
         let scope = Scope {
             show_hidden: true,
             omit_work_files: true,
+            cloud_roots: Vec::new(),
             excluded_folders: vec![PathBuf::from(r"D:\Dane O'Brien\AppData")],
         };
         assert_eq!(scope.where_clause(), "SCOPE='file:' AND System.Kind <> 'folder' AND NOT SCOPE='file:D:/Dane O''Brien/AppData'");

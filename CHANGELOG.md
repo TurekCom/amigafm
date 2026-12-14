@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Ctrl+Shift+H uzupełnia wyniki Windows o dostępne foldery Google Drive, iCloud Drive, OneDrive i Dropbox, także spoza indeksu.
+
 - Ctrl+Shift+H domyślnie pomija także katalogi robocze Codexa, .venv i pamięci podręczne narzędzi programistycznych.
 
 ## 0.5.0 - 2026-12-14

@@ -267,6 +267,18 @@ impl Snapshot {
         }
     }
 
+    pub(super) fn recent_roots(&self) -> Vec<PathBuf> {
+        self.0.iter().flat_map(|(provider, folders)| {
+            folders.iter().filter_map(move |folder| {
+                let mount = folder.path.parent().is_none();
+                if mount && (!folder.registered || *provider != Provider::GoogleDrive) {
+                    return None;
+                }
+                Some(folder.path.clone())
+            })
+        }).collect()
+    }
+
     fn folders(&self, provider: Provider) -> &[Folder] {
         self.0.get(&provider).map_or(&[], Vec::as_slice)
     }
