@@ -3385,6 +3385,7 @@ struct ProgressReporter {
 
 #[derive(Clone)]
 enum ProgressEvent {
+    DownloadMark { destination: PathBuf, answer: Sender<bool> },
     Measured(Vec<String>, Option<u8>),
     Update(Vec<String>),
     Conflict {
@@ -13534,6 +13535,30 @@ unsafe extern "system" fn progress_dialog_proc(
                             set_progress_text(state.info_hwnd, &state.lines, state.current_line);
                         }
                     }
+                    ProgressEvent::DownloadMark { destination, answer } => {
+                        let hidden = state.options.defer_open && IsWindowVisible(hwnd) == 0;
+                        if hidden {
+                            KillTimer(hwnd, PROGRESS_SHOW_TIMER);
+                        }
+                        let nvda = app_state_mut(state.owner).map(|app| &app.nvda);
+                        let accepted = show_choice_prompt(hwnd, "Oznaczenie pobrania z Internetu",
+                            vec![
+                                format!("Plik docelowy: {}", destination.display()),
+                                "Dysk docelowy nie zapisze oznaczenia pobrania z Internetu. Windows może nie ostrzec przed otwarciem pliku.".into(),
+                                "Treść pliku pozostanie taka sama. Po przeniesieniu nie będzie można cofnąć tej operacji w programie. Kontynuować?".into(),
+                            ],
+                            vec![
+                                DialogButton { id: ID_DIALOG_CANCEL, label: "&Anuluj", is_default: true },
+                                DialogButton { id: ID_DIALOG_YES, label: "&Kontynuuj bez oznaczenia", is_default: false },
+                            ], nvda) == ID_DIALOG_YES;
+                        let _ = answer.send(accepted);
+                        if !hidden {
+                            SetFocus(state.action_hwnd);
+                        } else if accepted && SetTimer(hwnd, PROGRESS_SHOW_TIMER, PROGRESS_OPEN_DELAY_MS, None) == 0 {
+                            ShowWindow(hwnd, SW_SHOW);
+                            SetFocus(state.action_hwnd);
+                        }
+                    }
                     ProgressEvent::Conflict { destination, can_keep_both, backup } => {
                         if let Some(choice) = state.conflict_policy.and_then(|policy| policy.for_conflict(can_keep_both, backup)) {
                             let _ = state.conflict_response_sender.send(choice);
@@ -15131,6 +15156,23 @@ impl ProgressReporter {
 
     fn is_canceled(&self) -> bool {
         self.cancel_flag.load(Ordering::Relaxed)
+    }
+
+    fn confirm_download_mark_loss(&self, destination: &Path) -> bool {
+        let (answer, replies) = mpsc::channel();
+        if self.sender.send(ProgressEvent::DownloadMark { destination: destination.to_owned(), answer }).is_err()
+            || unsafe { PostMessageW(self.notify_hwnd, WM_PROGRESS_EVENT, 0, 0) } == 0
+        {
+            return false;
+        }
+        while !self.is_canceled() {
+            match replies.recv_timeout(Duration::from_millis(100)) {
+                Ok(accepted) => return accepted && !self.is_canceled(),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        false
     }
 
     fn ask_conflict(&mut self, destination: &Path, can_keep_both: bool) -> io::Result<ConflictChoice> {
@@ -21916,6 +21958,7 @@ unsafe fn move_item(
     let before = transfer_io::MoveSourceSnapshot::capture(None, source)?;
     let previous_numbered_copies = progress.numbered_copies.len();
     let track_copy = origin.is_some() && before.can_copy_for_undo()
+        && !(before.has_streams() && destination.parent().is_some_and(transfer_io::lacks_streams))
         && destination.parent().is_some_and(file_undo::is_local_folder);
     let mode = if track_copy { transfer_io::LocalCopyMode::TrackNew } else { transfer_io::LocalCopyMode::Ask };
     let (copied, publication) = transfer_io::stage_local_item_with_mode(destination, progress, mode, |temporary, progress| {
@@ -21973,6 +22016,10 @@ unsafe fn copy_file_with_progress(
     let mut input = fs::File::open(source)?;
     let source_before = input.metadata()?;
     let streams = ntfs_streams::Snapshot::capture(&input)?;
+    let omit_mark = streams.requires_consent(streams.has_streams() && temporary.parent().is_some_and(transfer_io::lacks_streams))?;
+    if omit_mark && !progress.confirm_download_mark_loss(destination) {
+        return Ok(OperationResult::Canceled);
+    }
     let mut output = fs::OpenOptions::new().write(true).create_new(true).open(temporary)?;
     let mut buffer = vec![0u8; 4 * 1024 * 1024];
     let mut copied = 0u64;
@@ -22005,9 +22052,33 @@ unsafe fn copy_file_with_progress(
         return Err(io::Error::other("Plik źródłowy zmienił się podczas kopiowania"));
     }
     output.sync_all()?;
-    match streams.copy_to(source, &input, temporary, Some(&progress.cancel_flag)) {
-        Err(error) if is_canceled_io_error(&error) && progress.is_canceled() => return Ok(OperationResult::Canceled),
-        result => result?,
+    if omit_mark {
+        use std::io::Seek;
+        drop(output);
+        input.rewind()?;
+        let mut staged = fs::File::open(temporary)?;
+        let mut check = vec![0; buffer.len()];
+        if staged.metadata()?.len() != copied {
+            return Err(io::Error::other("Nie zgadza się rozmiar kopii pliku."));
+        }
+        while copied > 0 {
+            if progress.is_canceled() {
+                return Ok(OperationResult::Canceled);
+            }
+            let n = copied.min(buffer.len() as u64) as usize;
+            input.read_exact(&mut buffer[..n])?;
+            staged.read_exact(&mut check[..n])?;
+            if buffer[..n] != check[..n] {
+                return Err(io::Error::other("Treść kopii różni się od oryginału."));
+            }
+            copied -= n as u64;
+        }
+        streams.verify_source(&input)?;
+    } else {
+        match streams.copy_to(source, &input, temporary, Some(&progress.cancel_flag)) {
+            Err(error) if is_canceled_io_error(&error) && progress.is_canceled() => return Ok(OperationResult::Canceled),
+            result => result?,
+        }
     }
 
     progress.add_counts(
