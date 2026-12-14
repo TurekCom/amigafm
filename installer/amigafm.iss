@@ -57,6 +57,10 @@ Name: "ext4driver"; Description: "Zainstaluj bezpłatny Ext4Windows z WinFsp. Pa
 Source: "{#MyBinaryDir}\amiga_fm.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyBinaryDir}\nvdaControllerClient.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyBinaryDir}\bass*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#MyBinaryDir}\tools\ffmpeg\ffmpeg.exe"; DestDir: "{app}\tools\ffmpeg"; Flags: ignoreversion
+Source: "{#MyBinaryDir}\tools\ffmpeg\ffprobe.exe"; DestDir: "{app}\tools\ffmpeg"; Flags: ignoreversion
+Source: "{#MyBinaryDir}\tools\ffmpeg\LICENSE"; DestDir: "{app}\tools\ffmpeg"; Flags: ignoreversion
+Source: "{#MyBinaryDir}\tools\ffmpeg\README.txt"; DestDir: "{app}\tools\ffmpeg"; Flags: ignoreversion
 Source: "{#MyBinaryDir}\tools\pandoc\pandoc.exe"; DestDir: "{app}\tools\pandoc"; Flags: ignoreversion
 Source: "{#MyBinaryDir}\tools\pandoc\COPYING.rtf"; DestDir: "{app}\tools\pandoc"; Flags: ignoreversion
 Source: "{#MyBinaryDir}\tools\pandoc\COPYRIGHT.txt"; DestDir: "{app}\tools\pandoc"; Flags: ignoreversion

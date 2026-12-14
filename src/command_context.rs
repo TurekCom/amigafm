@@ -260,7 +260,7 @@ impl AppState {
             }
             PanelAction::WindowsOpenWith => "Otwórz systemowy dialog Otwórz za pomocą",
             PanelAction::CheckUpdate => {
-                "Sprawdź, czy jest dostępna nowsza wersja Amiga FM. Escape anuluje pobieranie. Alt+U sprawdza pakiet i uruchamia instalator po zapisaniu kopii ustawień. Podczas synchronizacji WebDAV możesz ponowić próbę po zakończeniu zapisu"
+                "Sprawdź aktualizację Amiga FM wraz z FFmpeg, FFprobe i Pandoc. Escape anuluje pobieranie. Alt+U sprawdza pakiet i uruchamia instalator po zapisaniu kopii ustawień. Podczas synchronizacji WebDAV możesz ponowić próbę po zakończeniu zapisu"
             }
             PanelAction::Preferences => "Otwórz ustawienia Amiga FM. Ctrl+Tab przechodzi między kartami, między innymi Skróty klawiszowe, Dostępność, Audio i Operacje plikowe. Alt+Z zapisuje ustawienia",
             PanelAction::SystemContextMenu => "Otwórz klasyczne menu kontekstowe Windows. Zmień nazwę otwiera pole edycji dla jednej pozycji",
@@ -2497,7 +2497,7 @@ mod tests {
                 Modifiers::NONE,
                 "F11",
                 "Sprawdź aktualizację Amiga FM",
-                "Sprawdź, czy jest dostępna nowsza wersja Amiga FM. Escape anuluje pobieranie. Alt+U sprawdza pakiet i uruchamia instalator po zapisaniu kopii ustawień. Podczas synchronizacji WebDAV możesz ponowić próbę po zakończeniu zapisu",
+                "Sprawdź aktualizację Amiga FM wraz z FFmpeg, FFprobe i Pandoc. Escape anuluje pobieranie. Alt+U sprawdza pakiet i uruchamia instalator po zapisaniu kopii ustawień. Podczas synchronizacji WebDAV możesz ponowić próbę po zakończeniu zapisu",
             ),
             (
                 &panel_commands::PREFERENCES,

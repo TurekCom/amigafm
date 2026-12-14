@@ -33,7 +33,7 @@ Po otwarciu menu poleceń chmury lub łączy NVDA odczytuje pierwszą dostępną
 - `Ctrl+Shift+strzałka w lewo` – odczytaj dostępne daty modyfikacji i utworzenia. Aby słyszeć datę wraz z każdą nazwą, w menu Widok włącz „Pokaż datę modyfikacji” lub „Pokaż datę utworzenia”.
 - `Strzałka w lewo` na folderze dostępnym dla Windows – oblicz liczbę plików i podfolderów oraz łączny rozmiar. Obliczenie odbywa się w tle i ukryte pozycje uwzględnia zgodnie z ustawieniem widoku.
 - `Alt+Shift+K` – konwertuj zaznaczone pliki albo plik pod kursorem. Dostępne są TXT na HTML, HTML na TXT lub Markdown, Markdown na HTML lub TXT oraz DOCX i EPUB na HTML. Możesz zapisać obok źródeł lub w folderze drugiego panelu.
-- Nagrania WAV, MP3, OGG, FLAC, M4A, M4B, AAC, Opus, OGA, AIFF, AIFC, WMA, MPEG Audio (MP1, MP2, MPA i MPGA), Matroska Audio (MKA), ALAC, CAF, APE, WavPack (WV), AC-3, E-AC-3, AMR, AU i DSF można konwertować do WAV, MP3, Ogg Vorbis lub FLAC. Z plików MP4, MOV, MKV, WebM, TS, M2TS, MPE, MPEG i MPG można zapisać pierwszą ścieżkę dźwiękową. W obsługiwanych plikach Amiga sprawdza format nagrania na podstawie zawartości. Wymaga to FFmpeg i FFprobe w tym samym folderze dostępnym w ścieżce systemowej Windows. Format wybiera się w panelu, na liście wyników albo w odtwarzaczu F3. Przy dłuższej konwersji strzałki odczytują postęp na żądanie. Escape anuluje operację.
+- Nagrania WAV, MP3, OGG, FLAC, M4A, M4B, AAC, Opus, OGA, AIFF, AIFC, WMA, MPEG Audio (MP1, MP2, MPA i MPGA), Matroska Audio (MKA), ALAC, CAF, APE, WavPack (WV), AC-3, E-AC-3, AMR, AU i DSF można konwertować do WAV, MP3, Ogg Vorbis lub FLAC. Z plików MP4, MOV, MKV, WebM, TS, M2TS, MPE, MPEG i MPG można zapisać pierwszą ścieżkę dźwiękową. W obsługiwanych plikach Amiga sprawdza format nagrania na podstawie zawartości. Instalator dostarcza FFmpeg i FFprobe. Format wybiera się w panelu, na liście wyników albo w odtwarzaczu F3. Przy dłuższej konwersji strzałki odczytują postęp na żądanie. Escape anuluje operację.
 - Przy wyborze playlisty M3U, M3U8 lub PLS konwerter prosi o wskazanie pliku z nagraniem.
 - W oknie konwersji strzałki zmieniają format lub miejsce zapisu. F4 rozwija pole. Enter na rozwiniętej liście zachowuje wskazaną pozycję, a Escape przywraca poprzednią. Po zwinięciu pola Enter uruchamia konwersję, a Escape zamyka okno.
 - W odtwarzaczu F3 możesz zapisać osobną kopię fragmentu nagrania z folderu Windows, archiwum lub serwera, jeśli odtwarzacz może się po nim przemieszczać. `I` i `O` ustawiają granice, `Shift+I` i `Shift+O` prowadzą do nich, a `Ctrl+S` otwiera wybór formatu i zapis. `Ctrl+Shift+K` otwiera paletę odtwarzacza z odtwarzaniem, przewijaniem, konwersją i dostępnymi czynnościami fragmentu. Samo menu fragmentu otwiera przycisk „Fragment…”. Dla strumienia o znanym rozmiarze wybierz „Przygotuj nagranie do zaznaczania”. `Ctrl+F1` objaśnia skróty fragmentu, a `F1` otwiera pomoc odtwarzacza.
@@ -89,7 +89,7 @@ Po otwarciu menu poleceń chmury lub łączy NVDA odczytuje pierwszą dostępną
 - Do podglądu multimediów dołączone są 64-bitowe biblioteki `bass.dll` i pluginy `bass*.dll` w katalogu `x64`; build kopiuje je obok `amiga_fm.exe`.
 - Jeśli BASS albo pluginy BASS nie obsłużą danego pliku video, program spróbuje bezokiennie użyć `ffplay.exe` albo `mpv.exe` z `PATH`.
 
-Instalator zawiera aplikację, `nvdaControllerClient.dll`, dostępne biblioteki `bass*.dll` i Pandoc 3.14 w katalogu `tools\pandoc`. 7-Zip nie jest dołączony do instalatora.
+Instalator zawiera aplikację, `nvdaControllerClient.dll`, dostępne biblioteki `bass*.dll` oraz FFmpeg i FFprobe 9.1 w folderze tools/ffmpeg i Pandoc 3.14 w katalogu `tools\pandoc`. 7-Zip nie jest dołączony do instalatora.
 
 ### Partycje bez litery i systemy uniksowe
 
@@ -191,7 +191,7 @@ Systemowe „Otwórz za pomocą” i udostępnianie korzystają z pulpitu, któr
 - `Ctrl+R` lub `F12` – odśwież aktywny panel.
 - `Ctrl+F1` – włącz lub wyłącz tryb pomocy klawiaturowej. Klawisze w trybie pomocy zapowiadają działanie. Escape wyłącza tryb.
 - `F1` – pokaż listę dostępnych skrótów. Możesz filtrować listę po nazwie działania lub kombinacji klawiszy.
-- `F11` – sprawdź dostępność aktualizacji Amiga FM.
+- `F11` – sprawdź dostępność aktualizacji Amiga FM. Instalator automatycznie wymienia również dołączone FFmpeg, FFprobe i Pandoc. Amiga preferuje te kopie. Instalacje systemowe pozostają bez zmian.
 - `Ctrl+przecinek` – otwórz Ustawienia. Na karcie „Skróty klawiszowe” można zmienić przypisania.
 - `Ctrl+Shift+K` – otwórz paletę poleceń. Wpisz nazwę, skrót lub fragment opisu i przejdź strzałką w dół na listę. Enter lub Alt+W wykonuje polecenie. Alt+S wraca do szukania, a Escape zamyka paletę.
 - `Ctrl+K` – filtruj nazwy na wczytanej liście aktywnego panelu. Enter lub strzałka w dół wraca do wyników. Escape anuluje edycję i przywraca poprzedni filtr.
@@ -510,7 +510,7 @@ Wynik znajduje się w `target\release\amiga_fm.exe`. Skrypt budowania przygotowu
 
 ## Budowanie instalatora
 
-Wymagany jest Inno Setup 6. Przed zbudowaniem instalatora pobierz [Pandoc 3.14 dla Windows x64](https://github.com/jgm/pandoc/releases/download/3.14/pandoc-3.14-windows-x86_64.zip) (SHA-256 archiwum: `0144b96e8c7b023fd382ec5ef5bdc475e873f1019d6fa72502492df2c9a94a3b`). Umieść `pandoc.exe`, `COPYING.rtf` i `COPYRIGHT.txt` z archiwum bezpośrednio w `target\release\tools\pandoc`. Skrypt sprawdza sumę SHA-256 programu Pandoc przed pakowaniem.
+Wymagany jest Inno Setup 6. Skrypt budowania uruchamia scripts/prepare-tools.ps1. Pobiera wybrane wydania FFmpeg z FFprobe oraz Pandoca i sprawdza SHA-256 archiwów przed rozpakowaniem. Przy budowaniu bez sieci umieść oba archiwa wskazane w skrypcie w target/release/archives. Zmiana wersji narzędzi wymaga aktualizacji nazw pakietów, sum i dokumentacji przed wydaniem Amigi.
 
 ```powershell
 .\scripts\build-release.ps1
@@ -519,6 +519,8 @@ Wymagany jest Inno Setup 6. Przed zbudowaniem instalatora pobierz [Pandoc 3.14 d
 Instalator i manifest `AmigaFM-update.json` powstaną w `installer\output`. Oficjalne wydanie o tagu `v<wersja>` powinno zawierać oba pliki. Aktualizator korzysta z kanału zwykłego.
 
 ## Licencje i zależności
+
+FFmpeg i FFprobe 9.1 działają jako osobne programy. [Wydanie Gyan](https://github.com/GyanD/codexffmpeg/releases/tag/9.1), [źródła FFmpeg](https://github.com/FFmpeg/FFmpeg/commit/74e4393595). Pliki LICENSE i README.txt w tools/ffmpeg zawierają licencję GPL v3 i konfigurację kompilacji.
 
 Pandoc 3.14 jest osobnym programem (GPL 2 lub nowsza z wyjątkami opisanymi w `tools\pandoc\COPYRIGHT.txt`). [Kod źródłowy Pandoca 3.14](https://github.com/jgm/pandoc/archive/refs/tags/3.14.tar.gz). Tekst licencji: `tools\pandoc\COPYING.rtf`.
 
