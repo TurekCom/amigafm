@@ -33,14 +33,15 @@ pub(super) enum Command {
     Mark(Point),
     Jump(Point),
     Save,
+    Cut,
     Clear,
 }
 
 impl Command {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Prepare,
         Self::Mark(Point::Start), Self::Mark(Point::End),
-        Self::Jump(Point::Start), Self::Jump(Point::End), Self::Save, Self::Clear,
+        Self::Jump(Point::Start), Self::Jump(Point::End), Self::Save, Self::Cut, Self::Clear,
     ];
 
     pub fn label(self) -> &'static str {
@@ -51,6 +52,7 @@ impl Command {
             Self::Jump(Point::Start) => "Przejdź do początku fragmentu",
             Self::Jump(Point::End) => "Przejdź do końca fragmentu",
             Self::Save => "Zapisz fragment audio…",
+            Self::Cut => "Wytnij fragment z nagrania i zachowaj oryginał…",
             Self::Clear => "Wyczyść granice fragmentu",
         }
     }
@@ -62,6 +64,7 @@ impl Command {
             Self::Mark(Point::End) => KeyChord::new(b'O'.into(), Modifiers::NONE),
             Self::Jump(Point::Start) => KeyChord::new(b'I'.into(), Modifiers::SHIFT),
             Self::Jump(Point::End) => KeyChord::new(b'O'.into(), Modifiers::SHIFT),
+            Self::Cut => KeyChord::new(b'X'.into(), Modifiers::CONTROL),
             Self::Save => KeyChord::new(b'S'.into(), Modifiers::CONTROL),
         })
     }
@@ -81,7 +84,9 @@ impl Command {
             Self::Mark(_) | Self::Jump(_) if can_prepare => Some("Wybierz „Przygotuj nagranie do zaznaczania” w menu Fragment."),
             Self::Mark(_) | Self::Jump(_) if !can_seek => Some("Uruchom odtwarzanie, aby ustawiać granice fragmentu i do nich przechodzić."),
             Self::Jump(point) if clip.position(point).is_none() => Some(point.missing()),
-            Self::Save => clip.range().err(),
+            Self::Cut if clip.edit_version.is_none() =>
+                Some("Wycinanie wymaga obsługiwanego pliku lokalnego oraz FFmpeg i FFprobe."),
+            Self::Save | Self::Cut => clip.range().err(),
             Self::Clear if clip.start.is_none() && clip.end.is_none() => Some("Fragment nie ma ustawionych granic."),
             _ => None,
         }
@@ -93,6 +98,7 @@ pub(super) struct Selection {
     start: Option<u64>,
     end: Option<u64>,
     file: PlaybackFile,
+    pub(super) edit_version: Option<transfer_io::LocalPathState>,
 }
 
 pub(super) type PlaybackFile = Arc<Mutex<Option<Arc<WorkingFile>>>>;
