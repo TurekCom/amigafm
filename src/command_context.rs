@@ -237,7 +237,7 @@ impl AppState {
             PanelAction::FilePreview if matches!(&self.panels[panel_index].location, PanelLocation::Archive(_)) => {
                 "Otwórz tekst, PDF, inny dokument lub odtwarzacz dla pliku z archiwum. F1 pokazuje klawisze podglądu. Escape przerywa oczekiwanie lub zamyka podgląd"
             }
-            PanelAction::FilePreview => "Otwórz tekst, PDF, inny dokument, książkę EPUB albo odtwarzacz. F1 pokazuje klawisze podglądu. W odtwarzaczu Ctrl+Shift+M przełącza komunikaty. Escape przerywa oczekiwanie lub zamyka podgląd",
+            PanelAction::FilePreview => "Otwórz tekst, PDF, inny dokument, książkę EPUB albo odtwarzacz. F1 pokazuje klawisze podglądu. W odtwarzaczu Ctrl+Shift+M przełącza komunikaty. NVDA+End odczytuje stan. W ustawieniach audio można osobno włączyć pamięć miejsca w nagraniach i tekstach. Escape przerywa oczekiwanie lub zamyka podgląd",
             PanelAction::EditFile if working_copy(file_apps::Purpose::Editor) => "Otwórz kopię roboczą WebDAV w przypisanym edytorze. Zapis wraca na serwer po sprawdzeniu wersji. Przy konflikcie kopia pozostaje dostępna w menu Plik",
             PanelAction::EditFile if archive => "Zapisz osobną kopię pliku z archiwum pod wybraną ścieżką i otwórz ją w edytorze",
             PanelAction::EditFile if remote.is_some() => "Zapisz kopię pliku z serwera pod wybraną ścieżką i otwórz ją w edytorze. Zmiany zapisują się w lokalnym pliku",

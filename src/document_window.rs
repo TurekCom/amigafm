@@ -92,6 +92,7 @@ impl DocumentFind {
 }
 
 struct View<'a> {
+    scroll: u64,
     document: Document,
     nvda: &'a NvdaController,
     bindings: &'a Bindings,
@@ -128,6 +129,7 @@ pub(super) unsafe fn show(
     mut convert: Option<&mut dyn FnMut(HWND)>,
     from_pdf_preview: bool,
     open_pdf_text: bool,
+    offset: Option<&mut u64>,
 ) -> Result<(), String> {
     let _apartment = ComApartment::new().map_err(|error| error.to_string())?;
     let old_focus = GetFocus();
@@ -135,6 +137,7 @@ pub(super) unsafe fn show(
     let read_pdf = open_pdf_text && document.pdf.is_some();
     let can_convert = convert.is_some();
     let mut view = View {
+        scroll: offset.as_deref().copied().unwrap_or_default(),
         document,
         nvda,
         bindings,
@@ -255,6 +258,23 @@ pub(super) unsafe fn show(
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+    if view.ready && let Some(offset) = offset && let Some(browser) = &view.browser
+        && let Ok(web) = browser.0.CoreWebView2() {
+        let saved = Rc::new(Cell::new(*offset));
+        let result = saved.clone();
+        let _ = webview2_com::ExecuteScriptCompletedHandler::wait_for_async_operation(
+            Box::new(move |handler| {
+                web.ExecuteScript(PCWSTR(wide("Math.max(0,Math.round(window.scrollY))").as_ptr()), &handler)?;
+                Ok(())
+            }),
+            Box::new(move |status, value| {
+                status?;
+                if let Ok(y) = value.parse::<u64>() { result.set(y); }
+                Ok(())
+            }),
+        );
+        *offset = saved.get();
+    }
     open.set(false);
     drop(view.browser.take());
     EnableWindow(owner, 1);
@@ -343,7 +363,7 @@ unsafe fn read_pdf_view(
         SetFocus(previous_focus);
     }
     let error = match result {
-        Ok(Some(Ok(document))) => match show(window, &preview_title, document, nvda, bindings, convert, true, false) {
+        Ok(Some(Ok(document))) => match show(window, &preview_title, document, nvda, bindings, convert, true, false, None) {
             Ok(()) => return,
             Err(error) => error,
         },
@@ -804,6 +824,11 @@ unsafe extern "system" fn window_proc(
                     view.show_unavailable();
                 } else {
                     view.ready = true;
+                    if view.scroll > 0 && let Some(browser) = &view.browser
+                        && let Ok(web) = browser.0.CoreWebView2() {
+                        let script = format!("window.scrollTo(0,{})", view.scroll);
+                        let _ = web.ExecuteScript(PCWSTR(wide(&script).as_ptr()), None);
+                    }
                     if !view.toggle.is_null() {
                         EnableWindow(view.toggle, 1);
                     }

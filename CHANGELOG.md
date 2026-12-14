@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- F3 – krótsze komunikaty czasu, pasek stanu audio dla NVDA, artykuły w EPUB i opcjonalne zapamiętywanie miejsca w lokalnych tekstach i książkach.
+
 ## 0.5.0 - 2026-12-14
 
 - Lokalne foldery odświeżają się po zmianach z innych programów, bez komunikatu o przeładowaniu. Opcję można wyłączyć na karcie „Operacje plikowe”.

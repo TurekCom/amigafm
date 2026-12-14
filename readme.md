@@ -535,3 +535,13 @@ Obsługa archiwów korzysta z zewnętrznego programu 7-Zip dostępnego w systemi
 Wbudowana obsługa partycji korzysta z bibliotek [inodex](https://docs.rs/inodex/0.1.5/inodex/), [ext4-view](https://docs.rs/ext4-view/1.0.0/ext4_view/) i [rust-fs-ext4](https://docs.rs/rust-fs-ext4/0.8.0/fs_ext4/). Informacje licencyjne: `LICENSE-inodex.txt`.
 
 Podgląd multimediów korzysta z biblioteki BASS ładowanej dynamicznie w czasie działania programu. Dla formatów video niedostępnych w BASS może zostać użyty zewnętrzny `ffplay` albo `mpv`.
+
+## F3 i odczyt przez NVDA
+
+- Ctrl+Shift+E – czas od początku.
+- Ctrl+Shift+R – czas do końca.
+- Ctrl+Shift+T – całkowity czas.
+- NVDA+End – stan i czas w oknie audio. Długość i przepływność pojawiają się, gdy zwróci je silnik audio.
+- Ustawienia, Dostępność, Odczytuj dodatkowe komunikaty o wykonanych operacjach – dodaje nazwy do wartości czasu. Domyślnie wystarczy sama wartość, np. „1:30”.
+- Ustawienia, Audio – dwa niezależne przełączniki pamięci miejsca. Oba są domyślnie wyłączone. Pierwszy dotyczy lokalnych nagrań. Drugi dotyczy lokalnych tekstów i książek. Po zamknięciu podglądu zapisywana jest pozycja kursora tekstu albo wysokość przewinięcia dokumentu. Zmiana układu strony może zmienić widoczny fragment. Nie jest zapisywany wirtualny kursor NVDA.
+- EPUB – nawigacja czytnikiem po artykułach i nagłówkach. Gdy w części książki brakuje nagłówka, podgląd dodaje nazwę „Rozdział” i numer. Enter na odsyłaczu wewnętrznym nadal prowadzi do celu.

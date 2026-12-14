@@ -54,8 +54,8 @@ const EXCLUSIONS_HINT: &str = "Wpisz jedną pełną ścieżkę w każdym wierszu
 
 const GENERAL_OPTION_COUNT: usize = 11;
 const AUDIO_OPTIONS_START: usize = 20;
-const FILE_OPTIONS_START: usize = 23;
-const CHECK_OPTIONS: [&str; 26] = [
+const FILE_OPTIONS_START: usize = 24;
+const CHECK_OPTIONS: [&str; 27] = [
     "Podawaj rozmiar pliku",
     "Podawaj typ pliku",
     "Podawaj datę utworzenia",
@@ -78,6 +78,7 @@ const CHECK_OPTIONS: [&str; 26] = [
     "Otwieraj tekst PDF automatycznie po naciśnięciu F3",
     "Rozpoczynaj odtwarzanie po naciśnięciu F3",
     "Zapamiętuj miejsce odtwarzania lokalnych plików",
+    "Zapamiętuj miejsce w lokalnych tekstach i książkach pod F3",
     media_window::AUDIO_ANNOUNCEMENTS_LABEL,
     "Potwierdzaj przenoszenie plików do Kosza Windows",
     "Potwierdzaj trwałe usuwanie plików",
@@ -132,6 +133,7 @@ impl Draft {
             self.view.open_pdf_text_in_preview,
             self.view.audio_autoplay,
             self.view.audio_resume,
+            self.view.text_resume,
             self.view.audio_announcements,
             self.view.confirm_recycle,
             self.view.confirm_permanent_delete,
@@ -163,6 +165,7 @@ impl Draft {
             open_pdf_text_in_preview,
             audio_autoplay,
             audio_resume,
+            text_resume,
             audio_announcements,
             confirm_recycle,
             confirm_permanent_delete,
@@ -190,6 +193,7 @@ impl Draft {
         self.view.open_pdf_text_in_preview = open_pdf_text_in_preview;
         self.view.audio_autoplay = audio_autoplay;
         self.view.audio_resume = audio_resume;
+        self.view.text_resume = text_resume;
         self.view.audio_announcements = audio_announcements;
         self.view.confirm_recycle = confirm_recycle;
         self.view.confirm_permanent_delete = confirm_permanent_delete;
@@ -323,6 +327,7 @@ impl AppState {
                 open_pdf_text_in_preview: draft.view.open_pdf_text_in_preview,
                 audio_autoplay: draft.view.audio_autoplay,
                 audio_resume: draft.view.audio_resume,
+                text_resume: draft.view.text_resume,
                 audio_announcements: draft.view.audio_announcements,
                 confirm_recycle: draft.view.confirm_recycle,
                 confirm_permanent_delete: draft.view.confirm_permanent_delete,
