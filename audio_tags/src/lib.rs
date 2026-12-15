@@ -19,7 +19,7 @@ use std::{
 use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
 pub const NAME: &str = "Edytuj tagi…";
 pub const KEY: &str = "Ctrl+E";
-pub const HELP:&str="Zmień tytuł, wykonawcę i album. Delete czyści zaznaczony tekst. Enter zapisuje, Escape anuluje. Przed zapisem program sprawdza dźwięk i zachowuje oryginał obok pliku.";
+pub const HELP:&str="Zmień tytuł, wykonawcę i album. Delete czyści zaznaczony tekst. Enter zapisuje, Escape anuluje. Przed zapisem program sprawdza zgodność dźwięku.";
 pub type Fields = [String; 3];
 type R<T> = Result<T, &'static str>;
 const READ: &str = "Nie można odczytać tego pliku. Sprawdź dostęp i pobierz plik z chmury na dysk.";
@@ -225,9 +225,6 @@ fn save(doc: &Document, values: Fields, clear: bool) -> R<Fields> {
         ".tagi-{id}.{}",
         p.extension().unwrap().to_string_lossy()
     ));
-    let mut name = p.file_name().ok_or(READ)?.to_os_string();
-    name.push(format!(".{id}.bak"));
-    let backup = p.with_file_name(name);
     let mut source = OpenOptions::new()
         .read(true)
         .share_mode(1 | 4)
@@ -255,7 +252,7 @@ fn save(doc: &Document, values: Fields, clear: bool) -> R<Fields> {
         .open(&tmp)
         .and_then(|f| f.sync_all())
         .map_err(|_| WRITE)?;
-    if check(p)? != doc.stamp || hash(p)? != original || !matches!(backup.try_exists(), Ok(false)) {
+    if check(p)? != doc.stamp || hash(p)? != original {
         return Err(CHANGED);
     }
     drop(source);
@@ -263,16 +260,13 @@ fn save(doc: &Document, values: Fields, clear: bool) -> R<Fields> {
         ReplaceFileW(
             wide(p.as_os_str()).as_ptr(),
             wide(tmp.as_os_str()).as_ptr(),
-            wide(backup.as_os_str()).as_ptr(),
+            null(),
             0,
             null(),
             null(),
         )
     } == 0
     {
-        if !p.exists() && backup.exists() {
-            let _ = fs::rename(&backup, p);
-        }
         return Err(WRITE);
     }
     drop(guard);
@@ -414,11 +408,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
                         SetDlgItemTextW(h, 10 + i as i32, w(s).as_ptr());
                     }
                     (*ptr).doc = Some(doc);
-                    SetDlgItemTextW(
-                        h,
-                        20,
-                        w("Przy zapisie zachowam oryginał obok pliku jako kopię .bak.").as_ptr(),
-                    );
+                    SetDlgItemTextW(h, 20, w("").as_ptr());
                     busy(h, false);
                 }
                 Reply::Saved(Ok(values)) => {
@@ -449,7 +439,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
         return 0;
     }
     let clear = wp as u16 == 3;
-    if clear&&MessageBoxW(h,w("Usunąć wszystkie tagi, w tym okładkę i pozostałe opisy? Oryginał zostanie zachowany obok pliku jako kopia .bak.").as_ptr(),w("Usuń wszystkie tagi").as_ptr(),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES{return 1}
+    if clear
+        && MessageBoxW(
+            h,
+            w("Usunąć wszystkie tagi, w tym okładkę i pozostałe opisy?").as_ptr(),
+            w("Usuń wszystkie tagi").as_ptr(),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+        ) != IDYES
+    {
+        return 1;
+    }
     let Some(doc) = (*ptr).doc.take() else {
         return 1;
     };
@@ -546,7 +545,6 @@ mod tests {
         for ext in ["mp3", "flac"] {
             let p = sample(ext);
             let audio = digest(&p).unwrap();
-            let orig = hash(&p).unwrap();
             let doc = Document::open(p.clone()).unwrap();
             assert_eq!(doc.values, ["Próba", "Muzyk", "Płyta"]);
             let vals = ["Żółta łódź".to_string(), "".into(), "ABC".into()];
@@ -555,13 +553,12 @@ mod tests {
             assert_eq!(fields(&f), vals);
             assert_eq!(f.primary_tag().unwrap().genre().unwrap(), "Jazz");
             assert_eq!(digest(&p).unwrap(), audio);
-            assert!(fs::read_dir(p.parent().unwrap())
-                .unwrap()
-                .any(|e| hash(&e.unwrap().path()).unwrap() == orig));
+            assert_eq!(fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
             assert!(save(&doc, vals, true).is_err());
             let doc = Document::open(p.clone()).unwrap();
             assert_eq!(save(&doc, Fields::default(), true), Ok(Fields::default()));
             assert_eq!(fields(&parse(&p).unwrap()), Fields::default());
+            assert_eq!(fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
             assert_eq!(digest(&p).unwrap(), audio);
         }
     }

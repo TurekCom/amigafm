@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- W F3 na lokalnych MP3 i FLAC działa edytor tagów pod Ctrl+E, z przyciskiem, pomocą i paletą. Tytuł, wykonawca i album, osobne usuwanie wszystkich tagów po potwierdzeniu, sprawdzanie zgodności zakodowanego dźwięku i kopia oryginału.
+- W F3 na lokalnych MP3 i FLAC działa edytor tagów pod Ctrl+E, z przyciskiem, pomocą i paletą. Tytuł, wykonawca i album, osobne usuwanie wszystkich tagów po potwierdzeniu, sprawdzanie zgodności zakodowanego dźwięku bez pozostawiania kopii.
 
 ## 0.5.0 - 2026-12-14
 

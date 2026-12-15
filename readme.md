@@ -539,6 +539,6 @@ Podgląd multimediów korzysta z biblioteki BASS ładowanej dynamicznie w czasie
 ## Edycja tagów w podglądzie F3
 
 Na zwykłym lokalnym pliku MP3 lub FLAC naciśnij F3, a następnie Ctrl+E. Możesz też wybrać przycisk „Edytuj tagi…” albo tę samą pozycję z palety odtwarzacza. F1 opisuje polecenie, a Ctrl+F1 włącza pomoc skrótów. Przy własnym przypisaniu Ctrl+E do palety lub konwersji użyj przycisku.
-Po otwarciu zaznaczony jest tytuł. Tab przechodzi przez pola Wykonawca i Album oraz przyciski. Delete usuwa zaznaczony tekst. Enter w polu zapisuje, Escape anuluje. Po zapisie usłyszysz „Zapisano tagi. Zachowano oryginał.”. Fokus wraca do podglądu F3.
-Przycisk „Usuń wszystkie tagi…” usuwa także pozostałe opisy i okładkę po potwierdzeniu. Domyślna odpowiedź to Nie. Oryginał pozostaje obok nagrania z numerem i końcówką .bak. Aby go przywrócić, skopiuj go pod nową nazwą z rozszerzeniem .mp3 albo .flac. Każdy zapis wymaga miejsca na dodatkową kopię.
+Po otwarciu zaznaczony jest tytuł. Tab przechodzi przez pola Wykonawca i Album oraz przyciski. Delete usuwa zaznaczony tekst. Enter w polu zapisuje, Escape anuluje. Po zapisie usłyszysz „Zapisano tagi.”. Fokus wraca do podglądu F3.
+Przycisk „Usuń wszystkie tagi…” usuwa także pozostałe opisy i okładkę po potwierdzeniu. Domyślna odpowiedź to Nie. Zmiany są trwałe. Program sprawdza zakodowany dźwięk przed zastąpieniem pliku i nie pozostawia kopii zapasowej.
 Jeśli odtwarzacz blokuje zapis, zatrzymaj odtwarzanie przed ponowną edycją. Przy pliku z chmury, archiwum lub udziału sieciowego użyj zwykłej kopii lokalnej. Edycja zmienia plik, z którego mogą też korzystać inne programy. Nazwa pliku pozostaje bez zmian.

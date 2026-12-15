@@ -1127,7 +1127,7 @@ unsafe fn show(
                 && let Contents::Audio(audio)=&mut view.contents {
                 audio.edited=true;
                 if let Some(clip)=&mut audio.clip {clip.edit_version=audio_conversion::cut::source_version(&path);}
-                nvda.speak("Zapisano tagi. Zachowano oryginał.");
+                nvda.speak("Zapisano tagi.");
             }
         }
         if std::mem::take(&mut view.convert) && let Some(convert) = convert.as_mut() {
