@@ -23,6 +23,14 @@ const TEXT_FIELD: u16 = 3707;
 const SHORTCUTS: u16 = 3708;
 const AUDIO_ANNOUNCEMENTS: u16 = 3709;
 const CONVERT_PREVIEW: u16 = 3740;
+const TAGS:u16=3750;
+const TAG_CHORD:KeyChord=KeyChord::new(b'E' as u16,Modifiers::CONTROL);
+fn tag_shortcut(bindings:&shortcut_bindings::Bindings)->&'static str{
+ match bindings.action_for_key(b'E' as u16,Modifiers::CONTROL){
+ Some(PanelAction::CommandPalette|PanelAction::ConvertDocument)=>"",
+ _=>audio_tags::KEY
+ }
+}
 const CLIP_MENU: u16 = 3741;
 const CLIP_START_POSITION: u32 = WM_APP + 41;
 const CLIP_END_POSITION: u32 = WM_APP + 42;
@@ -293,6 +301,11 @@ pub(super) struct AudioSession {
 }
 
 impl AudioSession {
+    fn tag_path(&self)->Option<&Path>{
+        if let MediaPreviewSource::Local{path,..}=&self.source
+          && self.clip.is_some() && audio_tags::supported(path) { Some(path.as_path()) } else {None}
+    }
+
     fn new(id: u64, source: MediaPreviewSource, sender: Sender<MediaPreviewCommand>, resume_at: Option<u64>,
         clips_supported: bool, clip_folder: Option<PathBuf>) -> Self
     {
@@ -712,6 +725,7 @@ struct View<'a> {
     previous_status: PlaybackStatus,
     restore_play_focus: bool,
     clip_menu: bool,
+    edit_tags: bool,
     clip_help: bool,
     pending_clip: Option<ClipCommand>,
     ended: bool,
@@ -1070,6 +1084,7 @@ unsafe fn show(
         previous_status: PlaybackStatus::Ready,
         restore_play_focus: false,
         clip_menu: false,
+        edit_tags: false,
         clip_help: false,
         pending_clip: None,
         ended: false,
@@ -1105,6 +1120,16 @@ unsafe fn show(
     }
     let mut message: MSG = std::mem::zeroed();
     while !view.ended {
+        if std::mem::take(&mut view.edit_tags) {
+            let path=match &view.contents { Contents::Audio(audio)=>audio.tag_path().map(Path::to_owned), _=>None };
+            if let Some(path)=path
+                && audio_tags::edit(hwnd,path.clone()).is_some()
+                && let Contents::Audio(audio)=&mut view.contents {
+                audio.edited=true;
+                if let Some(clip)=&mut audio.clip {clip.edit_version=audio_conversion::cut::source_version(&path);}
+                nvda.speak("Zapisano tagi. Zachowano oryginał.");
+            }
+        }
         if std::mem::take(&mut view.convert) && let Some(convert) = convert.as_mut() {
             let focus = GetFocus();
             convert(hwnd);
@@ -1159,6 +1184,12 @@ unsafe fn show(
                 continue;
             }
             if let Contents::Audio(audio) = &mut view.contents {
+                if audio.tag_path().is_some() && KeyChord::new(key,modifiers)==TAG_CHORD && !tag_shortcut(bindings).is_empty() {
+                    if message.lParam & (1 << 30)==0 {
+                        if view.clip_help {view.nvda.speak(audio_tags::HELP);}else{view.edit_tags=true;}
+                    }
+                    continue;
+                }
                 if audio.clip.is_some()
                     && handle_clip_key(hwnd, &mut view.clip_help, &mut view.pending_clip,
                         audio, key, modifiers, message.lParam & (1 << 30) != 0, bindings, view.conversion, view.nvda)
@@ -1333,6 +1364,7 @@ unsafe fn show_audio_palette(hwnd: HWND, view: &mut View<'_>) {
     if let Some(bindings) = view.conversion {
         add(Button(CONVERT_PREVIEW), "Konwertuj nagranie…", &audio_conversion_keys(bindings, audio.clip.is_some()));
     }
+    if audio.tag_path().is_some(){add(Button(TAGS),audio_tags::NAME,tag_shortcut(view.bindings));}
     add(Button(SHORTCUTS), "Pomoc odtwarzacza", "F1");
     let entries: Vec<_> = actions.iter().map(|(entry, _)| entry.clone()).collect();
     match command_picker::show_palette_in_mode(hwnd, Mode::AudioActions, &entries, view.nvda, |_| None) {
@@ -1450,6 +1482,10 @@ unsafe fn show_audio_help(
     conversion: Option<&shortcut_bindings::Bindings>,
 ) {
     let mut lines = shortcut_help(&audio.snapshot());
+    if audio.tag_path().is_some(){
+        let key=tag_shortcut(bindings);
+        lines.push(format!("{} – {} {}",if key.is_empty(){"Przycisk"}else{key},audio_tags::NAME,audio_tags::HELP));
+    }
     if audio.clip.is_some() {
         let can_seek = audio.snapshot().can_seek;
         lines.extend(audio.available_clip_commands(can_seek)
@@ -1561,6 +1597,7 @@ unsafe extern "system" fn window_proc(
                         BACK => audio.control(Transport::Seek(-10)),
                         FORWARD => audio.control(Transport::Seek(10)),
                         POSITION => view.nvda.speak(&audio.snapshot().text()),
+                        TAGS if audio.tag_path().is_some() => {view.edit_tags=true;return 0;}
                         CLIP_MENU if audio.clip.is_some() => {
                             view.clip_menu = true;
                             return 0;
@@ -1659,6 +1696,7 @@ unsafe fn create_controls(hwnd: HWND, view: &mut View<'_>) -> bool {
             view.controls.push(view.announcements_check);
             if audio.clip.is_some() {
                 view.controls.push(button("Fragment…", CLIP_MENU, [12, 190, 155, 32]));
+                if audio.tag_path().is_some(){view.controls.push(button(audio_tags::NAME,TAGS,[175,190,160,32]));}
             }
             view.controls.push(button("Zamknij", CLOSE, [546, 151, 110, 32]));
             update_audio(view);
@@ -1727,6 +1765,27 @@ unsafe fn update_audio(view: &mut View<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_editor_uses_only_local_music_and_respects_custom_bindings() {
+        let path = std::env::temp_dir().join("test.mp3");
+        let (sender, _commands) = std::sync::mpsc::channel();
+        let mut audio = AudioSession::new(1, MediaPreviewSource::Local {
+            path: path.clone(), name: "Próba".into(),
+        }, sender, None, true, None);
+        let mut bindings = shortcut_bindings::Bindings::default();
+        assert_eq!(tag_shortcut(&bindings), audio_tags::KEY);
+        assert_eq!(TAG_CHORD.label().as_deref(), Some(audio_tags::KEY));
+        assert_eq!(audio.tag_path(), Some(path.as_path()));
+        bindings.replace(PanelAction::CommandPalette, vec![TAG_CHORD]);
+        assert_eq!(tag_shortcut(&bindings), "");
+        audio.source = MediaPreviewSource::Local { path: path.with_extension("wav"), name: "Próba".into() };
+        assert!(audio.tag_path().is_none());
+        audio.source = MediaPreviewSource::Local { path: path.with_extension("flac"), name: "Próba".into() };
+        assert!(audio.tag_path().is_some());
+        audio.clip = None;
+        assert!(audio.tag_path().is_none());
+    }
 
     #[test]
     fn text_preview_help_offers_conversion_only_with_a_working_binding() {

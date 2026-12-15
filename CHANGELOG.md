@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- W F3 na lokalnych MP3 i FLAC działa edytor tagów pod Ctrl+E, z przyciskiem, pomocą i paletą. Tytuł, wykonawca i album, osobne usuwanie wszystkich tagów po potwierdzeniu, sprawdzanie zgodności zakodowanego dźwięku i kopia oryginału.
+
 ## 0.5.0 - 2026-12-14
 
 - Lokalne foldery odświeżają się po zmianach z innych programów, bez komunikatu o przeładowaniu. Opcję można wyłączyć na karcie „Operacje plikowe”.
