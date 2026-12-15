@@ -202,6 +202,7 @@ Systemowe „Otwórz za pomocą” i udostępnianie korzystają z pulpitu, któr
 - `Alt+Shift+0` – wyczyść filtr aktywnego panelu. Escape na liście plików pozostawia filtr.
 - `Ctrl+D` – otwórz listę ulubionych plików i folderów.
 - `Ctrl+Shift+D` – dodaj wskazany plik lub folder do ulubionych. Na pozycji już zapisanej usuń jej wpis i zwolnij przypisaną cyfrę. Na liście `Ctrl+D` ten sam skrót usuwa wpis, podobnie jak `Delete`. Pliki i foldery pozostają na dysku.
+- Ctrl+Shift+0 – otwórz ulubione przypisane do zera w górnym rzędzie klawiatury. Na liście plików skrót działa także wtedy, gdy Windows pomija zwykłe zdarzenie zera. Przytrzymanie klawisza nie powtarza polecenia. W pomocy klawiatury usłyszysz opis.
 - `Ctrl+Shift+1` do `Ctrl+Shift+0`, `Ctrl+Shift+minus` i `Ctrl+Shift+równa się` – przejdź do ulubionego przypisanego do jednego z 12 klawiszy w górnym rzędzie. Przy folderze Amiga podaje jego nazwę i wybiera pierwszą właściwą pozycję. W pustym folderze wybiera „Pusty folder”.
 - `Ctrl+Shift+lewy Alt+cyfra` – przypisz wskazany plik lub folder do cyfry od 0 do 9.
 

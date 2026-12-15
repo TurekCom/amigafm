@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod zero_key;
 mod admin_launch;
 mod application_update;
 mod audio_clip;
@@ -10647,10 +10648,14 @@ fn run() -> Result<(), String> {
         let mut pending_menu_key: Option<(u16, usize, PanelAction)> = None;
         let mut help_menu_key = None;
         let mut handled_alt = false;
+        let mut zero_key = zero_key::ZeroKey::default();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
             };
+            if zero_key.filter(hwnd, &mut message) {
+                continue;
+            }
             if message.wParam == WPARAM::from(VK_MENU) {
                 if matches!(message.message, WM_SYSKEYDOWN | WM_KEYDOWN) {
                     handled_alt = false;
