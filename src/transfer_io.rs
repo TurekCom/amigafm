@@ -1,3 +1,5 @@
+mod stage_cleanup;
+
 use std::sync::atomic::AtomicU64;
 
 use std::os::windows::{
@@ -21,6 +23,7 @@ use super::*;
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
 struct LocalStage {
+    identity: Option<LocalPathState>,
     directory: PathBuf,
     retain_previous: bool,
 }
@@ -107,7 +110,10 @@ impl LocalStage {
             ));
             match fs::create_dir(&directory) {
                 Ok(()) => {
+                    let identity = LocalPathState::read(&directory).ok()
+                        .filter(|s| s.is_directory() && s.supports_undo());
                     return Ok(Self {
+                        identity,
                         directory,
                         retain_previous: false,
                     });
@@ -333,7 +339,7 @@ pub(super) fn filename_with_suffix(
 impl Drop for LocalStage {
     fn drop(&mut self) {
         if !self.retain_previous {
-            let _ = fs::remove_dir_all(&self.directory);
+            self.clean_up(false);
         }
     }
 }
@@ -673,7 +679,7 @@ pub(super) fn recycle_unchanged_copy(
         }
     })();
     // This directory may contain a copy that could not be returned. Remove it only when empty.
-    let _ = fs::remove_dir(&stage.directory);
+    stage.clean_up(true);
     result
 }
 
