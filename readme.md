@@ -4,6 +4,8 @@
 
 Operacje grupowe obejmują widoczne zaznaczenie. Kiedy nie ma zaznaczenia, działają na wskazanej pozycji. Jeśli wszystkie zaznaczone pozycje są ukryte przez filtr, najpierw zmień filtr lub usuń zaznaczenie. W pytaniu o dwie lub trzy pozycje sprawdź ich nazwy. Po pełnym wykonaniu operacji grupowej usłyszysz liczbę elementów.
 
+- Shift+Home – zaznacz od bieżącej pozycji do początku widocznej listy.
+- Shift+End – zaznacz od bieżącej pozycji do końca widocznej listy.
 - F5 – kopiuj zaznaczenie do drugiego panelu.
 - F6 – przenieś zaznaczenie do drugiego panelu.
 - Delete – przenieś zaznaczenie do Kosza Windows, jeśli jest dostępny.
@@ -13,6 +15,8 @@ Operacje grupowe obejmują widoczne zaznaczenie. Kiedy nie ma zaznaczenia, dzia�
 - Escape – anuluj pytanie i zachowaj zaznaczenie.
 - F2 – zmień nazwę wskazanej pozycji.
 - F3 – otwórz podgląd wskazanego pliku.
+
+Zaznaczanie do początku i końca znajdziesz także w menu zaznaczania, pomocy i palecie poleceń. Przy zmianie kierunku zakres skraca się do pozycji, od której zaczęto, a następnie rośnie w drugą stronę. Osobno zaznaczone pliki pozostają zaznaczone. W listach ostatnich, odłożonych i zmienionych plików działają te same skróty zaznaczania, a dostępne operacje zależą od listy.
 
 Potwierdzenia zależą od ustawień operacji plikowych. W oknie zarządzania ulubionymi usunięcie wpisu pozostawia plik na dysku. W archiwum usuwanie dotyczy wpisów archiwum.
 

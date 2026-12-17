@@ -307,6 +307,8 @@ const IDM_REVEAL_IN_EXPLORER: u16 = 2128;
 const IDM_CLOUD_LINKS: u16 = 2129;
 const IDM_EXTEND_SELECTION_UP: u16 = 2130;
 const IDM_EXTEND_SELECTION_DOWN: u16 = 2131;
+const IDM_EXTEND_TO_FIRST: u16 = 2132;
+const IDM_EXTEND_TO_LAST: u16 = 2133;
 const IDM_EXPORT_SETTINGS: u16 = 2191;
 const IDM_IMPORT_SETTINGS: u16 = 2192;
 
@@ -2639,6 +2641,7 @@ enum PanelAction {
     Up,
     ToggleMark,
     ExtendSelection(bool),
+    ExtendToEdge(bool),
     ClipboardCopy,
     ClipboardCut,
     ClipboardPaste,
@@ -2818,6 +2821,7 @@ impl PanelAction {
             146..=147 => Some(Self::SelectPage(value == 147)),
             148 => Some(Self::CreateArchive),
             149 => Some(Self::ExtractArchive),
+            150..=151 => Some(Self::ExtendToEdge(value == 151)),
             _ => None,
         }
     }
@@ -2913,6 +2917,7 @@ impl PanelAction {
             Self::SelectPage(forward) => 146 + forward as WPARAM,
             Self::CreateArchive => 148,
             Self::ExtractArchive => 149,
+            Self::ExtendToEdge(last) => 150 + last as WPARAM,
         }
     }
 }
@@ -4608,6 +4613,8 @@ impl AppState {
         append_panel_command(mark_menu, &panel_commands::MARK_ALL, shortcuts);
         append_panel_command(mark_menu, &panel_commands::EXTEND_SELECTION_UP, shortcuts);
         append_panel_command(mark_menu, &panel_commands::EXTEND_SELECTION_DOWN, shortcuts);
+        append_panel_command(mark_menu, &panel_commands::EXTEND_TO_FIRST, shortcuts);
+        append_panel_command(mark_menu, &panel_commands::EXTEND_TO_LAST, shortcuts);
         AppendMenuW(
             mark_menu,
             MF_STRING,
@@ -5440,7 +5447,7 @@ impl AppState {
         if !matches!(action, PanelAction::FavoriteSlot(_))
             && let Some(reason) = self.unavailable_action_message(panel_index, action)
         {
-            if !matches!(action, PanelAction::ExtendSelection(_)) {
+            if !matches!(action, PanelAction::ExtendSelection(_) | PanelAction::ExtendToEdge(_)) {
                 self.notify(reason);
             }
             return;
@@ -5451,6 +5458,7 @@ impl AppState {
             PanelAction::Up => self.go_up(panel_index),
             PanelAction::ToggleMark => self.toggle_mark(panel_index),
             PanelAction::ExtendSelection(forward) => self.extend_panel_selection(panel_index, forward),
+            PanelAction::ExtendToEdge(last) => self.extend_panel_range(panel_index, last, true),
             PanelAction::ClipboardCopy => self.copy_selection_to_clipboard(panel_index, false),
             PanelAction::ClipboardCut => self.copy_selection_to_clipboard(panel_index, true),
             PanelAction::ClipboardPaste => self.paste_clipboard_into_panel(panel_index, false),
@@ -6341,6 +6349,10 @@ impl AppState {
     }
 
     unsafe fn extend_panel_selection(&mut self, panel_index: usize, forward: bool) {
+        self.extend_panel_range(panel_index, forward, false);
+    }
+
+    unsafe fn extend_panel_range(&mut self, panel_index: usize, forward: bool, edge: bool) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             LB_DELETESTRING, LB_GETTOPINDEX, LB_INSERTSTRING,
         };
@@ -6348,22 +6360,36 @@ impl AppState {
         let Some((row, next)) = panel.adjacent_selection_row(forward) else { return; };
         let entries = &panel.entries;
         let entry_at = |row| panel.filter.entry_index(row, entries.len()).and_then(|index| entries.get(index));
-        let changed = range_selection::extend(&mut panel.range_selection, &mut panel.marked, row, next, |row| {
+        let entry_count = entries.len();
+        let next = if !edge { next } else if forward { panel.filter.len(entry_count) - 1 } else { 0 };
+        let changed = range_selection::extend_to(&mut panel.range_selection, &mut panel.marked, row, next, |row| {
             entry_at(row).filter(|entry| entry.is_markable()).and_then(|entry| entry.mark_key().map(PathBuf::as_path))
         });
         let top = SendMessageW(panel.list_hwnd, LB_GETTOPINDEX, 0, 0);
-        for row in changed.into_iter().flatten() {
-            if let Some(entry) = entry_at(row) {
-                let marked = entry.mark_key().is_some_and(|path| panel.marked.contains(path));
-                let label = wide(&entry.visual_label(marked, self.view_options, panel.result_folder(entry, self.view_options)));
-                SendMessageW(panel.list_hwnd, LB_DELETESTRING, row, 0);
-                SendMessageW(panel.list_hwnd, LB_INSERTSTRING, row, label.as_ptr() as LPARAM);
+        if changed.len() > 32 {
+            SendMessageW(panel.list_hwnd, LB_RESETCONTENT, 0, 0);
+            self.append_entries_to_panel(panel_index, 0);
+        } else {
+            for row in changed {
+                if let Some(entry) = entry_at(row) {
+                    let marked = entry.mark_key().is_some_and(|path| panel.marked.contains(path));
+                    let label = wide(&entry.visual_label(marked, self.view_options, panel.result_folder(entry, self.view_options)));
+                    SendMessageW(panel.list_hwnd, LB_DELETESTRING, row, 0);
+                    SendMessageW(panel.list_hwnd, LB_INSERTSTRING, row, label.as_ptr() as LPARAM);
+                }
             }
         }
+        let panel = &mut self.panels[panel_index];
         SendMessageW(panel.list_hwnd, LB_SETTOPINDEX, top as usize, 0);
         SendMessageW(panel.list_hwnd, LB_SETCURSEL, next, 0);
-        panel.selected = panel.filter.entry_index(next, entries.len()).unwrap_or(panel.selected);
+        panel.selected = panel.filter.entry_index(next, entry_count).unwrap_or(panel.selected);
         self.announce_navigation_selection(panel_index);
+        if edge {
+            let count = self.panels[panel_index].visible_entries()
+                .filter(|entry| entry.mark_key().is_some_and(|key| self.panels[panel_index].marked.contains(key)))
+                .count();
+            self.notify_non_interrupting(format!("Zaznaczono. {}", pluralized_elements(count)));
+        }
     }
 
     unsafe fn mark_all(&mut self, panel_index: usize) {
@@ -10829,7 +10855,7 @@ unsafe fn handle_main_panel_shortcut(
         return true;
     }
     let repeatable = matches!(action, PanelAction::SelectFirst | PanelAction::SelectLast | PanelAction::SelectPage(_)
-        | PanelAction::ExtendSelection(_)
+        | PanelAction::ExtendSelection(_) | PanelAction::ExtendToEdge(_)
         | PanelAction::PreviousSameExtension | PanelAction::NextSameExtension | PanelAction::SwitchPanel);
     if repeatable || message.lParam & (1 << 30) == 0 {
         app.handle_panel_action(panel_index, action);

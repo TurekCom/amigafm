@@ -264,9 +264,9 @@ impl Snapshot {
         row: usize,
         next: usize,
         index_at: impl Fn(usize) -> Option<usize>,
-    ) -> [Option<usize>; 2] {
+    ) -> Vec<usize> {
         let files = self.files.as_deref().unwrap_or_default();
-        range_selection::extend(range, &mut self.view.marked, row, next, |row| {
+        range_selection::extend_to(range, &mut self.view.marked, row, next, |row| {
             index_at(row).and_then(|index| files.get(index)).map(|file| file.path.as_path())
         })
     }

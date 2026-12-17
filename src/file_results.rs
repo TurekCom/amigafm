@@ -64,6 +64,7 @@ pub(super) enum ResultCommand {
     MarkVisible,
     ClearVisibleMarks,
     ExtendSelection(bool),
+    ExtendToEdge(bool),
     Rename,
     Undo,
     Preview,
@@ -80,9 +81,10 @@ pub(super) enum ResultCommand {
 }
 
 impl ResultCommand {
-    pub(super) const ALL: [Self; 18] = [
+    pub(super) const ALL: [Self; 20] = [
         Self::ToggleMark, Self::MarkVisible, Self::ClearVisibleMarks,
-        Self::ExtendSelection(false), Self::ExtendSelection(true), Self::Rename,
+        Self::ExtendSelection(false), Self::ExtendSelection(true),
+        Self::ExtendToEdge(false), Self::ExtendToEdge(true), Self::Rename,
         Self::Undo, Self::Preview, Self::Edit,
         Self::CopyFiles, Self::CutFiles, Self::CopyPaths, Self::CopyToFolder, Self::PasteToFolder, Self::ConvertDocuments,
         Self::DeferFiles, Self::ShowDeferredFiles, Self::RemoveDeferred,
@@ -94,6 +96,7 @@ impl ResultCommand {
             Self::MarkVisible => PanelAction::MarkAll,
             Self::ClearVisibleMarks => PanelAction::UnmarkAll,
             Self::ExtendSelection(forward) => PanelAction::ExtendSelection(forward),
+            Self::ExtendToEdge(last) => PanelAction::ExtendToEdge(last),
             Self::Rename => PanelAction::Rename,
             Self::Undo => PanelAction::UndoFileOperation,
             Self::Preview => PanelAction::FilePreview,
@@ -117,6 +120,8 @@ impl ResultCommand {
             Self::ClearVisibleMarks => "Odznacz widoczne pliki",
             Self::ExtendSelection(false) => panel_commands::EXTEND_SELECTION_UP.name,
             Self::ExtendSelection(true) => panel_commands::EXTEND_SELECTION_DOWN.name,
+            Self::ExtendToEdge(false) => panel_commands::EXTEND_TO_FIRST.name,
+            Self::ExtendToEdge(true) => panel_commands::EXTEND_TO_LAST.name,
             Self::Rename => "Zmień nazwę pliku pod kursorem",
             Self::Undo => panel_commands::UNDO_FILE_OPERATION.name,
             Self::Preview => "Otwórz podgląd pliku",
@@ -150,7 +155,7 @@ impl ResultCommand {
         if !self.applies_in(files.mode) {
             return Some("Polecenie jest niedostępne na tej liście");
         }
-        if let Self::ExtendSelection(forward) = self {
+        if let Self::ExtendSelection(forward) | Self::ExtendToEdge(forward) = self {
             return if files.focused.is_none() {
                 Some("Wskaż plik na liście")
             } else if files.selection_step(forward).is_none() {
@@ -194,9 +199,14 @@ impl ResultCommand {
         }
         Ok(match self {
             command if command.is_mark_command() => ResultAction::Mark(files.change_marks(command, marks)),
-            Self::ExtendSelection(forward) => {
+            Self::ExtendSelection(forward) | Self::ExtendToEdge(forward) => {
                 let (row, next) = files.selection_step(forward).unwrap();
-                range_selection::extend(&mut None, marks, row, next, |row| files.visible.get(row).copied());
+                let next = match self {
+                    Self::ExtendToEdge(true) => files.visible.len() - 1,
+                    Self::ExtendToEdge(false) => 0,
+                    _ => next,
+                };
+                range_selection::extend_to(&mut None, marks, row, next, |row| files.visible.get(row).copied());
                 ResultAction::Focus(files.visible[next].to_path_buf())
             }
             Self::Rename => ResultAction::Rename(files.focused.unwrap().to_path_buf()),
@@ -474,6 +484,8 @@ mod tests {
         for (command, key, start, end, label) in [
             (ResultCommand::ExtendSelection(false), 0x26, 2, 0, "Zaznacz zakres w górę"),
             (ResultCommand::ExtendSelection(true), 0x28, 0, 2, "Zaznacz zakres w dół"),
+            (ResultCommand::ExtendToEdge(false), 0x24, 2, 0, "Zaznacz do początku listy"),
+            (ResultCommand::ExtendToEdge(true), 0x23, 0, 2, "Zaznacz do końca listy"),
         ] {
             assert!(ResultCommand::ALL.contains(&command));
             assert_eq!(command.label(), label);

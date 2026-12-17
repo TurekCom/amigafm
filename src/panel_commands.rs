@@ -13,7 +13,7 @@ use super::{
 use super::{IDM_CLOUD_LINKS, IDM_COPY_PATH, IDM_OPTIONS, IDM_REVEAL_IN_EXPLORER, IDM_SYSTEM_CONTEXT, IDM_WINDOWS_SHARE};
 use super::{IDM_COPY_TO_FOLDER, IDM_MOVE_TO_FOLDER, IDM_PASTE_TO_FOLDER};
 use super::{IDM_CREATE_ARCHIVE, IDM_EXTRACT_TO_OTHER_PANEL};
-use super::{IDM_EXTEND_SELECTION_DOWN, IDM_EXTEND_SELECTION_UP};
+use super::{IDM_EXTEND_SELECTION_DOWN, IDM_EXTEND_SELECTION_UP, IDM_EXTEND_TO_FIRST, IDM_EXTEND_TO_LAST};
 use super::{IDM_FILE_DATES, IDM_FILE_DETAILS, IDM_GO_TO_DOCUMENTS, IDM_GO_TO_DOWNLOADS, IDM_GO_TO_PROFILE};
 use super::{IDM_CONFIGURE_CLOUD_FOLDERS, IDM_GO_TO_GOOGLE_DRIVE, IDM_GO_TO_ICLOUD_DRIVE, IDM_GO_TO_ONEDRIVE};
 use super::{IDM_CLOUD_WINDOWS_FIRST, IDM_COPY_TO_DROPBOX, IDM_COPY_TO_GOOGLE, IDM_COPY_TO_ICLOUD, IDM_COPY_TO_ONEDRIVE, IDM_GO_TO_DROPBOX, IDM_MOVE_TO_CLOUD_FIRST};
@@ -344,6 +344,22 @@ pub(super) const EXTEND_SELECTION_DOWN: PanelCommand = PanelCommand {
     key: VK_DOWN,
     modifiers: Modifiers::SHIFT,
     shortcut: "Shift+strzałka w dół",
+};
+pub(super) const EXTEND_TO_FIRST: PanelCommand = PanelCommand {
+    menu_id: IDM_EXTEND_TO_FIRST,
+    action: PanelAction::ExtendToEdge(false),
+    name: "Zaznacz do początku listy",
+    key: VK_HOME,
+    modifiers: Modifiers::SHIFT,
+    shortcut: "Shift+Home",
+};
+pub(super) const EXTEND_TO_LAST: PanelCommand = PanelCommand {
+    menu_id: IDM_EXTEND_TO_LAST,
+    action: PanelAction::ExtendToEdge(true),
+    name: "Zaznacz do końca listy",
+    key: VK_END,
+    modifiers: Modifiers::SHIFT,
+    shortcut: "Shift+End",
 };
 pub(super) const SEARCH: PanelCommand = PanelCommand {
     menu_id: IDM_SEARCH,
@@ -721,6 +737,8 @@ const MENU_COMMANDS: &[PanelCommand] = &[
     MARK_ALL,
     EXTEND_SELECTION_UP,
     EXTEND_SELECTION_DOWN,
+    EXTEND_TO_FIRST,
+    EXTEND_TO_LAST,
     SEARCH,
     FILTER,
     QUICK_FILTERS,

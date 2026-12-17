@@ -144,6 +144,8 @@ impl AppState {
             PanelAction::ToggleMark => "Zaznacz lub odznacz wskazany element. Krótkie komunikaty mowy i brajla ustawisz na karcie Dostępność",
             PanelAction::ExtendSelection(false) => "Zaznacz zakres o jeden wiersz w górę. Zmiana kierunku skraca zakres. Wcześniejsze zaznaczenia pozostają",
             PanelAction::ExtendSelection(true) => "Zaznacz zakres o jeden wiersz w dół. Zmiana kierunku skraca zakres. Wcześniejsze zaznaczenia pozostają",
+            PanelAction::ExtendToEdge(false) => "Zaznacz do początku listy wraz z bieżącą pozycją. Filtr ogranicza zakres. Wcześniejsze pojedyncze zaznaczenia pozostają",
+            PanelAction::ExtendToEdge(true) => "Zaznacz do końca listy wraz z bieżącą pozycją. Filtr ogranicza zakres. Wcześniejsze pojedyncze zaznaczenia pozostają",
             PanelAction::ClipboardCopy if matches!(&self.panels[panel_index].location, PanelLocation::Remote(_)) => {
                 "Skopiuj zaznaczone pliki z serwera do schowka. Escape przerywa oczekiwanie podczas sprawdzania źródła"
             }
@@ -573,7 +575,8 @@ impl AppState {
                 Some("Najpierw ustaw fokus na pliku")
             }
             PanelAction::ToggleMark if !has_item() => Some("Wybierz element do zaznaczenia"),
-            PanelAction::ExtendSelection(forward) if panel.adjacent_selection_row(forward).is_none() => {
+            PanelAction::ExtendSelection(forward) | PanelAction::ExtendToEdge(forward)
+                if panel.adjacent_selection_row(forward).is_none() => {
                 Some(if forward { "To ostatni wiersz listy" } else { "To pierwszy wiersz listy" })
             }
             PanelAction::MarkAll
@@ -1337,7 +1340,38 @@ mod tests {
     }
 
     #[test]
+    fn home_and_end_mark_every_file_and_allow_reversing_the_range() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.nvda = NvdaController::silent();
+        let paths: Vec<_> = (0..100).map(|i| PathBuf::from(format!("plik-{i:03}.txt"))).collect();
+        for index in 0..2 {
+            let panel = &mut app.panels[index];
+            panel.entries = paths.iter().map(|path| {
+                let mut file = PanelEntry::loading();
+                file.path = Some(path.clone());
+                file.kind = EntryKind::File;
+                file
+            }).collect();
+            panel.filter.rebuild(&panel.entries);
+            panel.selected = 41;
+            unsafe { app.extend_panel_range(index, false, true); }
+            assert_eq!(app.panels[index].selected, 0);
+            assert_eq!(app.recursive_targets(index).unwrap(), &paths[..42]);
+            unsafe { app.extend_panel_range(index, true, true); }
+            assert_eq!(app.panels[index].selected, 99);
+            assert_eq!(app.recursive_targets(index).unwrap(), &paths[41..]);
+            unsafe { app.extend_panel_selection(index, false); }
+            assert_eq!(app.recursive_targets(index).unwrap(), &paths[41..99]);
+        }
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
     fn range_selection_agrees_in_menu_palette_and_help_at_each_edge() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_HOME, VK_END};
         let mut app = AppState::with_settings(AppSettings::default()).unwrap();
         let panel = &mut app.panels[0];
         panel.entries = vec![PanelEntry::empty_folder(), PanelEntry::empty_folder()];
@@ -1345,6 +1379,8 @@ mod tests {
         for (command, key, shortcut, enabled_row) in [
             (&panel_commands::EXTEND_SELECTION_UP, VK_UP, "Shift+strzałka w górę", 1),
             (&panel_commands::EXTEND_SELECTION_DOWN, VK_DOWN, "Shift+strzałka w dół", 0),
+            (&panel_commands::EXTEND_TO_FIRST, VK_HOME, "Shift+Home", 1),
+            (&panel_commands::EXTEND_TO_LAST, VK_END, "Shift+End", 0),
         ] {
             assert_eq!(app.shortcut_action(key, Modifiers::SHIFT), Some(command.action));
             let target = Target::Menu(command.menu_id);
