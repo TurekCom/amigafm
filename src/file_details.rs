@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::PCWSTR;
 use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_FLAG_OPEN_NO_RECALL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileStandardInfo, GetDriveTypeW,
     GetFileInformationByHandleEx, GetVolumePathNameW,
@@ -28,6 +29,11 @@ use super::{
 
 const BASS_STREAM_DECODE: u32 = 0x20_0000;
 const BASS_ATTRIB_BITRATE: u32 = 12;
+
+const OFFLINE: u32 = FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+const LINK_OR_OFFLINE: u32 = OFFLINE | FILE_ATTRIBUTE_REPARSE_POINT;
+pub(super) const FOLDER_DETAILS: &str = "Oblicz liczbę plików i podfolderów oraz ich łączny rozmiar";
+pub(super) const FOLDER_WITH_TEXT: &str = "Oblicz liczbę plików i podfolderów oraz ich łączny rozmiar. W lokalnych dokumentach tekstowych, DOCX i EPUB policz też znaki ze spacjami i wyrazy";
 
 #[repr(C)]
 struct ChannelInfo {
@@ -127,9 +133,10 @@ impl AppState {
             cancelled: cancelled.clone(),
         };
         let show_hidden = self.view_options.show_hidden;
+        let count_text = self.view_options.count_folder_text;
         self.notify_extra_action("Obliczam zawartość folderu");
         let started = thread::Builder::new().name("amigafm-folder-details".into()).spawn(move || {
-            let summary = folder_summary(&request.file_path, show_hidden, &request.cancelled);
+            let summary = folder_summary(&request.file_path, show_hidden, count_text, &request.cancelled);
             if !request.cancelled.load(Ordering::Relaxed) {
                 let details = summary.unwrap_or_else(|_| "Nie można odczytać zawartości folderu.".to_owned());
                 if events.send(MediaPreviewEvent::FileInspected(request, details)).is_ok() {
@@ -178,22 +185,27 @@ pub(super) fn can_inspect_folder(entry: &PanelEntry, location: &PanelLocation) -
         && entry.path.as_deref().is_some_and(Path::is_absolute)
 }
 
-fn folder_summary(path: &Path, show_hidden: bool, cancel: &AtomicBool) -> io::Result<String> {
+fn folder_summary(path: &Path, show_hidden: bool, count_text: bool, cancel: &AtomicBool) -> io::Result<String> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir() {
         return Err(io::Error::other("Pozycja nie jest folderem"));
     }
-    if metadata.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0 {
+    if metadata.file_attributes() & LINK_OR_OFFLINE != 0 {
         return Ok("Folder jest powiązany lub dostępny tylko online.".to_owned());
     }
     let mut total = super::ItemCounts::default();
     let mut skipped = false;
-    super::walk_filesystem_entries(path, true, show_hidden, cancel, |_, entry| {
+    let mut articles = (count_text && is_drive_path(path) && is_local_volume(path))
+        .then(FolderText::default);
+    super::walk_entries_skipping(path, true, show_hidden, cancel, OFFLINE, |path, entry| {
         if entry.is_dir() {
             total.directories += 1;
         } else if entry.is_file() {
             total.files += 1;
             total.bytes = total.bytes.saturating_add(entry.len());
+            if let Some(articles) = &mut articles {
+                articles.include(&path, &entry, cancel);
+            }
         }
         true
     }, |_, _| skipped = true)?;
@@ -201,7 +213,11 @@ fn folder_summary(path: &Path, show_hidden: bool, cancel: &AtomicBool) -> io::Re
     let files = super::pluralized_files(total.files);
     let folders = super::pluralized_directories(total.directories);
     let suffix = if skipped { " Część pozycji pominięto." } else { "" };
-    Ok(format!("{files}, {folders}, {size}.{suffix}"))
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let text = articles.map_or_else(String::new, |counts| counts.summary(skipped));
+    Ok(format!("{files}, {folders}, {size}.{suffix}{text}"))
 }
 
 fn local_detail_path(entry: &PanelEntry, location: &PanelLocation) -> Option<(PathBuf, PathBuf)> {
@@ -249,7 +265,7 @@ impl MediaRequest {
         fs::metadata(&self.file_path).is_ok_and(|metadata| {
             metadata.is_file()
                 && metadata.file_attributes()
-                    & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+                    & OFFLINE
                     == 0
         })
     }
@@ -440,13 +456,111 @@ impl TextCounts {
     }
 }
 
-fn document_count_label(path: &Path, format: super::document_preview::Format, canceled: &AtomicBool) -> io::Result<String> {
-    use super::{document_preview::{self, Format}, pdf_import};
+// Manual folder details must never launch Word or OCR, or read an
+// unbounded tree of system logs. Limits affect text only, not the size.
+const MAX_FOLDER_DOCUMENTS: usize = 2_000;
+const MAX_FOLDER_TEXT_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Default)]
+struct FolderText {
+    seen: std::collections::HashSet<(u32, [u32; 2])>,
+    attempted: usize,
+    bytes: u64,
+    documents: usize,
+    skipped: usize,
+    limited: bool,
+    total: TextCounts,
+}
+
+impl FolderText {
+    fn include(&mut self, path: &Path, metadata: &fs::Metadata, cancel: &AtomicBool) {
+        use super::document_preview::Format;
+        if cancel.load(Ordering::Relaxed) || path.file_name().is_some_and(|s| s.to_string_lossy().starts_with("~$")) {
+            return;
+        }
+        let format = Format::for_path(path);
+        if !media_window::is_text(path) && format.is_none() {
+            return;
+        }
+        if metadata.file_attributes() & LINK_OR_OFFLINE != 0
+            || matches!(format, Some(Format::LegacyWord | Format::OpenDocument | Format::RichText | Format::Pdf))
+        {
+            self.skipped += 1;
+            return;
+        }
+        if self.attempted >= MAX_FOLDER_DOCUMENTS || self.bytes.saturating_add(metadata.len()) > MAX_FOLDER_TEXT_BYTES {
+            self.limited = true;
+            self.skipped += 1;
+            return;
+        }
+        self.attempted += 1;
+        if self.read(path, format, cancel).is_err() {
+            self.skipped += 1;
+        }
+    }
+
+    fn read(&mut self, path: &Path, format: Option<super::document_preview::Format>, cancel: &AtomicBool) -> io::Result<()> {
+        use super::{document_preview::Format, transfer_io::LocalPathState};
+        let file = fs::OpenOptions::new().read(true)
+            .custom_flags(FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.file_attributes() & LINK_OR_OFFLINE != 0 {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let snapshot = LocalPathState::read_handle(&file)?;
+        let id = snapshot.file_identity().ok_or(io::ErrorKind::Unsupported)?;
+        if self.seen.contains(&id) {
+            return Ok(());
+        }
+        if self.bytes.saturating_add(metadata.len()) > MAX_FOLDER_TEXT_BYTES {
+            self.limited = true;
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        self.bytes += metadata.len();
+        let counts = match format {
+            Some(f @ (Format::Word | Format::Epub)) => book_counts(&file, f, cancel)?,
+            _ => count_text(BufReader::new(std::io::Read::take(&file, metadata.len())), cancel)?,
+        };
+        if snapshot != LocalPathState::read_handle(&file)? {
+            return Err(io::Error::other("Plik zmienił się podczas odczytu."));
+        }
+        self.seen.insert(id);
+        self.documents += 1;
+        self.total.characters += counts.characters;
+        self.total.words += counts.words;
+        Ok(())
+    }
+
+    fn summary(&self, incomplete: bool) -> String {
+        if self.skipped == 0 && self.documents == 0 {
+            return String::new();
+        }
+        let mut result = String::new();
+        if self.documents == 0 {
+            result.push_str(" Nie udało się policzyć tekstu.");
+        } else {
+            if incomplete || self.skipped != 0 {
+                result.push_str(" Wynik częściowy.");
+            }
+            result.push_str(&format!(" Dokumentów odczytano {}. {}", self.documents, self.total.label()));
+        }
+        if self.skipped != 0 {
+            result.push_str(&format!(" Pominięto dokumentów {}.", self.skipped));
+        }
+        if self.limited {
+            result.push_str(" Osiągnięto limit odczytu tekstu.");
+        }
+        result
+    }
+}
+
+fn book_counts(file: &fs::File, format: super::document_preview::Format, canceled: &AtomicBool) -> io::Result<TextCounts> {
+    use super::document_preview::{self, Format};
     let mut counts = TextCounts::default();
-    let mut qualifier = "";
     match format {
-        Format::Word => counts.push(&document_preview::docx_body_text(fs::File::open(path)?)?),
-        Format::Epub => document_preview::visit_epub_text(fs::File::open(path)?, |text| {
+        Format::Word => counts.push(&document_preview::docx_body_text(file)?),
+        Format::Epub => document_preview::visit_epub_text(file, |text| {
             if canceled.load(Ordering::Relaxed) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
@@ -454,6 +568,19 @@ fn document_count_label(path: &Path, format: super::document_preview::Format, ca
             counts.push(text);
             Ok(())
         })?,
+        _ => return Err(io::ErrorKind::Unsupported.into()),
+    }
+    Ok(counts)
+}
+
+fn document_count_label(path: &Path, format: super::document_preview::Format, canceled: &AtomicBool) -> io::Result<String> {
+    use super::{document_preview::Format, pdf_import};
+    let mut counts = TextCounts::default();
+    let mut qualifier = "";
+    match format {
+        Format::Word | Format::Epub => {
+            counts = book_counts(&fs::File::open(path)?, format, canceled)?;
+        }
         Format::Pdf => {
             let document = pdf_import::extract(path, canceled)?;
             for page in document.text_pages() {
@@ -573,13 +700,62 @@ mod tests {
         fs::write(&hidden, b"6789").unwrap();
         assert_ne!(unsafe { SetFileAttributesW(path_wide(&hidden).as_ptr(), FILE_ATTRIBUTE_HIDDEN) }, 0);
         let cancel = AtomicBool::new(false);
-        let summary = folder_summary(&root, false, &cancel).unwrap();
+        let summary = folder_summary(&root, false, true, &cancel).unwrap();
         assert!(summary.starts_with("2 pliki, 1 katalog, "));
         assert!(summary.contains(&format_bytes(5)));
-        let summary = folder_summary(&root, true, &cancel).unwrap();
+        assert!(summary.ends_with("5 znaków ze spacjami. 2 wyrazy."));
+        let summary = folder_summary(&root, true, true, &cancel).unwrap();
         assert!(summary.starts_with("3 pliki, 1 katalog, "));
         assert!(summary.contains(&format_bytes(9)));
+        assert!(summary.ends_with("9 znaków ze spacjami. 3 wyrazy."));
+        assert!(!folder_summary(&root, true, false, &cancel).unwrap().contains("ze spacjami"));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn folder_summary_counts_article_text_once_and_reports_incomplete_results() {
+        use std::io::Write;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let stop = AtomicBool::new(false);
+        let first = root.join("Artykuł.TXT");
+        fs::write(&first, "Żółć 😀").unwrap();
+        fs::hard_link(&first, root.join("Ten sam tekst.txt")).unwrap();
+        fs::write(root.join("~$Notatka.docx"), b"lock").unwrap();
+        fs::write(root.join("Zdjęcie.jpg"), b"image").unwrap();
+        let second = root.join("Notatka.docx");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&second).unwrap());
+        zip.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"<document><body><p><r><t>Ala ma</t></r></p><p><r><t>kota</t></r></p></body></document>").unwrap();
+        drop(zip.finish().unwrap());
+        let summary = folder_summary(root, false, true, &stop).unwrap();
+        assert!(summary.ends_with("Dokumentów odczytano 2. 17 znaków ze spacjami. 4 wyrazy."), "{summary}");
+        assert!(!summary.contains("częściowy"));
+        fs::write(root.join("Urwany.docx"), b"abc").unwrap();
+        fs::write(root.join("Skład.pdf"), b"abc").unwrap();
+        let summary = folder_summary(root, false, true, &stop).unwrap();
+        assert!(summary.contains("Wynik częściowy."));
+        assert!(summary.ends_with("17 znaków ze spacjami. 4 wyrazy. Pominięto dokumentów 2."));
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(folder_summary(root, false, true, &stop).unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn folder_summary_skips_large_documents_and_metadata_only_files() {
+        use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let path = root.join("Próba.txt");
+        fs::write(&path, "opis").unwrap();
+        let cancel = AtomicBool::new(false);
+        assert_ne!(unsafe { SetFileAttributesW(path_wide(&path).as_ptr(), FILE_ATTRIBUTE_OFFLINE) }, 0);
+        assert!(folder_summary(root, false, true, &cancel).unwrap().ends_with("Pominięto dokumentów 1."));
+        let mut articles = FolderText { attempted: MAX_FOLDER_DOCUMENTS, ..Default::default() };
+        let text = root.join("Dostępny.txt");
+        fs::write(&text, b"tekst").unwrap();
+        articles.include(&text, &fs::metadata(&text).unwrap(), &cancel);
+        assert!(articles.summary(false).contains("limit odczytu"));
+        assert_eq!(articles.bytes, 0);
     }
 
     #[test]

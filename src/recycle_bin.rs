@@ -37,7 +37,10 @@ fn recycle_error(error: windows::core::Error) -> io::Error {
 
     let message = match error.code() {
         COPYENGINE_E_SHARING_VIOLATION_SRC | SHARING_VIOLATION | LOCK_VIOLATION => {
-            "Plik lub folder jest używany przez inną aplikację."
+            return io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Plik lub folder jest używany przez inną aplikację.",
+            );
         }
         COPYENGINE_E_ACCESS_DENIED_SRC | COPYENGINE_E_ACCESSDENIED_READONLY | E_ACCESSDENIED => {
             "Brak dostępu do pliku lub folderu."
@@ -133,6 +136,37 @@ impl RecycleBin {
 
     pub(super) fn recycle_with_path(&self, path: &Path) -> io::Result<Option<PathBuf>> {
         self.move_to_bin(path).map(|item| shell_path(&item).ok())
+    }
+
+    // The preview stops asynchronously. Only retry a sharing violation, on the
+    // progress worker, for the same object and parent. A permanent deletion is
+    // never an alternative to RecycleItem.
+    pub(super) fn recycle_selected(
+        &self,
+        path: &Path,
+        origin: Option<&super::file_undo::Origin>,
+        cancel: &AtomicBool,
+    ) -> io::Result<Option<PathBuf>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut delay = 40;
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let result = self.recycle_with_path(path);
+            if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+                return result;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let Some(origin) = origin.filter(|_| !remaining.is_zero()) else {
+                return result;
+            };
+            std::thread::sleep(std::time::Duration::from_millis(delay).min(remaining));
+            delay = (delay * 2).min(160);
+            if !origin.unchanged_for_recycle(path) {
+                return Err(io::Error::other("Plik lub folder zmienił się podczas oczekiwania."));
+            }
+        }
     }
 
     fn move_to_bin(&self, path: &Path) -> io::Result<IShellItem> {
@@ -284,6 +318,133 @@ fn shell_item(path: &Path) -> io::Result<IShellItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recycle_preview_only_stops_the_selected_local_file_or_its_folder() {
+        use crate::{MediaPreviewController, PreviewSignature};
+        let mut controller = MediaPreviewController::start(std::ptr::null_mut());
+        let local = PathBuf::from(r"D:\Próba\Dźwięk\Plik.wav");
+        controller.current_signature = Some(PreviewSignature::Local(local.clone()));
+        controller.active = true;
+        controller.enabled = true;
+        let canceled = std::sync::Arc::new(AtomicBool::new(false));
+        controller.current_cancel = Some(canceled.clone());
+        controller.stop_for_recycle(&[r"D:\Próba\Dźw".into(), r"D:\Próba\Inny.wav".into()]);
+        assert!(controller.active && controller.enabled && !canceled.load(Ordering::Acquire));
+        assert!(controller.uses_recycle_target(&[r"d:/próba/DŹWIĘK".into()]));
+        controller.stop_for_recycle(&[r"D:\Inny.wav".into(), local.clone()]);
+        assert!(!controller.active && !controller.enabled && canceled.load(Ordering::Acquire));
+        controller.current_signature = Some(PreviewSignature::Remote("serwer".into(), local.clone()));
+        assert!(!controller.uses_recycle_target(std::slice::from_ref(&local)));
+        controller.current_signature = Some(PreviewSignature::Archive("archiwum.zip".into(), local.clone()));
+        assert!(!controller.uses_recycle_target(&[local]));
+        controller.shutdown();
+    }
+
+    #[test]
+    fn recycle_does_not_retry_replacements_or_denied_access() {
+        use crate::{file_undo::Origin, ItemCounts};
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("próba.wav");
+        std::fs::write(&path, b"sample").unwrap();
+        let before = Origin::capture(&path, ItemCounts::default()).unwrap();
+        assert!(before.unchanged_for_recycle(&path));
+        std::fs::rename(&path, folder.path().join("oryginał.wav")).unwrap();
+        std::fs::write(&path, b"sample").unwrap();
+        assert!(!before.unchanged_for_recycle(&path));
+        assert_eq!(recycle_error(windows::core::Error::from_hresult(COPYENGINE_E_SHARING_VIOLATION_SRC)).kind(),
+            io::ErrorKind::WouldBlock);
+        assert_ne!(recycle_error(windows::core::Error::from_hresult(E_ACCESSDENIED)).kind(),
+            io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    #[ignore = "Uses a temporary silent WAV, installed BASS and the Windows Recycle Bin"]
+    fn recycle_paused_preview_and_previous_track_with_restore() {
+        use crate::{file_undo::Origin, media_window::{PlaybackStatus, Transport},
+            ItemCounts, MediaPreviewCommand, MediaPreviewController, MediaPreviewSource};
+        use std::{fs, os::windows::fs::OpenOptionsExt, thread, time::{Duration, Instant}};
+        let base = std::env::temp_dir();
+        assert!(base.ends_with("test-tmp"), "Set TEMP to a private test-tmp directory");
+        let folder = tempfile::Builder::new().prefix("af-recycle-").tempdir_in(&base).unwrap();
+        let parent = folder.path();
+        let parent_state = LocalPathState::read(parent).unwrap();
+        let paths = ["A.wav", "B.wav", "C.wav"].map(|p| parent.join(p));
+        // Ten seconds of 16-bit PCM zeros, mono, 8 kHz.
+        let mut wav = b"RIFF".to_vec();
+        wav.extend(160036u32.to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend([1, 0, 1, 0]);
+        wav.extend(8000u32.to_le_bytes());
+        wav.extend(16000u32.to_le_bytes());
+        wav.extend([2, 0, 16, 0]);
+        wav.extend(b"data");
+        wav.extend(160000u32.to_le_bytes());
+        wav.resize(160044, 0);
+        for path in &paths { fs::write(path, &wav).unwrap(); }
+        let cancel = AtomicBool::new(false);
+        let bin = RecycleBin::open().unwrap();
+        let round_trip = |path: &Path| {
+            let origin = Origin::capture(path, ItemCounts::default()).unwrap();
+            let moved = bin.recycle_selected(path, Some(&origin), &cancel).unwrap().unwrap();
+            assert!(!path.exists());
+            let recovery = Recovery::open(HashSet::from([moved.as_path()]), &cancel).unwrap();
+            recovery.restore(&moved, parent, path.file_name().unwrap(), &parent_state).unwrap();
+            assert_eq!(fs::read(path).unwrap(), wav);
+        };
+        let mut preview = MediaPreviewController::start(std::ptr::null_mut());
+        let start = |p: &mut MediaPreviewController, path: &Path, pause: bool| {
+            let id = p.play(MediaPreviewSource::Local {
+                path: path.to_owned(), name: "Próba ciszy".to_string(),
+            });
+            let wait = |status| {
+                let start = Instant::now();
+                while p.current_feedback.as_ref().unwrap().lock().unwrap().status != status {
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    thread::sleep(Duration::from_millis(10));
+                }
+            };
+            wait(PlaybackStatus::Playing);
+            if pause {
+                p.sender.send(MediaPreviewCommand::Transport {
+                    id, transport: Transport::PauseOrResume,
+                }).unwrap();
+                wait(PlaybackStatus::Paused);
+            }
+        };
+        let locked = |path: &Path| fs::OpenOptions::new().access_mode(0x10000).share_mode(7)
+            .open(path).err().and_then(|e| e.raw_os_error()) == Some(32);
+        start(&mut preview, &paths[0], true);
+        preview.follow_selection = false;
+        println!("BASS paused, delete sharing denied: {}", locked(&paths[0]));
+        preview.stop_for_recycle(&paths[1..]);
+        assert!(preview.active);
+        preview.stop_for_recycle(&paths[..2]);
+        assert!(!preview.active);
+        round_trip(&paths[0]);
+        start(&mut preview, &paths[1], false);
+        println!("BASS playing, delete sharing denied: {}", locked(&paths[1]));
+        start(&mut preview, &paths[2], false);
+        preview.stop_for_recycle(&paths[..2]);
+        assert!(preview.active);
+        round_trip(&paths[1]);
+        preview.stop_for_recycle(&paths);
+        round_trip(&paths[2]);
+        preview.shutdown();
+        let hold = fs::OpenOptions::new().read(true).share_mode(1).open(&paths[0]).unwrap();
+        assert_eq!(bin.recycle_with_path(&paths[0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        let worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(340));
+            drop(hold);
+        });
+        round_trip(&paths[0]);
+        worker.join().unwrap();
+        for path in &paths { assert_eq!(fs::read(path).unwrap(), wav); }
+        assert_eq!(bin.recycle_selected(&paths[0], None, &AtomicBool::new(true)).unwrap_err().kind(),
+            io::ErrorKind::Interrupted);
+        assert_eq!(fs::read(&paths[0]).unwrap(), wav);
+    }
 
     #[test]
     fn shell_receives_native_separators_for_mixed_search_paths() {

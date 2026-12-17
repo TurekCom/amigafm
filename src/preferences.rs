@@ -53,9 +53,9 @@ const EXCLUSIONS_LABEL: &str = "Wykluczone foldery";
 const EXCLUSIONS_HINT: &str = "Wpisz jedną pełną ścieżkę w każdym wierszu. Foldery i ich podfoldery będą pomijane w nowych i zmienionych plikach z indeksu Windows.";
 
 const GENERAL_OPTION_COUNT: usize = 11;
-const AUDIO_OPTIONS_START: usize = 20;
-const FILE_OPTIONS_START: usize = 23;
-const CHECK_OPTIONS: [&str; 26] = [
+const AUDIO_OPTIONS_START: usize = 21;
+const FILE_OPTIONS_START: usize = 24;
+const CHECK_OPTIONS: [&str; 27] = [
     "Podawaj rozmiar pliku",
     "Podawaj typ pliku",
     "Podawaj datę utworzenia",
@@ -75,6 +75,7 @@ const CHECK_OPTIONS: [&str; 26] = [
     "Odczytuj ścieżkę folderu w historii plików i wynikach wyszukiwania",
     "Odczytuj parametry pliku w historii i wynikach wyszukiwania",
     "Odczytuj liczbę elementów po wejściu do folderu lub odświeżeniu listy",
+    "Licz znaki i wyrazy w dokumentach przy odczycie szczegółów folderu",
     "Otwieraj tekst PDF automatycznie po naciśnięciu F3",
     "Rozpoczynaj odtwarzanie po naciśnięciu F3",
     "Zapamiętuj miejsce odtwarzania lokalnych plików",
@@ -129,6 +130,7 @@ impl Draft {
             self.view.announce_collection_folder,
             self.view.announce_collection_details,
             self.view.announce_folder_item_count,
+            self.view.count_folder_text,
             self.view.open_pdf_text_in_preview,
             self.view.audio_autoplay,
             self.view.audio_resume,
@@ -160,6 +162,7 @@ impl Draft {
             announce_collection_folder,
             announce_collection_details,
             announce_folder_item_count,
+            count_folder_text,
             open_pdf_text_in_preview,
             audio_autoplay,
             audio_resume,
@@ -187,6 +190,7 @@ impl Draft {
         self.view.announce_collection_folder = announce_collection_folder;
         self.view.announce_collection_details = announce_collection_details;
         self.view.announce_folder_item_count = announce_folder_item_count;
+        self.view.count_folder_text = count_folder_text;
         self.view.open_pdf_text_in_preview = open_pdf_text_in_preview;
         self.view.audio_autoplay = audio_autoplay;
         self.view.audio_resume = audio_resume;
@@ -320,6 +324,7 @@ impl AppState {
                 announce_extra_actions: draft.view.announce_extra_actions,
                 announce_collection_details: draft.view.announce_collection_details,
                 announce_folder_item_count: draft.view.announce_folder_item_count,
+                count_folder_text: draft.view.count_folder_text,
                 open_pdf_text_in_preview: draft.view.open_pdf_text_in_preview,
                 audio_autoplay: draft.view.audio_autoplay,
                 audio_resume: draft.view.audio_resume,
@@ -1176,6 +1181,105 @@ unsafe fn create_controls(hwnd: HWND, dialog: &mut Dialog<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_text_is_a_persistent_accessibility_option() {
+        let mut draft = Draft {
+            view: serde_json::from_str("{}").unwrap(),
+            open_favorites: false, auto_update: false, progress_speech: ProgressSpeech::ResultOnly,
+            shortcuts: Bindings::default(), extension_groups: ExtensionGroups::default(),
+            excluded_recent_folders: ExcludedFolders::default(),
+        };
+        let at = CHECK_OPTIONS.iter().position(|label| label.starts_with("Licz znaki i wyrazy")).unwrap();
+        assert!((GENERAL_OPTION_COUNT..AUDIO_OPTIONS_START).contains(&at));
+        let mut values = draft.checks();
+        assert!(values[at]);
+        values[at] = false;
+        draft.update_checks(values);
+        assert_eq!(draft.checks(), values);
+        let saved: ViewOptions = serde_json::from_str(&serde_json::to_string(&draft.view).unwrap()).unwrap();
+        assert!(!saved.count_folder_text);
+        assert!(saved == ViewOptions { count_folder_text: false, ..Default::default() });
+    }
+
+    #[test]
+    #[ignore = "Otwiera trzy razy okno ustawień na pulpicie testowym, bez zapisu profilu użytkownika"]
+    fn native_folder_counts_cancel_save_and_reopen() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GUITHREADINFO, GetGUIThreadInfo, GetLastActivePopup, GetWindowThreadProcessId,
+            IsWindowVisible, WM_KEYUP,
+        };
+        use std::{thread, time::Duration};
+        let at = CHECK_OPTIONS.iter().position(|label| label.starts_with("Licz znaki i wyrazy")).unwrap();
+        let mut draft = Draft {
+            view: ViewOptions::default(), open_favorites: false, auto_update: false,
+            progress_speech: ProgressSpeech::ResultOnly, shortcuts: Bindings::default(),
+            extension_groups: ExtensionGroups::default(), excluded_recent_folders: ExcludedFolders::default(),
+        };
+        unsafe {
+            register().unwrap();
+            let owner = CreateWindowExW(0, wide("STATIC").as_ptr(), wide("Test opcji").as_ptr(),
+                WS_OVERLAPPEDWINDOW, 0, 0, 400, 200, null_mut(), null_mut(), GetModuleHandleW(null()), null_mut());
+            assert!(!owner.is_null());
+            let panel = create_listbox(owner, 101).unwrap();
+            ShowWindow(owner, SW_SHOW);
+            SetFocus(panel);
+            for (save, expected) in [(false, true), (true, true), (false, false)] {
+                let root = owner as usize;
+                let keys = thread::spawn(move || {
+                    let wait = || thread::sleep(Duration::from_millis(45));
+                    for _ in 0..100 {
+                        wait();
+                        let h = GetLastActivePopup(root as HWND);
+                        if h.is_null() || h == root as HWND || IsWindowVisible(h) == 0 { continue; }
+                        let focus = || {
+                            let mut info: GUITHREADINFO = std::mem::zeroed();
+                            info.cbSize = std::mem::size_of_val(&info) as u32;
+                            GetGUIThreadInfo(GetWindowThreadProcessId(h, null_mut()), &mut info);
+                            info.hwndFocus
+                        };
+                        let key = |vk: u16| {
+                            let target = focus();
+                            if IsChild(h, target) != 0 {
+                                PostMessageW(target, WM_KEYDOWN, vk as usize, 0);
+                                PostMessageW(target, WM_KEYUP, vk as usize, 0);
+                                wait();
+                            }
+                        };
+                        wait();
+                        let tabs = focus();
+                        let mut valid = !tabs.is_null()
+                            && SendMessageW(tabs, TCM_GETCURSEL, 0, 0) == ACCESSIBILITY_PAGE as isize;
+                        for _ in GENERAL_OPTION_COUNT..=at { key(VK_TAB); }
+                        let checkbox = focus();
+                        valid &= read_window_text(checkbox) == CHECK_OPTIONS[at];
+                        let checked = || SendMessageW(checkbox, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                        valid &= checked() == expected;
+                        key(32);
+                        valid &= checked() != expected;
+                        if save {
+                            for _ in at..AUDIO_OPTIONS_START { key(VK_TAB); }
+                            valid &= read_window_text(focus()) == "&Zapisz";
+                            if valid { key(VK_RETURN); }
+                        }
+                        if IsWindow(h) != 0 { PostMessageW(h, WM_KEYDOWN, VK_ESCAPE as usize, 0); }
+                        return valid;
+                    }
+                    false
+                });
+                let result = show(owner, &[], &NvdaController::silent(), draft.clone(), ACCESSIBILITY_PAGE).unwrap();
+                assert!(keys.join().unwrap());
+                assert_eq!(GetFocus(), panel);
+                assert_eq!(result.is_some(), save);
+                if let Some((new, page)) = result {
+                    assert_eq!(page, ACCESSIBILITY_PAGE);
+                    draft = new;
+                }
+            }
+            assert!(!draft.view.count_folder_text);
+            DestroyWindow(owner);
+        }
+    }
 
     #[test]
     fn shortcut_rows_use_intentional_names_and_status() {

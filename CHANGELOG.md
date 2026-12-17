@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Strzałka w lewo – szczegóły lokalnego folderu obejmują sumę znaków ze spacjami i liczbę wyrazów w dokumentach. Opcja dostępna na karcie „Dostępność”. Przy niepełnym odczycie program sygnalizuje pominięcia.
+- Delete – przed przeniesieniem nagrania do Kosza Amiga zwalnia swój podgląd tego nagrania również przy pauzie i ponawia próbę przy krótkiej blokadzie. Anulowanie pytania zachowuje podgląd.
+- F8 – działa tak samo jak Delete.
+
 ## 0.5.0 - 2026-12-14
 
 - Lokalne foldery odświeżają się po zmianach z innych programów, bez komunikatu o przeładowaniu. Opcję można wyłączyć na karcie „Operacje plikowe”.

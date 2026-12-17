@@ -66,7 +66,7 @@ Amiga FM kopiuje pliki do lokalnego folderu i pyta o konflikty nazw. Synchroniza
 
 Po otwarciu menu poleceń chmury lub łączy NVDA odczytuje pierwszą dostępną pozycję. Strzałki zmieniają wybór, a Escape zamyka menu i wraca do pliku.
 - `Ctrl+Shift+strzałka w lewo` – odczytaj dostępne daty modyfikacji i utworzenia. Aby słyszeć datę wraz z każdą nazwą, w menu Widok włącz „Pokaż datę modyfikacji” lub „Pokaż datę utworzenia”.
-- `Strzałka w lewo` na folderze dostępnym dla Windows – oblicz liczbę plików i podfolderów oraz łączny rozmiar. Obliczenie odbywa się w tle i ukryte pozycje uwzględnia zgodnie z ustawieniem widoku.
+- Strzałka w lewo – na folderze oblicz liczbę plików i podfolderów oraz łączny rozmiar. Dla lokalnych artykułów usłyszysz też sumę znaków i wyrazów. [Zasady liczenia](#znaki-w-artykułach-i-usuwanie-nagrań).
 - `Alt+Shift+K` – konwertuj zaznaczone pliki albo plik pod kursorem. Dostępne są TXT na HTML, HTML na TXT lub Markdown, Markdown na HTML lub TXT oraz DOCX i EPUB na HTML. Możesz zapisać obok źródeł lub w folderze drugiego panelu.
 - Nagrania WAV, MP3, OGG, FLAC, M4A, M4B, AAC, Opus, OGA, AIFF, AIFC, WMA, MPEG Audio (MP1, MP2, MPA i MPGA), Matroska Audio (MKA), ALAC, CAF, APE, WavPack (WV), AC-3, E-AC-3, AMR, AU i DSF można konwertować do WAV, MP3, Ogg Vorbis lub FLAC. Z plików MP4, MOV, MKV, WebM, TS, M2TS, MPE, MPEG i MPG można zapisać pierwszą ścieżkę dźwiękową. W obsługiwanych plikach Amiga sprawdza format nagrania na podstawie zawartości. Instalator dostarcza FFmpeg i FFprobe. Format wybiera się w panelu, na liście wyników albo w odtwarzaczu F3. Przy dłuższej konwersji strzałki odczytują postęp na żądanie. Escape anuluje operację.
 - Przy wyborze playlisty M3U, M3U8 lub PLS konwerter prosi o wskazanie pliku z nagraniem.
@@ -420,6 +420,22 @@ Program zapamiętuje cele zakończonych transferów, w których zapisano co najm
 Ulubione foldery z zapisanych połączeń i ostatnie cele sieciowe można wybrać bez otwierania ich w drugim panelu. Lista celów pomija połączenia tylko do odczytu. Zmiana nazwy połączenia zachowuje ostatnie cele zapisane dla tego profilu.
 
 Kopiowanie do folderu Windows i wypakowywanie najpierw przygotowują dane na dysku docelowym. Jeśli przerwiesz przygotowanie, wcześniejsza wersja pozostaje w miejscu. Anulowanie całej serii może zastać wcześniej ukończone pozycje w folderze docelowym. Po ponowieniu kopiowanie danego pliku zaczyna się od początku.
+
+## Znaki w artykułach i usuwanie nagrań
+
+Strzałka w lewo – na folderze oblicz liczbę plików i podfolderów oraz łączny rozmiar. Dla lokalnych dokumentów podaj też liczbę znaków ze spacjami i wyrazów. Obliczenie obejmuje podfoldery i respektuje ustawienie widoczności ukrytych pozycji. Wynik usłyszysz po obliczeniu, jeśli kursor pozostaje na tym folderze. Trafi też do paska stanu.
+
+Ctrl+przecinek – na karcie „Dostępność” możesz wyłączyć domyślnie zaznaczoną opcję „Licz znaki i wyrazy w dokumentach przy odczycie szczegółów folderu”. Pozostaną liczby plików i katalogów oraz rozmiar. Odczyt pojedynczego dokumentu działa niezależnie.
+
+W folderze liczone są teksty w formatach TXT, MD, MARKDOWN, HTML, HTM, XHTML, LOG, CSV, TSV, INI, JSON, XML, YAML, YML i TOML, tekst główny dokumentów Word DOCX oraz rozdziały EPUB. W tekstach liczony jest zapis źródłowy, razem ze znacznikami i końcami wierszy. Pliki otwarte pod kilkoma nazwami przez dowiązania twarde liczone są raz. Dwie osobne kopie to dwa dokumenty. Zdjęcia i pliki tymczasowe Worda zaczynające się od tyldy i dolara nie powiększają sumy.
+
+„Wynik częściowy” oznacza, że część pozycji pominięto. Dotyczy to m.in. plików niedostępnych lokalnie, zmienionych podczas odczytu, uszkodzonych i formatów DOC, ODT, RTF oraz PDF. Na pojedynczym PDF można policzyć tekst z rozpoznawaniem znaków także na skanach. Przeliczenie całego folderu nie uruchamia rozpoznawania skanów ani konwersji dokumentów. Limit obejmuje 2000 prób odczytu oraz 128 MiB danych wejściowych. Dla większego zbioru sprawdź poszczególne podfoldery.
+
+Delete – w panelu przenieś zaznaczenie do Kosza. Gdy wybierasz nagranie otwarte we wbudowanym podglądzie lub jego folder, po potwierdzeniu Amiga zamknie ten podgląd, również na pauzie. Gdy pytanie wyłączono, podgląd zamknie się od razu. Inne nagranie może nadal grać. Przy chwilowej blokadzie program czeka na zwolnienie pliku do dwóch sekund.
+
+F8 – także przenieś do Kosza.
+
+Shift+Delete – usuń trwale z pominięciem Kosza.
 
 ## Ustawienia i zmiana skrótów
 

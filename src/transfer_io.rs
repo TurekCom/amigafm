@@ -84,6 +84,10 @@ impl LocalPathState {
             && self.creation_time == other.creation_time && self.kind == other.kind
     }
 
+    pub(super) fn file_identity(&self) -> Option<(u32, [u32; 2])> {
+        self.supports_undo().then_some((self.volume, self.file_index))
+    }
+
     pub(super) fn same_renamed_version(&self, other: &Self) -> bool {
         self.same_volume(other) && self.file_index == other.file_index && self.kind == other.kind
             && self.write_time == other.write_time && self.size == other.size

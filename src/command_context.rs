@@ -197,13 +197,13 @@ impl AppState {
                 "Usuń wpisy z archiwum. Cyfra od razu wykonuje wybór, Escape anuluje. Ctrl+Z przywraca wpisy w tej sesji"
             }
             PanelAction::Delete if !self.view_options.confirm_recycle => {
-                "Przenieś widoczne zaznaczenie lub wskazaną pozycję bezpośrednio do Kosza Windows. Po przeniesieniu grupy usłyszysz liczbę elementów. Przy odmowie podsumowanie podaje przyczynę"
+                "Przenieś widoczne zaznaczenie lub wskazaną pozycję bezpośrednio do Kosza Windows. Podgląd wybranego nagrania zakończy się także podczas pauzy. Po przeniesieniu grupy usłyszysz liczbę elementów. Przy odmowie podsumowanie podaje przyczynę"
             }
             PanelAction::Delete if self.view_options.confirm_numbered_choice_with_enter => {
-                "Przenieś widoczne zaznaczenie lub wskazaną pozycję do Kosza Windows. Cyfra wskazuje odpowiedź. Enter zatwierdza. Escape anuluje. Po przeniesieniu grupy usłyszysz liczbę elementów. Przy odmowie podsumowanie podaje przyczynę"
+                "Przenieś widoczne zaznaczenie lub wskazaną pozycję do Kosza Windows. Cyfra wskazuje odpowiedź. Enter zatwierdza. Escape anuluje. Po zatwierdzeniu podgląd wybranego nagrania zakończy się także podczas pauzy. Po przeniesieniu grupy usłyszysz liczbę elementów. Przy odmowie podsumowanie podaje przyczynę"
             }
             PanelAction::Delete => {
-                "Przenieś widoczne zaznaczenie lub wskazaną pozycję do Kosza Windows. Cyfra od razu wykonuje wybór. Escape anuluje. Po przeniesieniu grupy usłyszysz liczbę elementów. Przy odmowie podsumowanie podaje przyczynę"
+                "Przenieś widoczne zaznaczenie lub wskazaną pozycję do Kosza Windows. Cyfra od razu wykonuje wybór. Escape anuluje. Po zatwierdzeniu podgląd wybranego nagrania zakończy się także podczas pauzy. Po przeniesieniu grupy usłyszysz liczbę elementów. Przy odmowie podsumowanie podaje przyczynę"
             }
             PanelAction::DeletePermanently if !self.view_options.confirm_permanent_delete => {
                 "Usuń widoczne zaznaczenie lub wskazaną pozycję trwale, z pominięciem Kosza, bez pytania. Po usunięciu grupy usłyszysz liczbę elementów. Trwałe usunięcie zamyka historię cofania"
@@ -324,7 +324,11 @@ impl AppState {
             PanelAction::Properties => "Pokaż właściwości pliku lub folderu",
             PanelAction::FileDetails if self.panels[panel_index].selected_entry().is_some_and(|entry| {
                 file_details::can_inspect_folder(entry, &self.panels[panel_index].location)
-            }) => "Oblicz liczbę plików i podfolderów oraz ich łączny rozmiar",
+            }) => if self.view_options.count_folder_text {
+                file_details::FOLDER_WITH_TEXT
+            } else {
+                file_details::FOLDER_DETAILS
+            },
             PanelAction::FileDetails => "Odczytaj rozmiar i parametry pliku, na przykład wymiary, liczbę znaków ze spacjami i wyrazów w dokumentach, parametry audio lub podpis lokalnego EXE. Miejsce na dysku jest podawane, gdy jego odczytana wartość jest inna",
             PanelAction::FileDates => "Odczytaj daty modyfikacji i utworzenia wskazanego pliku lub folderu, gdy są dostępne",
             PanelAction::CreateArchive => "Spakuj wybrane pliki lub foldery. W oknie wybierz format, nazwę i kompresję. Fokus pozostaje w panelu źródłowym",
@@ -1323,6 +1327,9 @@ mod tests {
                 assert_eq!(app.action_unavailable(index, action).is_none(), enabled);
                 let description = app.description_for_panel(index, action);
                 assert!(description.contains("widoczne zaznaczenie") && description.contains("liczbę elementów"));
+                if action == PanelAction::Delete {
+                    assert!(description.contains("także podczas pauzy"));
+                }
                 let menu = panel_commands::menu_id_for_action(action).unwrap();
                 assert_eq!(app.menu_command_available(index, menu), enabled);
                 assert_eq!(app.shortcut_help_entries(index).any(|e| e.target == Target::Panel(action)
@@ -2601,10 +2608,19 @@ mod tests {
         assert!(app.menu_command_available(1, IDM_FILE_DETAILS));
         assert_eq!(
             app.palette_description(1, Target::Menu(IDM_FILE_DETAILS)),
-            Some("Oblicz liczbę plików i podfolderów oraz ich łączny rozmiar")
+            Some(file_details::FOLDER_WITH_TEXT)
         );
         assert!(app.shortcut_help_entries(1).any(|entry| {
             entry.target == Target::Panel(action) && entry.label.contains("oraz ich łączny rozmiar")
+        }));
+        app.view_options.count_folder_text = false;
+        assert_eq!(
+            app.palette_description(1, Target::Menu(IDM_FILE_DETAILS)),
+            Some(file_details::FOLDER_DETAILS)
+        );
+        assert!(app.shortcut_help_entries(1).any(|entry| {
+            entry.target == Target::Panel(action) && entry.label.contains(file_details::FOLDER_DETAILS)
+                && !entry.label.contains("znaki ze spacjami")
         }));
         app.panels[1].entries[0].path = None;
         let custom = KeyChord::new(VK_F8, Modifiers::NONE);

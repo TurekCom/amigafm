@@ -437,6 +437,7 @@ struct ViewOptions {
     announce_collection_folder: bool,
     announce_collection_details: bool,
     announce_folder_item_count: bool,
+    count_folder_text: bool,
     confirm_numbered_choice_with_enter: bool,
     confirm_recycle: bool,
     confirm_permanent_delete: bool,
@@ -466,6 +467,7 @@ impl Default for ViewOptions {
             announce_collection_folder: false,
             announce_collection_details: false,
             announce_folder_item_count: false,
+            count_folder_text: true,
             confirm_numbered_choice_with_enter: false,
             confirm_recycle: true,
             confirm_permanent_delete: true,
@@ -3326,13 +3328,20 @@ enum MediaPreviewEvent {
     BackgroundTransport { id: u64, feedback: media_window::ControlFeedback },
 }
 
+#[derive(PartialEq, Eq)]
+enum PreviewSignature {
+    Local(PathBuf),
+    Archive(PathBuf, PathBuf),
+    Remote(String, PathBuf),
+}
+
 struct MediaPreviewController {
     sender: Sender<MediaPreviewCommand>,
     event_sender: Sender<MediaPreviewEvent>,
     receiver: Receiver<MediaPreviewEvent>,
     current_id: Option<u64>,
     current_cancel: Option<Arc<AtomicBool>>,
-    current_signature: Option<String>,
+    current_signature: Option<PreviewSignature>,
     current_feedback: Option<media_window::Feedback>,
     follow_selection: bool,
     next_id: u64,
@@ -3481,12 +3490,12 @@ impl MediaPreviewSource {
         }
     }
 
-    fn signature(&self) -> String {
+    fn signature(&self) -> PreviewSignature {
         match self {
-            Self::Local { path, .. } => format!("local:{}", path.display()),
-            Self::Archive { archive, path, .. } => format!("archive:{}\0{}", archive.display(), path.display()),
+            Self::Local { path, .. } => PreviewSignature::Local(path.clone()),
+            Self::Archive { archive, path, .. } => PreviewSignature::Archive(archive.clone(), path.clone()),
             Self::Remote { remote, path, .. } => {
-                format!("remote:{}:{}", remote.resource.stable_key(), path.display())
+                PreviewSignature::Remote(remote.resource.stable_key(), path.clone())
             }
         }
     }
@@ -3543,6 +3552,21 @@ impl MediaPreviewController {
         self.enabled = false;
         self.follow_selection = false;
         self.stop_current();
+    }
+
+    fn uses_recycle_target(&self, paths: &[PathBuf]) -> bool {
+        let Some(PreviewSignature::Local(playing)) = &self.current_signature else {
+            return false;
+        };
+        // The F3 player can keep a paused file open independently of the cursor.
+        // Compare whole components, including the case of accented letters on Windows.
+        paths.iter().any(|target| playing.ancestors().any(|p| cloud_folders::same_path(p, target)))
+    }
+
+    fn stop_for_recycle(&mut self, paths: &[PathBuf]) {
+        if self.uses_recycle_target(paths) {
+            self.stop();
+        }
     }
 
     fn stop_current(&mut self) {
@@ -6070,7 +6094,7 @@ impl AppState {
         match source {
             Some(source) => {
                 let signature = source.signature();
-                if preview.current_signature.as_deref() == Some(signature.as_str()) {
+                if preview.current_signature.as_ref() == Some(&signature) {
                     return;
                 }
                 preview.play(source);
@@ -9876,23 +9900,26 @@ impl AppState {
                 return;
             }
         };
-        let accepted = !self.view_options.confirm_recycle || show_operation_prompt(
-            self.hwnd,
-            "Przenieś do Kosza Windows",
-            vec![
+        if self.view_options.confirm_recycle {
+            let mut lines = vec![
                 "Operacja: przenoszenie do Kosza Windows".to_string(),
                 format!("Elementy: {}", self.operation_selection(panel_index, &paths)),
                 format!("Liczba pozycji: {}", paths.len()),
-            ],
-            Some(&self.nvda),
-        );
-        if !accepted {
-            self.notify("anulowano");
-            return;
+            ];
+            if self.media_preview.as_ref().is_some_and(|p| p.uses_recycle_target(&paths)) {
+                lines.push("Po potwierdzeniu podgląd wybranego nagrania zostanie zamknięty.".to_owned());
+            }
+            if !show_operation_prompt(self.hwnd, "Przenieś do Kosza Windows", lines, Some(&self.nvda)) {
+                self.notify("anulowano");
+                return;
+            }
         }
         if !recycle_bin::available(&paths) {
             self.notify("Kosz Windows jest niedostępny dla tego wyboru");
             return;
+        }
+        if let Some(preview) = &mut self.media_preview {
+            preview.stop_for_recycle(&paths);
         }
 
         let mut totals = ItemCounts::default();
@@ -9948,12 +9975,16 @@ impl AppState {
                         }
                         progress.update("Przenoszenie do Kosza Windows.", Some(&path), None);
                         let origin = file_undo::Origin::capture(&path, counts);
-                        let recycled_path = recycle.recycle_with_path(&path).map_err(|error| {
-                            io::Error::other(format!(
+                        let recycled_path = match recycle.recycle_selected(&path, origin.as_ref(), &progress.cancel_flag) {
+                            Ok(moved) => moved,
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted && progress.is_canceled() => {
+                                return Ok(OperationResult::Canceled);
+                            }
+                            Err(error) => return Err(io::Error::other(format!(
                                 "Nie udało się przenieść {} do Kosza Windows. {error}",
                                 display_name(&path)
-                            ))
-                        })?;
+                            ))),
+                        };
                         let undo = origin.and_then(|origin| origin.recycled(recycled_path?));
                         progress.add_counts(counts, "Pozycja w Koszu Windows.", Some(&path), None);
                         recycled
@@ -21765,6 +21796,18 @@ fn walk_filesystem_entries(
     recursive: bool,
     show_hidden: bool,
     cancel: &AtomicBool,
+    entry: impl FnMut(PathBuf, fs::Metadata) -> bool,
+    skipped: impl FnMut(&Path, &io::Error),
+) -> io::Result<()> {
+    walk_entries_skipping(root, recursive, show_hidden, cancel, 0, entry, skipped)
+}
+
+fn walk_entries_skipping(
+    root: &Path,
+    recursive: bool,
+    show_hidden: bool,
+    cancel: &AtomicBool,
+    exclude_dir_attributes: u32,
     mut entry: impl FnMut(PathBuf, fs::Metadata) -> bool,
     mut skipped: impl FnMut(&Path, &io::Error),
 ) -> io::Result<()> {
@@ -21806,7 +21849,7 @@ fn walk_filesystem_entries(
                 continue;
             }
             if recursive && metadata.is_dir() {
-                if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                if attributes & (FILE_ATTRIBUTE_REPARSE_POINT | exclude_dir_attributes) == 0 {
                     pending.push_back(path.clone());
                 } else {
                     skipped(&path, &io::Error::new(io::ErrorKind::Unsupported, "powiązany folder"));
