@@ -147,13 +147,13 @@ impl AppState {
             PanelAction::ClipboardCopy if matches!(&self.panels[panel_index].location, PanelLocation::Remote(_)) => {
                 "Skopiuj zaznaczone pliki z serwera do schowka. Escape przerywa oczekiwanie podczas sprawdzania źródła"
             }
-            PanelAction::ClipboardCopy => "Skopiuj zaznaczone pliki do schowka",
+            PanelAction::ClipboardCopy => "Skopiuj do schowka widoczne zaznaczenie lub wskazaną pozycję. Po skopiowaniu usłyszysz liczbę elementów",
             PanelAction::ClipboardCut if matches!(&self.panels[panel_index].location, PanelLocation::Remote(_)) => {
                 "Wytnij pliki z serwera do schowka. Escape przerywa oczekiwanie podczas sprawdzania źródła. Poza Amiga FM pliki zostaną wklejone jako kopie"
             }
-            PanelAction::ClipboardCut => "Wytnij zaznaczone pliki do schowka",
+            PanelAction::ClipboardCut => "Wytnij do schowka widoczne zaznaczenie lub wskazaną pozycję. Usłyszysz liczbę elementów. Pliki zostaną przeniesione dopiero po wklejeniu",
             PanelAction::ClipboardPaste => {
-                "Wklej pliki ze schowka do panelu. Kopie między folderami NTFS zachowują dodatkowe strumienie. Strzałki odczytują szczegóły, a Escape przerywa operację. Po wycięciu możesz ponowić wklejenie pominiętych pozycji"
+                "Wklej pliki ze schowka do folderu w aktywnym panelu. Usłyszysz liczbę wklejonych elementów. Kopie między folderami NTFS zachowują dodatkowe strumienie. Strzałki odczytują szczegóły, a Escape przerywa operację. Po wycięciu możesz ponowić wklejenie pominiętych pozycji"
             }
             PanelAction::UnmarkAll => "Odznacz wszystko",
             PanelAction::InvertMarks => "Odwróć zaznaczenie",
@@ -1223,6 +1223,61 @@ mod tests {
             native_key_help(b'N' as u16, Modifiers::NONE),
             Some(NATIVE_HELP[1])
         );
+    }
+
+    #[test]
+    fn clipboard_range_matches_targets_keyboard_and_command_descriptions() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.nvda = NvdaController::silent();
+        let root = PathBuf::from(r"C:\Próba");
+        let paths = ["A.txt", "B.txt", "C.txt", "D.txt"].map(|name| root.join(name));
+        for index in 0..2 {
+            let panel = &mut app.panels[index];
+            panel.location = PanelLocation::Filesystem(root.clone());
+            panel.entries = paths.iter().map(|path| {
+                let mut file = PanelEntry::loading();
+                file.path = Some(path.clone());
+                file.kind = EntryKind::File;
+                file
+            }).collect();
+            panel.filter.rebuild(&panel.entries);
+            panel.selected = 0;
+            unsafe {
+                app.extend_panel_selection(index, true);
+                app.extend_panel_selection(index, true);
+                app.extend_panel_selection(index, false);
+            }
+            app.panels[index].set_selection(3);
+            assert_eq!(app.recursive_targets(index).unwrap(), &paths[..2]);
+            for (key, action) in [
+                (b'C', PanelAction::ClipboardCopy),
+                (b'X', PanelAction::ClipboardCut),
+            ] {
+                assert_eq!(app.shortcut_action(key.into(), Modifiers::CONTROL), Some(action));
+                assert_eq!(app.action_unavailable(index, action), None);
+                let description = app.description_for_panel(index, action);
+                assert!(description.contains("liczbę elementów"));
+                assert_eq!(app.palette_description(index, Target::Panel(action)), Some(description));
+                let label = format!("Ctrl+{} – {description}", char::from(key));
+                assert!(app.shortcut_help_entries(index).any(|entry| {
+                    entry.target == Target::Panel(action) && entry.label == label
+                }));
+                if let Some(id) = panel_commands::menu_id_for_action(action) {
+                    assert!(app.menu_command_available(index, id));
+                    assert_eq!(app.palette_description(index, Target::Menu(id)), Some(description));
+                }
+            }
+            app.panels[index].entries.clear();
+            app.panels[index].marked.clear();
+            for action in [PanelAction::ClipboardCopy, PanelAction::ClipboardCut] {
+                assert!(app.action_unavailable(index, action).is_some());
+                assert!(!app.shortcut_help_entries(index).any(|e| e.target == Target::Panel(action)));
+            }
+        }
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
     }
 
     #[test]

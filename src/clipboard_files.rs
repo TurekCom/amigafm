@@ -110,11 +110,28 @@ impl AppClipboardState {
 
 struct ClipboardAccess;
 
+// Other clipboard listeners can hold the clipboard briefly just after a
+// change. Bound the total wait and never empty a newer clipboard on retry.
+fn try_open(mut open: impl FnMut() -> io::Result<()>, mut wait: impl FnMut(u64)) -> io::Result<()> {
+    for delay in [5, 10, 15, 20, 30] {
+        match open() {
+            Ok(()) => return Ok(()),
+            Err(error) if matches!(error.raw_os_error(), Some(0 | 5)) => wait(delay),
+            Err(error) => return Err(error),
+        }
+    }
+    open().map_err(|error| match error.raw_os_error() {
+        Some(0 | 5) => io::Error::other("Schowek jest zajęty. Spróbuj ponownie."),
+        _ => error,
+    })
+}
+
 impl ClipboardAccess {
     unsafe fn open(owner: HWND) -> io::Result<Self> {
-        if OpenClipboard(owner) == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        try_open(
+            || if OpenClipboard(owner) != 0 { Ok(()) } else { Err(io::Error::last_os_error()) },
+            |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+        )?;
         Ok(Self)
     }
 }
@@ -185,6 +202,7 @@ pub(super) unsafe fn publish(
     operation: ClipboardOperation,
     expected: Option<u32>,
 ) -> io::Result<Option<u32>> {
+    let sequence = expected.unwrap_or_else(|| GetClipboardSequenceNumber());
     let formats = if paths.is_empty() {
         if expected.is_none() {
             return Err(io::Error::other("brak elementów do schowka"));
@@ -223,7 +241,7 @@ pub(super) unsafe fn publish(
     };
 
     let _clipboard = ClipboardAccess::open(owner)?;
-    if expected.is_some_and(|sequence| GetClipboardSequenceNumber() != sequence) {
+    if GetClipboardSequenceNumber() != sequence {
         return Ok(None);
     }
     if EmptyClipboard() == 0 {
@@ -237,7 +255,11 @@ pub(super) unsafe fn publish(
 }
 
 pub(super) unsafe fn read(owner: HWND) -> io::Result<Option<AppClipboardState>> {
+    let sequence = GetClipboardSequenceNumber();
     let _clipboard = ClipboardAccess::open(owner)?;
+    if GetClipboardSequenceNumber() != sequence {
+        return Err(io::Error::other("Zawartość schowka się zmieniła. Sprawdź ją przed wklejeniem."));
+    }
     if !has_file_paths() {
         return Ok(None);
     }
@@ -290,6 +312,23 @@ pub(super) unsafe fn read(owner: HWND) -> io::Result<Option<AppClipboardState>> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clipboard_open_retries_only_temporary_contention_and_stops() {
+        let mut calls = 0;
+        let mut waited = 0;
+        super::try_open(|| {
+            calls += 1;
+            if calls < 4 { Err(std::io::Error::from_raw_os_error(5)) } else { Ok(()) }
+        }, |ms| waited += ms).unwrap();
+        assert_eq!((calls, waited), (4, 30));
+        let mut waited = 0;
+        let error = super::try_open(|| Err(std::io::Error::from_raw_os_error(5)), |ms| waited += ms).unwrap_err();
+        assert_eq!(waited, 80);
+        assert!(error.to_string().contains("zajęty"));
+        let other = super::try_open(|| Err(std::io::Error::from_raw_os_error(6)), |_| panic!()).unwrap_err();
+        assert_eq!(other.raw_os_error(), Some(6));
+    }
+
     use super::*;
 
     #[test]

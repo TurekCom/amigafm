@@ -1,5 +1,19 @@
 # Amiga FM
 
+## Kopiowanie i przenoszenie zaznaczenia
+
+W panelu plików zaznacz elementy, a potem skopiuj je albo wytnij. Po udanym zapisaniu plików w schowku usłyszysz liczbę elementów. Możesz przejść do innego folderu bez utraty zawartości schowka.
+
+- Shift+strzałka w dół – zaznacz zakres od bieżącego elementu w dół.
+- Shift+strzałka w górę – zaznacz zakres w górę. Wracając do początku zakresu, cofasz ostatnie zaznaczenia.
+- Ctrl+C – skopiuj zaznaczenie do schowka.
+- Ctrl+X – wytnij zaznaczenie do schowka. Pliki pozostaną na miejscu do chwili wklejenia.
+- Ctrl+V – wklej do folderu w aktywnym panelu. Program podaje liczbę wklejonych lub przeniesionych elementów.
+
+Jeśli niczego nie zaznaczysz, operacja dotyczy pozycji pod kursorem. Przy aktywnym filtrze operacja obejmuje widoczne zaznaczenie. Kiedy wszystkie zaznaczone pozycje są ukryte, najpierw zmień filtr. Po częściowym przeniesieniu możesz wkleić pozostałe pliki ponownie.
+
+Gdy schowek jest chwilowo zajęty, program krótko ponawia próbę. Jeżeli w tym czasie zawartość schowka się zmieni, sprawdź ją przed ponownym wklejeniem.
+
 Amiga FM to lekki, natywny menedżer plików dla Windows napisany w Rust. Interfejs jest inspirowany klasycznym Amiga Workbench: czarne tło, żółte etykiety i zaznaczenie w negatywie. Program jest projektowany z myślą o obsłudze przez NVDA.
 
 ## Najważniejsze funkcje
@@ -167,7 +181,9 @@ Pobierz najnowszy plik `AmigaFM-Setup-*.exe` z sekcji Releases i uruchom instala
 - `Backspace`: katalog nadrzędny.
 - `Space`: zaznacza lub odznacza bieżący element.
 - `Ctrl+A`: zaznacza wszystko.
-- `Ctrl+C`, `Ctrl+X`, `Ctrl+V`: kopiuj, wytnij, wklej.
+- Ctrl+C – kopiuj widoczne zaznaczenie lub wskazaną pozycję.
+- Ctrl+X – wytnij widoczne zaznaczenie lub wskazaną pozycję.
+- Ctrl+V – wklej do folderu w aktywnym panelu.
 - `F2` – zmień nazwę pliku lub folderu. Fokus trafia do pola „Nowa nazwa”.
 - `F7` – utwórz folder. Fokus trafia do pola „Nazwa folderu”.
 - `F3` – otwórz podgląd dokumentu, tekstu lub odtwarzacz wskazanego pliku.

@@ -6664,6 +6664,7 @@ impl AppState {
 
         match clipboard_files::publish(self.hwnd, paths, system_operation, expected_sequence) {
             Ok(Some(sequence)) => {
+                let count = targets.len();
                 let (staging_dir, paths_for_clipboard) = match staging {
                     Some(staging) => {
                         let (directory, paths) = staging.keep();
@@ -6686,6 +6687,9 @@ impl AppState {
                 });
                 if remote_cut {
                     self.notify("Wycięto do schowka. Poza Amiga FM pliki zostaną wklejone jako kopie");
+                } else {
+                    let verb = if cut_mode { "Wycięto" } else { "Skopiowano" };
+                    self.notify_non_interrupting(format!("{verb} do schowka. {}", pluralized_elements(count)));
                 }
             }
             Ok(None) => {
@@ -6750,6 +6754,17 @@ impl AppState {
             moving,
             false,
         );
+        if !committed.is_empty() {
+            let done = committed.len();
+            let total = clipboard.entries.len();
+            let verb = if moving { "Przeniesiono" } else { "Wklejono" };
+            let count = if done == total {
+                pluralized_elements(done)
+            } else {
+                format!("{done} z {total}")
+            };
+            self.notify_non_interrupting(format!("{verb} {count}."));
+        }
         if !moving {
             return HashSet::new();
         }
