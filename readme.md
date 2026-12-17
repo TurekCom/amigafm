@@ -1,5 +1,21 @@
 # Amiga FM
 
+## Zaznaczenie w panelach plików
+
+Operacje grupowe obejmują widoczne zaznaczenie. Kiedy nie ma zaznaczenia, działają na wskazanej pozycji. Jeśli wszystkie zaznaczone pozycje są ukryte przez filtr, najpierw zmień filtr lub usuń zaznaczenie. W pytaniu o dwie lub trzy pozycje sprawdź ich nazwy. Po pełnym wykonaniu operacji grupowej usłyszysz liczbę elementów.
+
+- F5 – kopiuj zaznaczenie do drugiego panelu.
+- F6 – przenieś zaznaczenie do drugiego panelu.
+- Delete – przenieś zaznaczenie do Kosza Windows, jeśli jest dostępny.
+- F8 – przenieś zaznaczenie do Kosza Windows.
+- Shift+Delete – usuń trwale z pominięciem Kosza.
+- Shift+F8 – usuń trwale z pominięciem Kosza.
+- Escape – anuluj pytanie i zachowaj zaznaczenie.
+- F2 – zmień nazwę wskazanej pozycji.
+- F3 – otwórz podgląd wskazanego pliku.
+
+Potwierdzenia zależą od ustawień operacji plikowych. W oknie zarządzania ulubionymi usunięcie wpisu pozostawia plik na dysku. W archiwum usuwanie dotyczy wpisów archiwum.
+
 ## Kopiowanie i przenoszenie zaznaczenia
 
 W panelu plików zaznacz elementy, a potem skopiuj je albo wytnij. Po udanym zapisaniu plików w schowku usłyszysz liczbę elementów. Możesz przejść do innego folderu bez utraty zawartości schowka.

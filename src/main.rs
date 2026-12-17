@@ -6611,7 +6611,13 @@ impl AppState {
         if self.panels[panel].is_search_active() {
             let mut labels = paths.iter().take(3).map(|p| p.display().to_string()).collect::<Vec<_>>();
             if paths.len() > 3 { labels.push(format!("pozostałe: {}", paths.len() - 3)); }
-            labels.join("; ")
+            if paths.len() > 1 {
+                format!("{}, {}", pluralized_elements(paths.len()), labels.join(", "))
+            } else {
+                labels.join(", ")
+            }
+        } else if (2..=3).contains(&paths.len()) {
+            format!("{}, {}", pluralized_elements(paths.len()), confirmation_items(paths))
         } else {
             summarize_targets(paths)
         }
@@ -7546,6 +7552,10 @@ impl AppState {
         }
         if finished {
             self.remember_transfer_directory(&destination_dir, destination_remote.as_ref());
+            if show_prompt && targets.len() > 1 && committed.len() == targets.len() {
+                let verb = if move_mode { "Przeniesiono" } else { "Skopiowano" };
+                self.notify_non_interrupting(format!("{verb}. {}", pluralized_elements(committed.len())));
+            }
         }
         committed
     }
@@ -9961,6 +9971,9 @@ impl AppState {
             }
         }
         match outcome {
+            Ok(WorkerOutcome::Success) if completed_count > 1 => {
+                self.notify_non_interrupting(format!("Przeniesiono do Kosza Windows. {}", pluralized_elements(completed_count)));
+            }
             Ok(WorkerOutcome::Success) => self.notify_extra_action("Przeniesiono do Kosza Windows"),
             Ok(WorkerOutcome::Canceled) if completed_count > 0 => {
                 self.notify_non_interrupting("Anulowano. Część pozycji przeniesiono do Kosza Windows");
@@ -10096,6 +10109,8 @@ impl AppState {
             Some(Ok(true)) => {
                 if let Err(error) = targets.iter().try_for_each(|target| validate_path_removed(target)) {
                     self.report_error(error);
+                } else if targets.len() > 1 && deleted.removed.len() == targets.len() {
+                    self.notify_non_interrupting(format!("Usunięto trwale. {}", pluralized_elements(deleted.removed.len())));
                 } else {
                     self.notify_extra_action("Usunięto trwale");
                 }

@@ -170,7 +170,7 @@ impl AppState {
                 "Kopiuj do bieżącego folderu w archiwum drugiego panelu. Escape anuluje zapis przed podmianą archiwum. Fokus zostaje w panelu źródłowym"
             }
             PanelAction::Copy => {
-                "Kopiuj do drugiego panelu. Potwierdzenie podaje pliki i cel. Kopie między folderami NTFS zachowują dodatkowe strumienie. Strzałki odczytują szczegóły, a Escape przerywa operację. Fokus zostaje w panelu źródłowym"
+                "Kopiuj widoczne zaznaczenie lub wskazaną pozycję do drugiego panelu. Po skopiowaniu grupy usłyszysz liczbę elementów. Potwierdzenie podaje pliki i cel. Kopie między folderami NTFS zachowują dodatkowe strumienie. Strzałki odczytują szczegóły, a Escape przerywa operację. Fokus zostaje w panelu źródłowym"
             }
             PanelAction::Move if archive => {
                 "Przenieś pliki lub foldery z archiwum do lokalnego folderu drugiego panelu. Wpisy zostaną usunięte z archiwum po sprawdzeniu zapisanych kopii. Fokus zostaje w panelu źródłowym"
@@ -184,7 +184,7 @@ impl AppState {
                 "Przenieś do drugiego panelu na tym samym serwerze WebDAV. Ctrl+Z może cofnąć przeniesienie pliku na wolną ścieżkę, gdy serwer potwierdzi jego wersję. Fokus zostaje w panelu źródłowym"
             }
             PanelAction::Move => {
-                "Przenieś do drugiego panelu. Potwierdzenie podaje pliki i cel. Przy dłuższym przenoszeniu strzałki odczytują szczegóły, a Escape przerywa operację. Jeśli przeniesienie wymaga kopii, wykrycie zmiany źródła wstrzymuje jego usunięcie. Fokus zostaje w panelu źródłowym"
+                "Przenieś widoczne zaznaczenie lub wskazaną pozycję do drugiego panelu. Po przeniesieniu grupy usłyszysz liczbę elementów. Potwierdzenie podaje pliki i cel. Przy dłuższym przenoszeniu strzałki odczytują szczegóły, a Escape przerywa operację. Jeśli przeniesienie wymaga kopii, wykrycie zmiany źródła wstrzymuje jego usunięcie. Fokus zostaje w panelu źródłowym"
             }
             PanelAction::NewFolder if archive => "Utwórz pusty folder w bieżącym katalogu archiwum",
             PanelAction::NewFolder => "Utwórz folder w aktywnym panelu",
@@ -195,22 +195,22 @@ impl AppState {
                 "Usuń wpisy z archiwum. Cyfra od razu wykonuje wybór, Escape anuluje. Ctrl+Z przywraca wpisy w tej sesji"
             }
             PanelAction::Delete if !self.view_options.confirm_recycle => {
-                "Przenieś pliki lub foldery bezpośrednio do Kosza Windows. Przy odmowie podsumowanie podaje przyczynę"
+                "Przenieś widoczne zaznaczenie lub wskazaną pozycję bezpośrednio do Kosza Windows. Po przeniesieniu grupy usłyszysz liczbę elementów. Przy odmowie podsumowanie podaje przyczynę"
             }
             PanelAction::Delete if self.view_options.confirm_numbered_choice_with_enter => {
-                "Przenieś pliki lub foldery do Kosza Windows. Cyfra wskazuje odpowiedź. Enter zatwierdza. Escape anuluje. Przy odmowie podsumowanie podaje przyczynę"
+                "Przenieś widoczne zaznaczenie lub wskazaną pozycję do Kosza Windows. Cyfra wskazuje odpowiedź. Enter zatwierdza. Escape anuluje. Po przeniesieniu grupy usłyszysz liczbę elementów. Przy odmowie podsumowanie podaje przyczynę"
             }
             PanelAction::Delete => {
-                "Przenieś pliki lub foldery do Kosza Windows. Cyfra od razu wykonuje wybór. Escape anuluje. Przy odmowie podsumowanie podaje przyczynę"
+                "Przenieś widoczne zaznaczenie lub wskazaną pozycję do Kosza Windows. Cyfra od razu wykonuje wybór. Escape anuluje. Po przeniesieniu grupy usłyszysz liczbę elementów. Przy odmowie podsumowanie podaje przyczynę"
             }
             PanelAction::DeletePermanently if !self.view_options.confirm_permanent_delete => {
-                "Usuń pliki lub foldery trwale bez pytania. Trwałe usunięcie zamyka historię cofania"
+                "Usuń widoczne zaznaczenie lub wskazaną pozycję trwale, z pominięciem Kosza, bez pytania. Po usunięciu grupy usłyszysz liczbę elementów. Trwałe usunięcie zamyka historię cofania"
             }
             PanelAction::DeletePermanently if self.view_options.confirm_numbered_choice_with_enter => {
-                "Usuń pliki lub foldery trwale. Trwałe usunięcie zamyka historię cofania. Cyfra wskazuje odpowiedź. Enter zatwierdza. Escape anuluje"
+                "Usuń widoczne zaznaczenie lub wskazaną pozycję trwale, z pominięciem Kosza. Po usunięciu grupy usłyszysz liczbę elementów. Trwałe usunięcie zamyka historię cofania. Cyfra wskazuje odpowiedź. Enter zatwierdza. Escape anuluje"
             }
             PanelAction::DeletePermanently => {
-                "Usuń pliki lub foldery trwale. Trwałe usunięcie zamyka historię cofania. Cyfra od razu wykonuje wybór. Escape anuluje"
+                "Usuń widoczne zaznaczenie lub wskazaną pozycję trwale, z pominięciem Kosza. Po usunięciu grupy usłyszysz liczbę elementów. Trwałe usunięcie zamyka historię cofania. Cyfra od razu wykonuje wybór. Escape anuluje"
             }
             PanelAction::Refresh => {
                 "Odśwież aktywny panel. Odczyt liczby elementów można włączyć na karcie Dostępność. Przy nieudanym odświeżeniu folderu sieciowego zachowaj ostatnią wczytaną listę"
@@ -1272,6 +1272,62 @@ mod tests {
             for action in [PanelAction::ClipboardCopy, PanelAction::ClipboardCut] {
                 assert!(app.action_unavailable(index, action).is_some());
                 assert!(!app.shortcut_help_entries(index).any(|e| e.target == Target::Panel(action)));
+            }
+        }
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
+    fn batch_keys_use_the_visible_range_in_both_panels() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F5, VK_F6, VK_F8, VK_DELETE};
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.nvda = NvdaController::silent();
+        let root = std::env::temp_dir();
+        let paths = ["A.txt", "B.txt", "C.txt", "D.txt"].map(|name| root.join(name));
+        for panel in &mut app.panels {
+            panel.location = PanelLocation::Filesystem(root.clone());
+            panel.entries = paths.iter().map(|path| {
+                let mut file = PanelEntry::loading();
+                file.path = Some(path.clone());
+                file.kind = EntryKind::File;
+                file
+            }).collect();
+            panel.filter.rebuild(&panel.entries);
+            panel.selected = 0;
+        }
+        for index in 0..2 {
+            unsafe {
+                app.extend_panel_selection(index, true);
+                app.extend_panel_selection(index, true);
+            }
+            app.panels[index].set_selection(3);
+            let selected = app.recursive_targets(index).unwrap();
+            assert_eq!(selected, &paths[..3]);
+            assert_eq!(app.operation_selection(index, &selected), "3 elementy, A.txt, B.txt, C.txt");
+            for (key, modifiers, action) in [
+                (VK_DELETE, Modifiers::SHIFT, PanelAction::DeletePermanently),
+                (VK_F8, Modifiers::SHIFT, PanelAction::DeletePermanently),
+                (VK_F5, Modifiers::NONE, PanelAction::Copy),
+                (VK_F6, Modifiers::NONE, PanelAction::Move),
+                (VK_DELETE, Modifiers::NONE, PanelAction::Delete),
+                (VK_F8, Modifiers::NONE, PanelAction::Delete),
+            ] {
+                assert_eq!(app.shortcut_action(key, modifiers), Some(action));
+                let enabled = action != PanelAction::Delete || app.recycle_selection_available(index);
+                assert_eq!(app.action_unavailable(index, action).is_none(), enabled);
+                let description = app.description_for_panel(index, action);
+                assert!(description.contains("widoczne zaznaczenie") && description.contains("liczbę elementów"));
+                let menu = panel_commands::menu_id_for_action(action).unwrap();
+                assert_eq!(app.menu_command_available(index, menu), enabled);
+                assert_eq!(app.shortcut_help_entries(index).any(|e| e.target == Target::Panel(action)
+                    && e.label.contains(description)), enabled);
+                if enabled {
+                    assert_eq!(app.palette_description(index, Target::Menu(menu)), Some(description));
+                    assert_eq!(app.palette_description(index, Target::Panel(action)), Some(description));
+                }
             }
         }
         unsafe {
