@@ -1295,8 +1295,9 @@ impl Picker<'_> {
         let worker_cancel = Arc::clone(&cancelled);
         let (sender, result) = mpsc::channel();
         let handle = hwnd as usize;
+        let options = self.files.as_ref().map(|files| files.options).unwrap_or_default();
         if std::thread::Builder::new().spawn(move || {
-            let details = super::file_details::inspect_list_path(worker_path, Arc::clone(&worker_cancel), manual);
+            let details = super::file_details::inspect_list_path(worker_path, Arc::clone(&worker_cancel), manual, options);
             if !worker_cancel.load(Ordering::Acquire) && sender.send(details).is_ok() {
                 unsafe { PostMessageW(handle as HWND, FILE_DETAILS_READY, 0, 0) };
             }
@@ -1323,7 +1324,7 @@ impl Picker<'_> {
         let key = message.wParam as u16;
         let mods = panel_key_modifiers();
         let command = files.bindings.action_for_key(key, mods);
-        if focus == self.list && key == VK_LEFT && mods == Modifiers::NONE {
+        if focus == self.list && command == Some(PanelAction::FileDetails) {
             self.start_details(hwnd, true);
             return true;
         }
@@ -1564,9 +1565,13 @@ impl Picker<'_> {
                         }
                     }
                     if let Some((_, path)) = self.selected_file() && let Some(files) = &self.files {
-                        help.push_str(" Strzałka w lewo odczytuje parametry.");
-                        if super::exe_details::is_executable(path) {
-                            help.push_str(" Dla lokalnego pliku EXE odczytuje także metadane firmy i podpis.");
+                        let details=files.bindings.labels(PanelAction::FileDetails);
+                        if !details.is_empty() {
+                            help.push_str(&format!(" {details} odczytuje szczegóły w kolejności z karty Odczyt."));
+                            if super::exe_details::is_executable(path) && files.options.reads(
+                                super::detail_order::Scope::File, super::detail_order::Field::Signature) {
+                                help.push_str(" Dla lokalnego pliku EXE odczytuje także metadane firmy i podpis.");
+                            }
                         }
                         let folder = files.bindings.labels(PanelAction::ReadContainingFolder);
                         if !folder.is_empty() {

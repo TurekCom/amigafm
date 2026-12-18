@@ -1,4 +1,4 @@
-use std::ffi::c_void;
+use super::{ViewOptions, audio_summary, detail_order::{Field, Scope}};
 use std::io::{BufRead, BufReader};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
@@ -21,34 +21,24 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 
 use super::{
-    AppState, BASS_DEVICE_NO_SOUND, BASS_POS_BYTE, BASS_UNICODE, BassBool, BassHandle, BassRuntime,
+    AppState, BassRuntime,
     ComApartment, EntryKind, HWND, MediaPreviewCommand, MediaPreviewEvent, PanelEntry,
     PanelLocation, PostMessageW, WM_MEDIA_PREVIEW_EVENT, exe_details, format_bytes, fs, io,
-    is_media_extension, load_bass_symbol, media_window, path_wide, thread,
+    is_media_extension, media_window, path_wide, thread,
 };
-
-const BASS_STREAM_DECODE: u32 = 0x20_0000;
-const BASS_ATTRIB_BITRATE: u32 = 12;
 
 const OFFLINE: u32 = FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 const LINK_OR_OFFLINE: u32 = OFFLINE | FILE_ATTRIBUTE_REPARSE_POINT;
-pub(super) const FOLDER_DETAILS: &str = "Oblicz liczbę plików i podfolderów oraz ich łączny rozmiar";
-pub(super) const FOLDER_WITH_TEXT: &str = "Oblicz liczbę plików i podfolderów oraz ich łączny rozmiar. W lokalnych dokumentach tekstowych, DOCX i EPUB policz też znaki ze spacjami i wyrazy";
-
-#[repr(C)]
-struct ChannelInfo {
-    frequency: u32,
-    channels: u32,
-    flags: u32,
-    channel_type: u32,
-    original_resolution: u32,
-    plugin: u32,
-    sample: u32,
-    filename: *const u8,
+pub(super) const FOLDER_DETAILS: &str = "Odczytaj szczegóły folderu wybrane na karcie Odczyt, w tym łączny czas lokalnych nagrań";
+pub(super) const FOLDER_WITH_TEXT: &str = "Odczytaj szczegóły folderu wybrane na karcie Odczyt, w tym łączny czas lokalnych nagrań oraz znaki ze spacjami i wyrazy w dokumentach";
+pub(super) fn folder_help(options: ViewOptions) -> &'static str {
+    match (options.reads(Scope::Directory, Field::Duration), options.count_folder_text) {
+        (true, true) => FOLDER_WITH_TEXT,
+        (true, false) => FOLDER_DETAILS,
+        (false, true) => "Odczytaj szczegóły folderu wybrane na karcie Odczyt, w tym znaki ze spacjami i wyrazy w dokumentach",
+        (false, false) => "Odczytaj szczegóły folderu wybrane na karcie Odczyt",
+    }
 }
-
-type GetAttribute = unsafe extern "system" fn(BassHandle, u32, *mut f32) -> BassBool;
-type GetChannelInfo = unsafe extern "system" fn(BassHandle, *mut ChannelInfo) -> BassBool;
 
 pub(super) struct MediaRequest {
     panel: usize,
@@ -56,6 +46,7 @@ pub(super) struct MediaRequest {
     file_path: PathBuf,
     logical_size: Option<u64>,
     manual: bool,
+    options: ViewOptions,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -73,15 +64,11 @@ impl AppState {
         }
         let local_file = local_detail_path(entry, &panel_model.location);
         let logical_size = entry.size_bytes;
-        let summary = logical_size.map_or_else(
-            || "Brak danych o pliku.".to_owned(),
-            |bytes| format!("{}.", spoken_size(bytes)),
-        );
-        if interrupt {
-            self.notify(summary);
-        } else {
-            self.notify_non_interrupting(summary);
-        }
+        let basic = self.view_options.sentence(Scope::File, |field| match field {
+            Field::Size => logical_size.map(spoken_size),
+            Field::Name => Some(entry.name.clone()),
+            _ => None,
+        });
         if let (Some((entry_path, file_path)), Some(preview)) = (local_file, &self.media_preview) {
             if let Some(previous) = self.file_details_cancel.take() {
                 previous.store(true, Ordering::Relaxed);
@@ -94,6 +81,7 @@ impl AppState {
                 file_path,
                 logical_size,
                 manual: interrupt,
+                options: self.view_options,
                 cancelled: cancelled.clone(),
             };
             let dispatched = if audio {
@@ -115,8 +103,10 @@ impl AppState {
             };
             if dispatched {
                 self.file_details_cancel = Some(cancelled);
+                return;
             }
         }
+        if interrupt { self.notify(basic); } else { self.notify_non_interrupting(basic); }
     }
 
     fn announce_folder_details(&mut self, panel: usize, path: PathBuf) {
@@ -129,14 +119,14 @@ impl AppState {
             entry_path: path.clone(),
             file_path: path,
             logical_size: None,
-            manual: false,
+            manual: true,
+            options: self.view_options,
             cancelled: cancelled.clone(),
         };
         let show_hidden = self.view_options.show_hidden;
-        let count_text = self.view_options.count_folder_text;
         self.notify_extra_action("Obliczam zawartość folderu");
         let started = thread::Builder::new().name("amigafm-folder-details".into()).spawn(move || {
-            let summary = folder_summary(&request.file_path, show_hidden, count_text, &request.cancelled);
+            let summary = folder_details(&request.file_path, show_hidden, request.options, &request.cancelled);
             if !request.cancelled.load(Ordering::Relaxed) {
                 let details = summary.unwrap_or_else(|_| "Nie można odczytać zawartości folderu.".to_owned());
                 if events.send(MediaPreviewEvent::FileInspected(request, details)).is_ok() {
@@ -167,12 +157,11 @@ impl AppState {
                 .and_then(|entry| entry.path.as_deref())
                 == Some(&request.entry_path)
         {
-            if panel.selected_entry().is_some_and(|entry| entry.kind == EntryKind::Directory) {
-                self.set_status(details.to_owned());
+            if request.manual {
+                self.notify(details);
             } else {
-                self.set_status(format!("{} {details}", self.status_line));
+                self.notify_non_interrupting(details);
             }
-            self.nvda.speak_non_interrupting(details);
         } else {
             self.file_details_cancel = None;
         }
@@ -185,7 +174,13 @@ pub(super) fn can_inspect_folder(entry: &PanelEntry, location: &PanelLocation) -
         && entry.path.as_deref().is_some_and(Path::is_absolute)
 }
 
+#[cfg(test)]
 fn folder_summary(path: &Path, show_hidden: bool, count_text: bool, cancel: &AtomicBool) -> io::Result<String> {
+    let options = ViewOptions { count_folder_text: count_text, ..Default::default() };
+    folder_details(path, show_hidden, options, cancel)
+}
+
+fn folder_details(path: &Path, show_hidden: bool, options: ViewOptions, cancel: &AtomicBool) -> io::Result<String> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir() {
         return Err(io::Error::other("Pozycja nie jest folderem"));
@@ -195,7 +190,10 @@ fn folder_summary(path: &Path, show_hidden: bool, count_text: bool, cancel: &Ato
     }
     let mut total = super::ItemCounts::default();
     let mut skipped = false;
-    let mut articles = (count_text && is_drive_path(path) && is_local_volume(path))
+    let local = is_drive_path(path) && is_local_volume(path);
+    let mut durations = (local && options.reads(Scope::Directory, Field::Duration))
+        .then(audio_summary::Folder::default);
+    let mut articles = (local && options.reads(Scope::Directory, Field::Text))
         .then(FolderText::default);
     super::walk_entries_skipping(path, true, show_hidden, cancel, OFFLINE, |path, entry| {
         if entry.is_dir() {
@@ -203,21 +201,32 @@ fn folder_summary(path: &Path, show_hidden: bool, count_text: bool, cancel: &Ato
         } else if entry.is_file() {
             total.files += 1;
             total.bytes = total.bytes.saturating_add(entry.len());
+            if let Some(durations) = &mut durations {
+                durations.include(&path, &entry, cancel);
+            }
             if let Some(articles) = &mut articles {
                 articles.include(&path, &entry, cancel);
             }
         }
         true
     }, |_, _| skipped = true)?;
-    let size = format_bytes(total.bytes).replace('.', ",");
-    let files = super::pluralized_files(total.files);
-    let folders = super::pluralized_directories(total.directories);
-    let suffix = if skipped { " Część pozycji pominięto." } else { "" };
     if cancel.load(Ordering::Relaxed) {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    let text = articles.map_or_else(String::new, |counts| counts.summary(skipped));
-    Ok(format!("{files}, {folders}, {size}.{suffix}{text}"))
+    let parts=options.detail_parts(Scope::Directory, |f| match f {
+        Field::Duration => durations.as_ref().and_then(|d| d.summary(skipped)),
+        Field::Name => path.file_name().and_then(|s|s.to_str()).map(str::to_string),
+        Field::Files => Some(super::pluralized_files(total.files)),
+        Field::Subfolders => Some(super::pluralized_directories(total.directories)),
+        Field::Size => Some(format_bytes(total.bytes).replace('.', ",")),
+        Field::Text => articles.as_ref().map(|counts| counts.summary(skipped).trim().trim_end_matches('.').to_string()),
+        _ => None,
+    });
+    let mut result = parts.join(", ").trim_end_matches('.').to_string();
+    if result.is_empty(){result="Brak dostępnych informacji w wybranych polach".into();}
+    result.push('.');
+    if skipped { result.push_str(" Część pozycji pominięto."); }
+    Ok(result)
 }
 
 fn local_detail_path(entry: &PanelEntry, location: &PanelLocation) -> Option<(PathBuf, PathBuf)> {
@@ -274,74 +283,67 @@ impl MediaRequest {
         allocation_label(self.logical_size, allocation_size(&self.file_path)?)
     }
 
-    fn finish(&self, fields: impl Iterator<Item = String>) -> Option<String> {
-        let text = fields.collect::<Vec<_>>().join(" ");
-        (!self.cancelled.load(Ordering::Relaxed) && !text.is_empty()).then_some(text)
+    fn describe(&self, audio:audio_summary::Audio, local:bool) -> Option<String> {
+        if self.cancelled.load(Ordering::Acquire) { return None; }
+        let result = self.options.sentence(Scope::File, |field| {
+            if self.cancelled.load(Ordering::Acquire) {return None;}
+            match field {
+                Field::Duration => audio.duration.clone(),
+                Field::Bitrate => audio.bitrate.clone(),
+                Field::Frequency => audio.frequency.clone(),
+                Field::Channels => audio.channels.clone(),
+                Field::Size => self.logical_size.map(spoken_size),
+                Field::Name => self.entry_path.file_name().and_then(|s|s.to_str()).map(str::to_string),
+                Field::Allocated if local => self.allocation_label(),
+                Field::Signature if self.manual && exe_details::is_executable(&self.file_path) => {
+                    Some(if local && self.can_read_content() {
+                        exe_details::inspect(&self.file_path, &self.cancelled)
+                    } else { "Szczegóły podpisu tego pliku są teraz niedostępne.".into() })
+                }
+                Field::Dimensions if local && is_image(&self.file_path) && self.can_read_content() =>
+                    image_detail_label(&self.file_path),
+                Field::Text if local && media_window::is_text(&self.file_path) && self.can_read_content() => {
+                    fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_NO_RECALL)
+                        .open(&self.file_path)
+                        .and_then(|file| count_text(BufReader::new(file), &self.cancelled))
+                        .ok().map(|counts| counts.label())
+                }
+                Field::Text if local && self.manual => {
+                    use super::document_preview::Format;
+                    match Format::for_path(&self.file_path) {
+                        Some(format @ (Format::Word | Format::Epub | Format::Pdf)) if self.can_read_content() =>
+                            Some(document_count_label(&self.file_path, format, &self.cancelled)
+                                .unwrap_or_else(|_| "Nie można odczytać całej treści do policzenia znaków i wyrazów.".into())),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        });
+        (!self.cancelled.load(Ordering::Acquire)).then_some(result)
     }
 
     fn inspect_non_audio(&self) -> Option<String> {
-        if !self.is_available() {
-            return None;
-        }
-        let allocation = self.allocation_label();
-        let signature = self.manual && exe_details::is_executable(&self.file_path);
-        let content = if self.cancelled.load(Ordering::Relaxed) {
-            None
-        } else if !self.can_read_content() {
-            signature.then(|| "Szczegóły podpisu tego pliku są teraz niedostępne.".to_owned())
-        } else if signature {
-            Some(exe_details::inspect(&self.file_path, &self.cancelled))
-        } else if media_window::is_text(&self.file_path) {
-            fs::File::open(&self.file_path)
-                .and_then(|file| count_text(BufReader::new(file), &self.cancelled))
-                .ok().map(|counts| counts.label())
-        } else if self.manual {
-            match super::document_preview::Format::for_path(&self.file_path) {
-                Some(format @ (super::document_preview::Format::Word
-                    | super::document_preview::Format::Epub | super::document_preview::Format::Pdf)) => {
-                    Some(document_count_label(&self.file_path, format, &self.cancelled)
-                        .unwrap_or_else(|_| "Nie można odczytać całej treści do policzenia znaków i wyrazów.".into()))
-                }
-                _ => image_detail_label(&self.file_path),
-            }
-        } else {
-            image_detail_label(&self.file_path)
-        };
-        self.finish(allocation.into_iter().chain(content))
+        self.describe(Default::default(), self.is_available())
     }
 
     pub(super) fn inspect(&self, playback: Option<&BassRuntime>) -> Option<String> {
-        if !self.is_available() {
-            return None;
-        }
-        let allocation = self.allocation_label();
-        let audio = unsafe {
-            if !self.can_read_content() || self.cancelled.load(Ordering::Relaxed) {
-                None
-            } else if let Some(bass) = playback {
-                read_audio_details(bass, &self.file_path)
-            } else if let Ok(bass) = BassRuntime::load(BASS_DEVICE_NO_SOUND) {
-                let details = read_audio_details(&bass, &self.file_path);
-                bass.shutdown();
-                details
-            } else {
-                None
-            }
-        };
-        self.finish(allocation.into_iter().chain(audio))
+        let local = self.is_available();
+        let wanted = [Field::Duration, Field::Bitrate, Field::Frequency, Field::Channels]
+            .iter().any(|&f| self.options.reads(Scope::File,f));
+        let audio = if wanted && local && self.can_read_content() {
+            audio_summary::file(playback, &self.file_path, &self.cancelled)
+        } else { Default::default() };
+        self.describe(audio,local)
     }
 }
 
-pub(super) fn inspect_list_path(path: PathBuf, cancelled: Arc<AtomicBool>, manual: bool) -> Option<String> {
-    if cancelled.load(Ordering::Acquire) {
-        return None;
-    }
-    let bytes = fs::metadata(&path).ok().filter(|metadata| metadata.is_file())?.len();
+pub(super) fn inspect_list_path(path: PathBuf, cancelled: Arc<AtomicBool>, manual: bool, options: ViewOptions) -> Option<String> {
+    if cancelled.load(Ordering::Acquire) { return None; }
+    let bytes = fs::symlink_metadata(&path).ok().filter(|metadata| metadata.is_file())?.len();
     let audio = is_media_extension(&path);
-    let request = MediaRequest { panel: 0, entry_path: path.clone(), file_path: path, logical_size: Some(bytes), manual: manual, cancelled: cancelled.clone() };
-    let details = if audio { request.inspect(None) } else { request.inspect_non_audio() };
-    let size = spoken_size(bytes);
-    (!cancelled.load(Ordering::Acquire)).then(|| details.map_or_else(|| format!("{size}."), |details| format!("{size}. {details}")))
+    let request = MediaRequest { panel: 0, entry_path: path.clone(), file_path: path, logical_size: Some(bytes), manual, options, cancelled };
+    if audio { request.inspect(None) } else { request.inspect_non_audio() }
 }
 
 fn spoken_size(bytes: u64) -> String {
@@ -622,60 +624,6 @@ fn count_text(mut reader: impl BufRead, canceled: &AtomicBool) -> io::Result<Tex
     }
 }
 
-unsafe fn read_audio_details(bass: &BassRuntime, path: &Path) -> Option<String> {
-    let filename = path_wide(path);
-    let stream = (bass.stream_create_file)(
-        0,
-        filename.as_ptr().cast::<c_void>(),
-        0,
-        0,
-        BASS_UNICODE | BASS_STREAM_DECODE,
-    );
-    if stream == 0 {
-        return None;
-    }
-    let mut fields = Vec::new();
-    if let Some(transport) = &bass.transport
-        && let Some(seconds) = transport.seconds(stream, (transport.length)(stream, BASS_POS_BYTE))
-    {
-        fields.push(media_window::time(seconds as u64));
-    }
-    if let Ok(read_attribute) =
-        load_bass_symbol::<GetAttribute>(&bass._library, b"BASS_ChannelGetAttribute\0")
-    {
-        let mut bitrate = 0.0;
-        if read_attribute(stream, BASS_ATTRIB_BITRATE, &mut bitrate) != 0
-            && bitrate.is_finite()
-            && bitrate >= 0.5
-        {
-            fields.push(format!("{bitrate:.0} kilobitów na sekundę"));
-        }
-    }
-    if let Ok(read_info) =
-        load_bass_symbol::<GetChannelInfo>(&bass._library, b"BASS_ChannelGetInfo\0")
-    {
-        let mut info = std::mem::MaybeUninit::uninit();
-        if read_info(stream, info.as_mut_ptr()) != 0 {
-            let info = info.assume_init();
-            if info.frequency > 0 {
-                let khz = format!("{:.3}", f64::from(info.frequency) / 1000.0);
-                let khz = khz
-                    .trim_end_matches('0')
-                    .trim_end_matches('.')
-                    .replace('.', ",");
-                fields.push(format!("{khz} kHz"));
-            }
-            match info.channels {
-                0 => {}
-                1 => fields.push("Mono".to_owned()),
-                2 => fields.push("Stereo".to_owned()),
-                count => fields.push(format!("{count} kanałów")),
-            }
-        }
-    }
-    let _ = (bass.stream_free)(stream);
-    (!fields.is_empty()).then(|| format!("{}.", fields.join(". ")))
-}
 
 #[cfg(test)]
 mod tests {
@@ -687,6 +635,57 @@ mod tests {
         assert_eq!(allocation_label(Some(552 * 1024 - 20), 552 * 1024), None);
         assert_eq!(allocation_label(Some(552 * 1024), 552 * 1024), None);
         assert_eq!(allocation_label(Some(551 * 1024), 552 * 1024).as_deref(), Some("552 KB na dysku."));
+    }
+
+    #[test]
+    #[ignore = "Wymaga lokalnych bibliotek BASS i AMIGAFM_FFMPEG_EXE. Próbki składają się z ciszy."]
+    fn mixed_audio_and_documents_follow_requested_order() {
+        let root = tempfile::tempdir().unwrap();
+        let music = root.path().join("Muzyka");
+        fs::create_dir(&music).unwrap();
+        let mp3 = root.path().join("Próba.mp3");
+        let flac = music.join("Drugi utwór.FLAC");
+        let ffmpeg = std::env::var_os("AMIGAFM_FFMPEG_EXE").unwrap();
+        for (path, seconds, codec) in [(&mp3, "3", "libmp3lame"), (&flac, "4", "flac")] {
+            let command = std::process::Command::new(&ffmpeg)
+                .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+                       "-t", seconds, "-c:a", codec, "-b:a", "128k", "-threads", "1"])
+                .arg(path).output().unwrap();
+            assert!(command.status.success(), "{}", String::from_utf8_lossy(&command.stderr));
+        }
+        fs::write(root.path().join("Artykuł.txt"), "ę żół").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut options = ViewOptions::default();
+        let inspect = |view| inspect_list_path(mp3.clone(), Arc::clone(&cancel), true, view).unwrap();
+        let first = inspect(options);
+        eprintln!("MP3 {first}");
+        assert!(first.starts_with("3 sekundy. 128 kbps."), "{first}");
+        assert!(first.contains("44,1 kHz. Stereo."), "{first}");
+        let other = inspect_list_path(flac, Arc::clone(&cancel), true, options).unwrap();
+        eprintln!("FLAC {other}");
+        assert!(other.starts_with("4 sekundy."), "{other}");
+        options.move_field(Scope::File, 2, 1);
+        options.move_field(Scope::File, 1, 0);
+        options.set_field(Scope::File, Field::Bitrate, false);
+        let reordered = inspect(options);
+        assert!(reordered.starts_with(&spoken_size(fs::metadata(&mp3).unwrap().len())));
+        assert!(!reordered.contains("kbps"));
+        let summary = folder_details(root.path(), false, options, &cancel).unwrap();
+        eprintln!("Folder {summary}");
+        assert!(summary.starts_with("Łączny czas nagrań 7 sekund, 3 pliki, 1 katalog"), "{summary}");
+        assert!(summary.ends_with("5 znaków ze spacjami. 2 wyrazy."), "{summary}");
+        options.set_field(Scope::Directory, Field::Duration, false);
+        let short = folder_details(root.path(), false, options, &cancel).unwrap();
+        assert!(!short.contains("czas nagrań"));
+        assert!(!folder_help(options).contains("czas"));
+        assert!(short.contains("5 znaków ze spacjami"));
+        options.set_field(Scope::Directory, Field::Text, false);
+        let terse = folder_details(root.path(), false, options, &cancel).unwrap();
+        assert!(!terse.contains("znaków"));
+        assert!(!folder_help(options).contains("znaki"));
+        cancel.store(true, Ordering::Release);
+        assert!(inspect_list_path(mp3, cancel, true, options).is_none());
+        audio_summary::shutdown();
     }
 
     #[test]

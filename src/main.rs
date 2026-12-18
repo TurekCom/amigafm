@@ -5,6 +5,7 @@ mod admin_launch;
 mod application_update;
 mod audio_clip;
 mod audio_conversion;
+mod audio_summary;
 mod archive_edit;
 mod archive_incoming;
 mod archive_move;
@@ -22,6 +23,7 @@ mod favorites;
 mod file_apps;
 mod file_creation;
 mod file_details;
+mod detail_order;
 mod file_results;
 mod file_undo;
 mod legacy_word_preview;
@@ -438,6 +440,7 @@ struct ViewOptions {
     announce_collection_details: bool,
     announce_folder_item_count: bool,
     count_folder_text: bool,
+    reading: detail_order::Reading,
     confirm_numbered_choice_with_enter: bool,
     confirm_recycle: bool,
     confirm_permanent_delete: bool,
@@ -468,6 +471,7 @@ impl Default for ViewOptions {
             announce_collection_details: false,
             announce_folder_item_count: false,
             count_folder_text: true,
+            reading: detail_order::Reading::default(),
             confirm_numbered_choice_with_enter: false,
             confirm_recycle: true,
             confirm_permanent_delete: true,
@@ -2117,53 +2121,11 @@ impl PanelEntry {
     }
 
     fn spoken_details(&self, view_options: ViewOptions) -> Vec<String> {
-        let mut details = Vec::new();
-        if view_options.show_size && matches!(self.kind, EntryKind::File) {
-            if let Some(size) = self.size_bytes {
-                details.push(format!("rozmiar {}", format_bytes(size)));
-            }
-        }
-        if view_options.show_type && matches!(self.kind, EntryKind::File) {
-            if let Some(kind) = &self.type_label {
-                details.push(format!("typ {kind}"));
-            }
-        }
-        if view_options.show_created {
-            if let Some(created) = &self.created_label {
-                details.push(format!("data utworzenia {created}"));
-            }
-        }
-        if view_options.show_modified {
-            if let Some(modified) = &self.modified_label {
-                details.push(format!("data modyfikacji {modified}"));
-            }
-        }
-        details
+        view_options.detail_parts(detail_order::Scope::Row, |field| self.metadata_detail(field, false))
     }
 
     fn visual_details(&self, view_options: ViewOptions) -> Vec<String> {
-        let mut details = Vec::new();
-        if view_options.show_size {
-            if let Some(size) = self.size_bytes {
-                details.push(format!("rozmiar {}", format_bytes(size)));
-            }
-        }
-        if view_options.show_type {
-            if let Some(kind) = &self.type_label {
-                details.push(format!("typ {kind}"));
-            }
-        }
-        if view_options.show_created {
-            if let Some(created) = &self.created_label {
-                details.push(format!("utw. {created}"));
-            }
-        }
-        if view_options.show_modified {
-            if let Some(modified) = &self.modified_label {
-                details.push(format!("modyf. {modified}"));
-            }
-        }
-        details
+        view_options.detail_parts(detail_order::Scope::Row, |field| self.metadata_detail(field, true))
     }
 
     fn accessible_label(&self, marked: bool, view_options: ViewOptions, result_folder: Option<&Path>) -> String {
@@ -4293,6 +4255,7 @@ fn media_preview_worker(
                         runtime.shutdown();
                     }
                 }
+                audio_summary::shutdown();
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -4830,7 +4793,7 @@ impl AppState {
         self.create_filter_controls(1)?;
         self.panels[1].label_hwnd = create_static(self.hwnd, IDC_RIGHT_LABEL)?;
         self.panels[1].list_hwnd = create_listbox(self.hwnd, IDC_RIGHT_LIST)?;
-        self.status_hwnd = create_static(self.hwnd, IDC_STATUS)?;
+        self.status_hwnd = create_status_bar(self.hwnd)?;
 
         for panel_index in 0..2 {
             SendMessageW(
@@ -4907,7 +4870,9 @@ impl AppState {
     fn update_status_control(&self) {
         if !self.status_hwnd.is_null() {
             unsafe {
-                SetWindowTextW(self.status_hwnd, wide(&self.status_line).as_ptr());
+                use windows_sys::Win32::UI::Controls::SB_SETTEXTW;
+                SendMessageW(self.status_hwnd, SB_SETTEXTW, 0, wide(&self.status_line).as_ptr() as LPARAM);
+                self.update_detail_title(false);
             }
         }
     }
@@ -4971,7 +4936,8 @@ impl AppState {
 
     fn announce_selection(&mut self) {
         let message = self.panels[self.active_panel].selection_announcement(self.view_options);
-        self.notify(message);
+        self.set_status(self.navigation_status(&message));
+        self.nvda.speak(&message);
         unsafe {
             self.update_media_preview_for_focus();
         }
@@ -4984,7 +4950,7 @@ impl AppState {
         if GetForegroundWindow() == self.hwnd && GetFocus() == panel.list_hwnd {
             // The focused Win32 list reports the new row through its own accessibility events.
             let message = panel.selection_announcement(self.view_options);
-            self.set_status(message);
+            self.set_status(self.navigation_status(&message));
             self.update_media_preview_for_focus();
         } else {
             self.announce_selection();
@@ -5448,6 +5414,7 @@ impl AppState {
     unsafe fn activate_panel(&mut self, panel_index: usize, announce: bool) {
         if self.active_panel != panel_index {
             self.active_panel = panel_index;
+            self.update_detail_title(false);
             if announce {
                 self.announce_panel_for(panel_index);
             }
@@ -15699,6 +15666,16 @@ where
             }
         },
     )
+}
+
+unsafe fn create_status_bar(parent: HWND) -> Result<HWND,String> {
+    use windows_sys::Win32::UI::Controls::{InitCommonControlsEx, INITCOMMONCONTROLSEX, ICC_BAR_CLASSES, CCS_NORESIZE, CCS_NOPARENTALIGN};
+    let controls=INITCOMMONCONTROLSEX{dwSize:std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,dwICC:ICC_BAR_CLASSES};
+    if InitCommonControlsEx(&controls)==0 { return Err(last_error_message("Nie można przygotować paska stanu")); }
+    let bar=CreateWindowExW(0, wide("msctls_statusbar32").as_ptr(), null(),
+        WS_CHILD | WS_VISIBLE | CCS_NORESIZE as u32 | CCS_NOPARENTALIGN as u32, 0,0,0,0,parent,
+        IDC_STATUS as HMENU, GetModuleHandleW(null()), null_mut());
+    if bar.is_null(){Err(last_error_message("Nie można utworzyć paska stanu"))}else{Ok(bar)}
 }
 
 unsafe fn create_static(parent: HWND, id: i32) -> Result<HWND, String> {

@@ -264,7 +264,7 @@ impl AppState {
             PanelAction::CheckUpdate => {
                 "Sprawdź aktualizację Amiga FM wraz z FFmpeg, FFprobe i Pandoc. Escape anuluje pobieranie. Alt+U sprawdza pakiet i uruchamia instalator po zapisaniu kopii ustawień. Podczas synchronizacji WebDAV możesz ponowić próbę po zakończeniu zapisu"
             }
-            PanelAction::Preferences => "Otwórz ustawienia Amiga FM. Ctrl+Tab przechodzi między kartami, między innymi Skróty klawiszowe, Dostępność, Audio i Operacje plikowe. Alt+Z zapisuje ustawienia",
+            PanelAction::Preferences => "Otwórz ustawienia Amiga FM. Ctrl+Tab zmienia kartę. Na karcie Odczyt wybierz miejsce odczytu. Spacja przełącza pole, Alt ze strzałką w górę lub w dół zmienia jego miejsce. Alt+Z zapisuje ustawienia",
             PanelAction::SystemContextMenu => "Otwórz klasyczne menu kontekstowe Windows. Zmień nazwę otwiera pole edycji dla jednej pozycji",
             PanelAction::CopyPath => "Skopiuj pełne ścieżki zaznaczonych pozycji jako tekst",
             PanelAction::WindowsShare => "Otwórz systemowy panel udostępniania dla wskazanego pliku",
@@ -324,12 +324,8 @@ impl AppState {
             PanelAction::Properties => "Pokaż właściwości pliku lub folderu",
             PanelAction::FileDetails if self.panels[panel_index].selected_entry().is_some_and(|entry| {
                 file_details::can_inspect_folder(entry, &self.panels[panel_index].location)
-            }) => if self.view_options.count_folder_text {
-                file_details::FOLDER_WITH_TEXT
-            } else {
-                file_details::FOLDER_DETAILS
-            },
-            PanelAction::FileDetails => "Odczytaj rozmiar i parametry pliku, na przykład wymiary, liczbę znaków ze spacjami i wyrazów w dokumentach, parametry audio lub podpis lokalnego EXE. Miejsce na dysku jest podawane, gdy jego odczytana wartość jest inna",
+            }) => file_details::folder_help(self.view_options),
+            PanelAction::FileDetails => "Odczytaj dostępne szczegóły pliku wybrane na karcie Odczyt. Możesz wybrać między innymi czas trwania, bitrate, rozmiar, znaki ze spacjami i wyrazy w dokumentach, wymiary obrazu lub podpis lokalnego EXE",
             PanelAction::FileDates => "Odczytaj daty modyfikacji i utworzenia wskazanego pliku lub folderu, gdy są dostępne",
             PanelAction::CreateArchive => "Spakuj wybrane pliki lub foldery. W oknie wybierz format, nazwę i kompresję. Fokus pozostaje w panelu źródłowym",
             PanelAction::ExtractArchive => "Wypakuj archiwum lub zaznaczone pozycje z archiwum do lokalnego folderu drugiego panelu. Fokus zostaje w panelu źródłowym",
@@ -2611,7 +2607,7 @@ mod tests {
             Some(file_details::FOLDER_WITH_TEXT)
         );
         assert!(app.shortcut_help_entries(1).any(|entry| {
-            entry.target == Target::Panel(action) && entry.label.contains("oraz ich łączny rozmiar")
+            entry.target == Target::Panel(action) && entry.label.contains("łączny czas lokalnych nagrań")
         }));
         app.view_options.count_folder_text = false;
         assert_eq!(
@@ -2669,7 +2665,7 @@ mod tests {
                 Modifiers::CONTROL,
                 "Ctrl+przecinek",
                 "Ustawienia",
-                "Otwórz ustawienia Amiga FM. Ctrl+Tab przechodzi między kartami, między innymi Skróty klawiszowe, Dostępność, Audio i Operacje plikowe. Alt+Z zapisuje ustawienia",
+                "Otwórz ustawienia Amiga FM. Ctrl+Tab zmienia kartę. Na karcie Odczyt wybierz miejsce odczytu. Spacja przełącza pole, Alt ze strzałką w górę lub w dół zmienia jego miejsce. Alt+Z zapisuje ustawienia",
             ),
             (
                 &panel_commands::COPY_PATH,

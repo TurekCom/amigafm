@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Strzałka w lewo – sprawdź czas, bitrate i rozmiar nagrania lub łączny czas nagrań w folderze wraz z podfolderami.
+- Ctrl+przecinek – na karcie „Odczyt” wybierz pola dla plików, folderów, listy, paska stanu i tytułu okna.
+- Spacja – na karcie „Odczyt” zmień stan pola.
+- Alt+Góra – przesuń pole wcześniej.
+- Alt+Dół – przesuń pole później.
+- NVDA+End – odczytaj systemowy pasek stanu w oknie głównym.
+- Listy wyników i historii honorują skrót przypisany do odczytu szczegółów pliku.
+- Amiga rozróżnia stały bitrate MP3 potwierdzony nagłówkiem od wartości średniej dla nagrań o zmiennym bitrate.
+
 - Strzałka w lewo – szczegóły lokalnego folderu obejmują sumę znaków ze spacjami i liczbę wyrazów w dokumentach. Opcja dostępna na karcie „Dostępność”. Przy niepełnym odczycie program sygnalizuje pominięcia.
 - Delete – przed przeniesieniem nagrania do Kosza Amiga zwalnia swój podgląd tego nagrania również przy pauzie i ponawia próbę przy krótkiej blokadzie. Anulowanie pytania zachowuje podgląd.
 - F8 – działa tak samo jak Delete.

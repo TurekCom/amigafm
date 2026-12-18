@@ -66,7 +66,7 @@ Amiga FM kopiuje pliki do lokalnego folderu i pyta o konflikty nazw. Synchroniza
 
 Po otwarciu menu poleceń chmury lub łączy NVDA odczytuje pierwszą dostępną pozycję. Strzałki zmieniają wybór, a Escape zamyka menu i wraca do pliku.
 - `Ctrl+Shift+strzałka w lewo` – odczytaj dostępne daty modyfikacji i utworzenia. Aby słyszeć datę wraz z każdą nazwą, w menu Widok włącz „Pokaż datę modyfikacji” lub „Pokaż datę utworzenia”.
-- Strzałka w lewo – na folderze oblicz liczbę plików i podfolderów oraz łączny rozmiar. Dla lokalnych artykułów usłyszysz też sumę znaków i wyrazów. [Zasady liczenia](#znaki-w-artykułach-i-usuwanie-nagrań).
+- Strzałka w lewo – sprawdź szczegóły pliku lub folderu. Dla lokalnego folderu możesz odczytać łączny czas nagrań i liczbę znaków w artykułach. [Wybór i kolejność pól](#odczyt-szczegółów).
 - `Alt+Shift+K` – konwertuj zaznaczone pliki albo plik pod kursorem. Dostępne są TXT na HTML, HTML na TXT lub Markdown, Markdown na HTML lub TXT oraz DOCX i EPUB na HTML. Możesz zapisać obok źródeł lub w folderze drugiego panelu.
 - Nagrania WAV, MP3, OGG, FLAC, M4A, M4B, AAC, Opus, OGA, AIFF, AIFC, WMA, MPEG Audio (MP1, MP2, MPA i MPGA), Matroska Audio (MKA), ALAC, CAF, APE, WavPack (WV), AC-3, E-AC-3, AMR, AU i DSF można konwertować do WAV, MP3, Ogg Vorbis lub FLAC. Z plików MP4, MOV, MKV, WebM, TS, M2TS, MPE, MPEG i MPG można zapisać pierwszą ścieżkę dźwiękową. W obsługiwanych plikach Amiga sprawdza format nagrania na podstawie zawartości. Instalator dostarcza FFmpeg i FFprobe. Format wybiera się w panelu, na liście wyników albo w odtwarzaczu F3. Przy dłuższej konwersji strzałki odczytują postęp na żądanie. Escape anuluje operację.
 - Przy wyborze playlisty M3U, M3U8 lub PLS konwerter prosi o wskazanie pliku z nagraniem.
@@ -421,11 +421,43 @@ Ulubione foldery z zapisanych połączeń i ostatnie cele sieciowe można wybra�
 
 Kopiowanie do folderu Windows i wypakowywanie najpierw przygotowują dane na dysku docelowym. Jeśli przerwiesz przygotowanie, wcześniejsza wersja pozostaje w miejscu. Anulowanie całej serii może zastać wcześniej ukończone pozycje w folderze docelowym. Po ponowieniu kopiowanie danego pliku zaczyna się od początku.
 
+## Odczyt szczegółów
+
+Strzałka w lewo – odczytaj zaznaczony wiersz szczegółowo. Dla nagrania domyślna kolejność zaczyna się od czasu, bitrate i rozmiaru, na przykład „3:56. 128 kbps. 4 MB.”. Krótszy czas usłyszysz w sekundach. Jeśli Amiga nie może ustalić danej wartości, pominie ją. Możesz zmienić przypisanie również dla list wyników i historii plików.
+
+W krótkich MP3 o stałej przepływności Amiga sprawdza oznaczenie w nagłówku i pierwszą ramkę dźwięku. Gdy oba potwierdzają stałą wartość, usłyszysz ją bez narzutu tabeli przewijania. Przy zmiennej przepływności Amiga podaje średnią z dekodera.
+
+Ctrl+przecinek – otwórz ustawienia. Wybierz kartę „Odczyt”.
+
+Ctrl+Tab – następna karta.
+
+Ctrl+Shift+Tab – poprzednia karta. Z karty „Ogólne” trafisz do „Odczytu”.
+
+Tab – przejdź do listy „Miejsce odczytu”, kolejnych pól wyboru oraz przycisków.
+
+Strzałki w górę i w dół – w polu „Miejsce odczytu” wybierz szczegóły pliku lub folderu na żądanie, informacje po nazwie na liście, pasek stanu podczas nawigacji albo dodatkowe informacje w tytule okna.
+
+Spacja – na polu wyboru włącz lub wyłącz informację. Dla szczegółów pliku i folderu pozostaw co najmniej jedno pole.
+
+Alt+Góra – przenieś wybrane pole wcześniej. Fokus podąża za polem.
+
+Alt+Dół – przenieś wybrane pole później.
+
+Enter – na polu wyboru zapisz ustawienia. Na liście miejsc rozwiń ją lub zatwierdź wybrane miejsce.
+
+Alt+Z – zapisz ustawienia.
+
+Escape – zamknij rozwiniętą listę bez zmiany miejsca albo anuluj zmiany w oknie.
+
+Każde miejsce ma własny wybór i kolejność pól. Przycisk „Przywróć ustawienia tego miejsca” przywraca domyślną kolejność i wybór tylko dla bieżącego miejsca. Nazwa na liście pozostaje na początku. Na pasku stanu podczas nawigacji domyślnie odczytywana jest nazwa, a po użyciu polecenia pojawia się jego wynik. Tytuł domyślnie zawiera tylko nazwę programu. Dodatkowe pola paska i tytułu dotyczą pozycji pod kursorem. Obliczanie czasu i liczby znaków w folderze wymaga wywołania szczegółów.
+
+W lokalnym folderze Amiga dodaje czasy nagrań w podfolderach, uwzględniając ustawienie widoczności plików ukrytych. Rozpoznaje m.in. MP3, FLAC, M4A, AAC, OGG, OPUS i WAV, zależnie od dostępnego dekodera. Filmy nie wchodzą do sumy. Kilka nazw tego samego pliku na dysku liczy się raz. Po przekroczeniu 4096 prób lub przy niedostępnych plikach otrzymasz informację o pominięciach. Pliki dostępne tylko online są pomijane. Gdy odejdziesz od folderu, wynik nie przerwie nawigacji. Wyłącz „Łączny czas nagrań”, jeśli chcesz pominąć ich sprawdzanie.
+
 ## Znaki w artykułach i usuwanie nagrań
 
-Strzałka w lewo – na folderze oblicz liczbę plików i podfolderów oraz łączny rozmiar. Dla lokalnych dokumentów podaj też liczbę znaków ze spacjami i wyrazów. Obliczenie obejmuje podfoldery i respektuje ustawienie widoczności ukrytych pozycji. Wynik usłyszysz po obliczeniu, jeśli kursor pozostaje na tym folderze. Trafi też do paska stanu.
+Strzałka w lewo – sprawdź zaznaczone w ustawieniach informacje o folderze. Możesz usłyszeć łączny czas lokalnych nagrań, liczbę plików i podfolderów, rozmiar oraz sumę znaków ze spacjami i wyrazów w dokumentach. Obliczenie obejmuje podfoldery i uwzględnia widoczność ukrytych pozycji. Wynik usłyszysz po obliczeniu, jeśli kursor pozostaje na tym folderze. Trafi też do paska stanu.
 
-Ctrl+przecinek – na karcie „Dostępność” możesz wyłączyć domyślnie zaznaczoną opcję „Licz znaki i wyrazy w dokumentach przy odczycie szczegółów folderu”. Pozostaną liczby plików i katalogów oraz rozmiar. Odczyt pojedynczego dokumentu działa niezależnie.
+Ctrl+przecinek – na karcie „Odczyt” wybierz „Szczegóły folderu na żądanie”, a następnie pole „Znaki ze spacjami i wyrazy w dokumentach”. Ta sama opcja występuje na karcie „Dostępność” pod nazwą „Licz znaki i wyrazy w dokumentach przy odczycie szczegółów folderu”. Zmiana w jednym miejscu obowiązuje w obu. Odczyt pojedynczego dokumentu i łączny czas nagrań w folderze możesz ustawić niezależnie.
 
 W folderze liczone są teksty w formatach TXT, MD, MARKDOWN, HTML, HTM, XHTML, LOG, CSV, TSV, INI, JSON, XML, YAML, YML i TOML, tekst główny dokumentów Word DOCX oraz rozdziały EPUB. W tekstach liczony jest zapis źródłowy, razem ze znacznikami i końcami wierszy. Pliki otwarte pod kilkoma nazwami przez dowiązania twarde liczone są raz. Dwie osobne kopie to dwa dokumenty. Zdjęcia i pliki tymczasowe Worda zaczynające się od tyldy i dolara nie powiększają sumy.
 
