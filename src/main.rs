@@ -3,6 +3,7 @@
 
 mod admin_launch;
 mod application_update;
+mod media_update;
 mod audio_clip;
 mod audio_conversion;
 mod archive_edit;
@@ -262,6 +263,7 @@ const IDM_FILE_APPS: u16 = 2064;
 const IDM_QUICK_FILE_APP: u16 = 2065;
 const IDM_WINDOWS_OPEN_WITH: u16 = 2066;
 const IDM_CHECK_UPDATE: u16 = 2067;
+const IDM_MEDIA_UPDATE: u16 = 2197;
 const IDM_COPY_PATH: u16 = 2068;
 const IDM_WINDOWS_SHARE: u16 = 2069;
 const IDM_PASTE_TO_FOLDER: u16 = 2070;
@@ -591,6 +593,7 @@ struct AppSettings {
     file_application_groups: file_apps::ExtensionGroups,
     keyboard_shortcuts: shortcut_bindings::Bindings,
     check_updates_on_start: bool,
+    disable_media_updates: bool,
     progress_speech: progress_io::ProgressSpeech,
     recent_transfer_destinations: Vec<transfer_destinations::SavedTransferUse>,
     recent_files: recent_files::RecentFiles,
@@ -618,6 +621,7 @@ struct PersistedAppSettings {
     keyboard_shortcuts: shortcut_bindings::Bindings,
     keyboard_shortcuts_version: u32,
     check_updates_on_start: bool,
+    disable_media_updates: bool,
     progress_speech: progress_io::ProgressSpeech,
     recent_transfer_folders: Vec<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2709,6 +2713,7 @@ enum PanelAction {
     QuickFileApplication,
     WindowsOpenWith,
     CheckUpdate,
+    MediaUpdate,
     SystemContextMenu,
     RevealInExplorer,
     CloudLinks,
@@ -2768,6 +2773,7 @@ impl PanelAction {
             70 => Some(Self::QuickFileApplication),
             71 => Some(Self::WindowsOpenWith),
             72 => Some(Self::CheckUpdate),
+            154 => Some(Self::MediaUpdate),
             73 => Some(Self::SystemContextMenu),
             74 => Some(Self::CopyPath),
             75 => Some(Self::WindowsShare),
@@ -2868,6 +2874,7 @@ impl PanelAction {
             Self::QuickFileApplication => 70,
             Self::WindowsOpenWith => 71,
             Self::CheckUpdate => 72,
+            Self::MediaUpdate => 154,
             Self::SystemContextMenu => 73,
             Self::CopyPath => 74,
             Self::WindowsShare => 75,
@@ -3355,6 +3362,7 @@ struct AppState {
     media_preview: Option<MediaPreviewController>,
     file_details_cancel: Option<Arc<AtomicBool>>,
     update: Option<application_update::UpdateState>,
+    media_update: Option<media_update::Worker>,
     windows_share: Option<windows_actions::ShareSession>,
     windows_open_with: Option<Receiver<io::Result<()>>>,
     indexed_recent: indexed_recent::Snapshot,
@@ -3709,7 +3717,17 @@ struct BassRuntime {
 
 impl BassRuntime {
     unsafe fn load(device: i32) -> io::Result<Self> {
+        // Keep loading local plug-ins and the optional FX extension from the installation.
+        if let Some((library, installed)) = media_update::bass_library()
+            && let Ok(runtime) = Self::initialize(device, library, installed)
+        {
+            return Ok(runtime);
+        }
         let (library, library_path) = load_bass_library()?;
+        Self::initialize(device, library, library_path)
+    }
+
+    unsafe fn initialize(device: i32, library: Library, library_path: PathBuf) -> io::Result<Self> {
         let init: BassInit = load_bass_symbol(&library, b"BASS_Init\0")?;
         let free: BassFree = load_bass_symbol(&library, b"BASS_Free\0")?;
         let stream_create_file: BassStreamCreateFile =
@@ -3781,6 +3799,13 @@ impl BassRuntime {
             "bassmix.dll",
         ] {
             let path = directory.join(name);
+            if let Some((updated, _guard)) = media_update::bass_plugin(&path) {
+                let handle = plugin_load(path_wide(&updated).as_ptr().cast(), BASS_UNICODE);
+                if handle != 0 {
+                    self.plugins.push(handle);
+                    continue;
+                }
+            }
             if !path.exists() {
                 continue;
             }
@@ -4429,6 +4454,7 @@ impl AppState {
             media_preview: None,
             file_details_cancel: None,
             update: None,
+            media_update: None,
             windows_share: None,
             windows_open_with: None,
             indexed_recent: indexed_recent::Snapshot::default(),
@@ -4738,6 +4764,7 @@ impl AppState {
         append_panel_command(help_menu, &panel_commands::COMMAND_PALETTE, shortcuts);
         AppendMenuW(help_menu, MF_SEPARATOR, 0, null());
         append_panel_command(help_menu, &panel_commands::CHECK_UPDATE, shortcuts);
+        append_panel_command(help_menu, &panel_commands::MEDIA_UPDATE, shortcuts);
         AppendMenuW(help_menu, MF_STRING, usize::from(IDM_ABOUT), wide("O programie").as_ptr());
 
         AppendMenuW(menu, MF_POPUP, file_menu as usize, wide("&Plik").as_ptr());
@@ -5516,6 +5543,7 @@ impl AppState {
             PanelAction::QuickFileApplication => self.open_file_in_application(panel_index, file_apps::Purpose::Quick),
             PanelAction::WindowsOpenWith => self.show_windows_open_with(panel_index),
             PanelAction::CheckUpdate => self.start_update_check(true),
+            PanelAction::MediaUpdate => self.start_media_update(true),
             PanelAction::Preferences => self.show_preferences(),
             PanelAction::SystemContextMenu => self.show_shell_context_for_selected(panel_index, ShellMenuMode::Windows),
             PanelAction::RevealInExplorer => self.show_selection_in_explorer(panel_index),
@@ -10639,6 +10667,9 @@ fn run() -> Result<(), String> {
                 _ => (),
             }
         }
+        if let Some(app) = app_state_mut(hwnd) {
+            app.start_media_update(false);
+        }
         if let Some(app) = app_state_mut(hwnd) && app.settings.check_updates_on_start {
             app.start_update_check(false);
         }
@@ -10896,6 +10927,12 @@ unsafe extern "system" fn main_window_proc(
         WM_MEDIA_PREVIEW_EVENT => {
             if let Some(app) = app_state_mut(hwnd) {
                 app.process_media_preview_messages();
+            }
+            0
+        }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam == media_update::RESULT_TIMER => {
+            if let Some(app) = app_state_mut(hwnd) {
+                app.finish_media_update();
             }
             0
         }
@@ -16945,6 +16982,7 @@ impl PersistedAppSettings {
             file_application_groups: self.file_application_groups.validated(),
             keyboard_shortcuts: self.keyboard_shortcuts.from_saved_layout(self.keyboard_shortcuts_version),
             check_updates_on_start: self.check_updates_on_start,
+            disable_media_updates: self.disable_media_updates,
             progress_speech: self.progress_speech,
             recent_transfer_destinations: self.recent_transfer_destinations.unwrap_or_else(|| {
                 self.recent_transfer_folders.into_iter().map(|path| {
@@ -16994,6 +17032,7 @@ fn persist_app_settings(settings: &AppSettings) -> io::Result<PersistedAppSettin
         keyboard_shortcuts: settings.keyboard_shortcuts.clone(),
         keyboard_shortcuts_version: shortcut_bindings::LAYOUT_VERSION,
         check_updates_on_start: settings.check_updates_on_start,
+        disable_media_updates: settings.disable_media_updates,
         progress_speech: settings.progress_speech,
         recent_transfer_folders: settings.recent_transfer_destinations.iter()
             .filter_map(|entry| entry.folder.local_path())

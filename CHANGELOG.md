@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Ctrl+F11 – zaktualizuj w tle podpisane biblioteki BASS i parę FFmpeg z FFprobe. Polecenie znajduje się też w menu Pomoc oraz w palecie poleceń.
+- Na karcie Audio w ustawieniach można wyłączyć domyślne sprawdzanie i pobieranie przy starcie. Program zachowuje działające wersje oraz ustawienia odtwarzacza.
+
 ## 0.5.0 - 2026-12-14
 
 - Lokalne foldery odświeżają się po zmianach z innych programów, bez komunikatu o przeładowaniu. Opcję można wyłączyć na karcie „Operacje plikowe”.

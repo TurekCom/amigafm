@@ -193,7 +193,8 @@ Systemowe „Otwórz za pomocą” i udostępnianie korzystają z pulpitu, któr
 - Foldery lokalne odświeżają się też automatycznie po zmianach w innych programach. Filtr i zaznaczenia pozostają aktywne. Gdy plik pod kursorem zniknie, fokus przechodzi do sąsiedniej pozycji. Aby wyłączyć tę funkcję, naciśnij `Ctrl+przecinek` i na karcie „Operacje plikowe” odznacz „Automatycznie odświeżaj lokalne foldery po zmianach w innych programach”. Funkcja nie odświeża serwerów, archiwów ani wyników wyszukiwania.
 - `Ctrl+F1` – włącz lub wyłącz tryb pomocy klawiaturowej. Klawisze w trybie pomocy zapowiadają działanie. Escape wyłącza tryb.
 - `F1` – pokaż listę dostępnych skrótów. Możesz filtrować listę po nazwie działania lub kombinacji klawiszy.
-- `F11` – sprawdź dostępność aktualizacji Amiga FM. Instalator automatycznie wymienia również dołączone FFmpeg, FFprobe i Pandoc. Amiga preferuje te kopie. Instalacje systemowe pozostają bez zmian.
+- `F11` – sprawdź dostępność aktualizacji Amiga FM. Instalator automatycznie wymienia również dołączone FFmpeg, FFprobe i Pandoc. Instalacje systemowe pozostają bez zmian.
+- `Ctrl+F11` – aktualizuj narzędzia multimedialne w tle.
 - `Ctrl+przecinek` – otwórz Ustawienia. Na karcie „Skróty klawiszowe” można zmienić przypisania.
 - `Ctrl+Shift+K` – otwórz paletę poleceń. Wpisz nazwę, skrót lub fragment opisu i przejdź strzałką w dół na listę. Enter lub Alt+W wykonuje polecenie. Alt+S wraca do szukania, a Escape zamyka paletę.
 - `Ctrl+K` – filtruj nazwy na wczytanej liście aktywnego panelu. Enter lub strzałka w dół wraca do wyników. Escape anuluje edycję i przywraca poprzedni filtr.
@@ -483,6 +484,21 @@ Na karcie Dostępność w ustawieniach pod Ctrl+przecinek odznacz „Odczytuj ko
 
 Wykaz przechowuje do 200 wpisów dla maksymalnie 8 folderów. Przy bardzo dużym drzewie wskaż węższy zakres. Zmiany wykrywane są przy otwarciu widoku i po F5. W razie braku dostępu „Wynik ostatniego sprawdzenia…” podaje, który folder pominięto.
 
+## Aktualizacja narzędzi multimedialnych
+
+- Ctrl+F11 – uruchom polecenie „Aktualizuj narzędzia multimedialne” w menu Pomoc. Możesz dalej pracować. Po sprawdzeniu Amiga poda wynik bez przenoszenia fokusu.
+- Ctrl+Shift+K – otwórz paletę poleceń i wyszukaj „multimedialne”.
+- Ctrl+przecinek – otwórz ustawienia. Na karcie Audio znajdziesz pole „Aktualizuj narzędzia multimedialne w tle przy uruchomieniu”.
+- Spacja – zmień stan pola.
+- Alt+Z – zapisz zmianę.
+- Escape – zamknij ustawienia bez zapisywania.
+
+Automatyczne aktualizacje są domyślnie włączone. Po udanym sprawdzeniu Amiga odczeka co najmniej dobę do następnego automatycznego sprawdzenia przy starcie. Ręczne polecenie działa także przy wyłączonej automatyce. W czasie trwającej aktualizacji pozwala usłyszeć jej wynik bez ponownego pobierania. Ustawienie dotyczy kolejnych uruchomień.
+
+Amiga pobiera przez Internet podpisane biblioteki odtwarzania BASS z serwisu Un4seen oraz stabilny pakiet do konwersji i wycinania nagrań FFmpeg i FFprobe z repozytorium GyanD na GitHubie. Weryfikuje tożsamość bibliotek, wersję, podpis wydawcy oraz sumę SHA-256 pakietu FFmpeg. Niepodpisane dodatki AAC i FX pozostają przy programie. Pandoc do konwersji dokumentów nadal aktualizuje instalator programu.
+
+Nowe wersje trafiają do folderu `%LOCALAPPDATA%\AmigaFmNative\Multimedia`. Po pobraniu uruchom Amigę ponownie. Nie musisz przerywać odtwarzania ani konwersji. Brak sieci lub nieudana weryfikacja pozostawia poprzednie wersje. Gdy plik pobrany wcześniej okaże się uszkodzony, dostępne pozostają kopie instalatora. Przy uruchomieniu jako administrator Amiga korzysta z narzędzi instalatora i wyłącza aktualizacje multimediów w profilu.
+
 ## Aktualizacja Amiga FM
 
 `F11` sprawdza oficjalne wydania repozytorium TurekCom/amigafm w zakładce Releases. Po opublikowaniu nowszej wersji z instalatorem i manifestem Amiga FM zaproponuje aktualizację. Zmiany w gałęzi, tagi bez pakietu i pull requesty są dostępne w kodzie repozytorium.
@@ -500,7 +516,7 @@ Przy otwartych kopiach WebDAV okno przypomina o zapisaniu i zamknięciu dokument
 - `Alt+U` – uruchom sprawdzony instalator lub ponów uruchomienie.
 - `Alt+A` – anuluj decyzję w oknie „Aktualizacja Amiga FM”.
 
-Opcja „Sprawdzaj aktualizacje przy uruchomieniu” na karcie Ogólne jest domyślnie wyłączona. Po jej włączeniu Amiga FM może powiadomić o dostępnej wersji. Pobranie i uruchomienie instalatora wymagają osobnych potwierdzeń.
+Opcja „Sprawdzaj aktualizacje programu przy uruchomieniu” na karcie Ogólne jest domyślnie wyłączona. Po jej włączeniu Amiga FM może powiadomić o dostępnej wersji. Pobranie i uruchomienie instalatora wymagają osobnych potwierdzeń.
 
 ## Budowanie ze źródeł
 

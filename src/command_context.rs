@@ -259,6 +259,7 @@ impl AppState {
                 "Otwórz w szybkiej aplikacji dla tego typu pliku. Przy pierwszym użyciu wybierz aplikację cyfrą lub strzałkami i zatwierdź Enterem. Przy niedostępnym programie można wskazać jego nową ścieżkę"
             }
             PanelAction::WindowsOpenWith => "Otwórz systemowy dialog Otwórz za pomocą",
+            PanelAction::MediaUpdate => media_update::DESCRIPTION,
             PanelAction::CheckUpdate => {
                 "Sprawdź aktualizację Amiga FM wraz z FFmpeg, FFprobe i Pandoc. Escape anuluje pobieranie. Alt+U sprawdza pakiet i uruchamia instalator po zapisaniu kopii ustawień. Podczas synchronizacji WebDAV możesz ponowić próbę po zakończeniu zapisu"
             }
@@ -335,6 +336,9 @@ impl AppState {
         panel_index: usize,
         action: PanelAction,
     ) -> Option<&'static str> {
+        if action == PanelAction::MediaUpdate {
+            return media_update::unavailable();
+        }
         let panel = &self.panels[panel_index];
         let other = &self.panels[1 - panel_index];
         let targets = || self.current_targets(panel_index).is_ok();
@@ -2491,6 +2495,15 @@ mod tests {
         app.panels[1].location = PanelLocation::Drives;
         let rows = [
             (
+                &panel_commands::MEDIA_UPDATE,
+                PanelAction::MediaUpdate,
+                VK_F11,
+                Modifiers::CONTROL,
+                "Ctrl+F11",
+                "Aktualizuj narzędzia multimedialne",
+                media_update::DESCRIPTION,
+            ),
+            (
                 &panel_commands::CHECK_UPDATE,
                 PanelAction::CheckUpdate,
                 VK_F11,
@@ -2564,7 +2577,8 @@ mod tests {
             );
             for panel in 0..2 {
                 let needs_desktop = matches!(action, PanelAction::WindowsOpenWith | PanelAction::WindowsShare);
-                let expected = (panel == 0 || matches!(action, PanelAction::Preferences | PanelAction::CheckUpdate))
+                let expected = (panel == 0 || matches!(action, PanelAction::Preferences | PanelAction::CheckUpdate | PanelAction::MediaUpdate))
+                    && (action != PanelAction::MediaUpdate || media_update::unavailable().is_none())
                     && (!needs_desktop || windows_actions::system_dialog_desktop_available());
                 let mut palette = Vec::new();
                 unsafe {

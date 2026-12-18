@@ -54,8 +54,8 @@ const EXCLUSIONS_HINT: &str = "Wpisz jedną pełną ścieżkę w każdym wierszu
 
 const GENERAL_OPTION_COUNT: usize = 11;
 const AUDIO_OPTIONS_START: usize = 20;
-const FILE_OPTIONS_START: usize = 23;
-const CHECK_OPTIONS: [&str; 26] = [
+const FILE_OPTIONS_START: usize = 24;
+const CHECK_OPTIONS: [&str; 27] = [
     "Podawaj rozmiar pliku",
     "Podawaj typ pliku",
     "Podawaj datę utworzenia",
@@ -64,7 +64,7 @@ const CHECK_OPTIONS: [&str; 26] = [
     "Pokazuj ukryte pliki i foldery",
     "Odczytuj nazwę panelu przy przełączaniu",
     "Otwieraj od razu ulubiony plik przypisany do cyfry",
-    "Sprawdzaj aktualizacje przy uruchomieniu",
+    "Sprawdzaj aktualizacje programu przy uruchomieniu",
     "Otwieraj nowy plik tekstowy po utworzeniu",
     "Pomijaj foldery systemu i aplikacji w nowych i zmienionych plikach",
     "Odczytuj krótki komunikat po zmianie zaznaczenia",
@@ -79,6 +79,7 @@ const CHECK_OPTIONS: [&str; 26] = [
     "Rozpoczynaj odtwarzanie po naciśnięciu F3",
     "Zapamiętuj miejsce odtwarzania lokalnych plików",
     media_window::AUDIO_ANNOUNCEMENTS_LABEL,
+    "Aktualizuj narzędzia multimedialne w tle przy uruchomieniu",
     "Potwierdzaj przenoszenie plików do Kosza Windows",
     "Potwierdzaj trwałe usuwanie plików",
     "Automatycznie odświeżaj lokalne foldery po zmianach w innych programach",
@@ -101,6 +102,7 @@ struct Draft {
     view: ViewOptions,
     open_favorites: bool,
     auto_update: bool,
+    auto_media: bool,
     progress_speech: ProgressSpeech,
     shortcuts: Bindings,
     extension_groups: ExtensionGroups,
@@ -133,6 +135,7 @@ impl Draft {
             self.view.audio_autoplay,
             self.view.audio_resume,
             self.view.audio_announcements,
+            self.auto_media,
             self.view.confirm_recycle,
             self.view.confirm_permanent_delete,
             self.view.auto_refresh_local,
@@ -164,6 +167,7 @@ impl Draft {
             audio_autoplay,
             audio_resume,
             audio_announcements,
+            auto_media,
             confirm_recycle,
             confirm_permanent_delete,
             auto_refresh_local,
@@ -177,6 +181,7 @@ impl Draft {
         self.view.announce_panel_switches = announce_panel_switches;
         self.open_favorites = open_favorites;
         self.auto_update = auto_update;
+        self.auto_media = auto_media;
         self.view.open_new_text_file = open_new_text_file;
         self.view.omit_application_folders_from_recent = omit_application_folders_from_recent;
         self.view.speak_mark_changes = speak_mark_changes;
@@ -288,6 +293,7 @@ impl AppState {
             view: self.view_options,
             open_favorites: self.settings.favorites.options.open_file_on_shortcut,
             auto_update: self.settings.check_updates_on_start,
+            auto_media: !self.settings.disable_media_updates,
             progress_speech: self.settings.progress_speech,
             shortcuts: self.settings.keyboard_shortcuts.clone(),
             extension_groups: self.settings.file_application_groups.clone(),
@@ -331,6 +337,7 @@ impl AppState {
             self.view_options = draft.view;
             self.settings.favorites.options.open_file_on_shortcut = draft.open_favorites;
             self.settings.check_updates_on_start = draft.auto_update;
+            self.settings.disable_media_updates = !draft.auto_media;
             self.settings.progress_speech = draft.progress_speech;
             self.settings.keyboard_shortcuts = draft.shortcuts.clone();
             self.settings.file_application_groups = draft.extension_groups.clone();
@@ -1176,6 +1183,96 @@ unsafe fn create_controls(hwnd: HWND, dialog: &mut Dialog<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Otwiera trzy razy okno ustawień na pulpicie testowym, bez zapisu profilu użytkownika"]
+    fn native_media_update_cancel_save_and_reopen() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GUITHREADINFO, GetGUIThreadInfo, GetLastActivePopup, GetWindowThreadProcessId,
+            IsWindowVisible, WM_KEYUP,
+        };
+        use std::{thread, time::Duration};
+        use windows_sys::Win32::System::StationsAndDesktops::{
+            CreateDesktopW, SetThreadDesktop, DESKTOP_CREATEWINDOW,
+            DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS,
+        };
+        let at = CHECK_OPTIONS.iter().position(|label| label.starts_with("Aktualizuj narzędzia multimedialne")).unwrap();
+        let mut draft = Draft {
+            view: ViewOptions::default(), open_favorites: false, auto_update: false, auto_media: true,
+            progress_speech: ProgressSpeech::ResultOnly, shortcuts: Bindings::default(),
+            extension_groups: ExtensionGroups::default(), excluded_recent_folders: ExcludedFolders::default(),
+        };
+        unsafe {
+            // Keep the entire check and the simulated keys off the user's desktop.
+            let name = wide(&format!("AmigaMediaTest{}", std::process::id()));
+            let desktop = CreateDesktopW(name.as_ptr(), null(), null(), 0,
+                DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, null());
+            assert!(!desktop.is_null() && SetThreadDesktop(desktop) != 0);
+            let desktop_id = desktop as usize;
+            register().unwrap();
+            let owner = CreateWindowExW(0, wide("STATIC").as_ptr(), wide("Test opcji").as_ptr(),
+                WS_OVERLAPPEDWINDOW, 0, 0, 400, 200, null_mut(), null_mut(), GetModuleHandleW(null()), null_mut());
+            assert!(!owner.is_null());
+            let panel = create_listbox(owner, 101).unwrap();
+            ShowWindow(owner, SW_SHOW);
+            SetFocus(panel);
+            for (save, expected) in [(false, true), (true, true), (false, false)] {
+                let root = owner as usize;
+                let keys = thread::spawn(move || {
+                    assert_ne!(SetThreadDesktop(desktop_id as _), 0);
+                    let wait = || thread::sleep(Duration::from_millis(45));
+                    for _ in 0..100 {
+                        wait();
+                        let h = GetLastActivePopup(root as HWND);
+                        if h.is_null() || h == root as HWND || IsWindowVisible(h) == 0 { continue; }
+                        let focus = || {
+                            let mut info: GUITHREADINFO = std::mem::zeroed();
+                            info.cbSize = std::mem::size_of_val(&info) as u32;
+                            GetGUIThreadInfo(GetWindowThreadProcessId(h, null_mut()), &mut info);
+                            info.hwndFocus
+                        };
+                        let key = |vk: u16| {
+                            let target = focus();
+                            if IsChild(h, target) != 0 {
+                                PostMessageW(target, WM_KEYDOWN, vk as usize, 0);
+                                PostMessageW(target, WM_KEYUP, vk as usize, 0);
+                                wait();
+                            }
+                        };
+                        wait();
+                        let tabs = focus();
+                        let mut valid = !tabs.is_null()
+                            && SendMessageW(tabs, TCM_GETCURSEL, 0, 0) == AUDIO_PAGE as isize;
+                        for _ in AUDIO_OPTIONS_START..=at { key(VK_TAB); }
+                        let checkbox = focus();
+                        valid &= read_window_text(checkbox) == CHECK_OPTIONS[at];
+                        let checked = || SendMessageW(checkbox, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                        valid &= checked() == expected;
+                        key(32);
+                        valid &= checked() != expected;
+                        if save {
+                            for _ in at..FILE_OPTIONS_START { key(VK_TAB); }
+                            valid &= read_window_text(focus()) == "&Zapisz";
+                            if valid { key(VK_RETURN); }
+                        }
+                        if IsWindow(h) != 0 { PostMessageW(h, WM_KEYDOWN, VK_ESCAPE as usize, 0); }
+                        return valid;
+                    }
+                    false
+                });
+                let result = show(owner, &[], &NvdaController::silent(), draft.clone(), AUDIO_PAGE).unwrap();
+                assert!(keys.join().unwrap());
+                assert_eq!(GetFocus(), panel);
+                assert_eq!(result.is_some(), save);
+                if let Some((new, page)) = result {
+                    assert_eq!(page, AUDIO_PAGE);
+                    draft = new;
+                }
+            }
+            assert!(!draft.auto_media && !draft.auto_update);
+            DestroyWindow(owner);
+        }
+    }
 
     #[test]
     fn shortcut_rows_use_intentional_names_and_status() {
