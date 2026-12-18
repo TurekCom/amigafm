@@ -2,13 +2,20 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub(super) struct RangeSelection {
-    anchor: usize,
+    pub(super) anchor: usize,
     added: HashSet<PathBuf>,
 }
 
 pub(super) fn adjacent_row(row: usize, len: usize, forward: bool) -> Option<usize> {
     let next = if forward { row.checked_add(1)? } else { row.checked_sub(1)? };
     (next < len).then_some(next)
+}
+
+pub(super) fn nearest_marked(
+    row: usize, len: usize, forward: bool, marked: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    std::iter::successors(adjacent_row(row, len, forward), |&i| adjacent_row(i, len, forward))
+        .find(|&i| marked(i))
 }
 
 pub(super) fn extend<'a>(

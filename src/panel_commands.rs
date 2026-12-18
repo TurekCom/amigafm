@@ -90,11 +90,7 @@ impl PanelCommand {
     }
 
     pub fn menu_caption(&self, bindings: &Bindings) -> String {
-        let mut shortcuts = bindings.labels(self.action);
-        if self.action == PanelAction::FileApplications && right_arrow_opens_applications(bindings) {
-            shortcuts.push_str(", ");
-            shortcuts.push_str(RIGHT_ARROW_LABEL);
-        }
+        let shortcuts = bindings.labels(self.action);
         if shortcuts.is_empty() {
             self.name.to_string()
         } else {
@@ -369,6 +365,22 @@ pub(super) const SEARCH: PanelCommand = PanelCommand {
     modifiers: Modifiers::CONTROL,
     shortcut: "Ctrl+F",
 };
+pub(super) const PREVIOUS_MARKED: PanelCommand = PanelCommand {
+    menu_id: super::IDM_PREVIOUS_MARKED,
+    action: PanelAction::JumpMarked(false),
+    name: "Poprzednia zaznaczona pozycja",
+    key: VK_UP,
+    modifiers: Modifiers::ALT,
+    shortcut: "Alt+strzałka w górę",
+};
+pub(super) const NEXT_MARKED: PanelCommand = PanelCommand {
+    menu_id: super::IDM_NEXT_MARKED,
+    action: PanelAction::JumpMarked(true),
+    name: "Następna zaznaczona pozycja",
+    key: VK_DOWN,
+    modifiers: Modifiers::ALT,
+    shortcut: "Alt+strzałka w dół",
+};
 pub(super) const PREVIOUS_SAME_EXTENSION: PanelCommand = PanelCommand {
     menu_id: IDM_PREVIOUS_SAME_EXTENSION,
     action: PanelAction::PreviousSameExtension,
@@ -516,10 +528,6 @@ pub(super) const PROPERTIES: PanelCommand = PanelCommand {
 };
 pub(super) const LEFT_ARROW_LABEL: &str = "Strzałka w lewo";
 pub(super) const RIGHT_ARROW_LABEL: &str = "Strzałka w prawo";
-pub(super) fn right_arrow_opens_applications(bindings: &Bindings) -> bool {
-    !bindings.has_override(PanelAction::FileApplications)
-        && bindings.action_for_key(VK_RIGHT, Modifiers::NONE) == Some(PanelAction::SwitchPanel)
-}
 pub(super) const FILE_DETAILS: PanelCommand = PanelCommand {
     menu_id: IDM_FILE_DETAILS,
     action: PanelAction::FileDetails,
@@ -746,6 +754,8 @@ const MENU_COMMANDS: &[PanelCommand] = &[
     READ_CONTAINING_FOLDER,
     PREVIOUS_SAME_EXTENSION,
     NEXT_SAME_EXTENSION,
+    PREVIOUS_MARKED,
+    NEXT_MARKED,
     FAVORITES,
     TOGGLE_FAVORITE,
     KEYBOARD_HELP,
@@ -771,12 +781,6 @@ const PANEL_KEYS: &[(u16, Modifiers, PanelAction, &str)] = &[
     (VK_F8, Modifiers::NONE, PanelAction::Delete, "F8"),
     (VK_F8, Modifiers::SHIFT, PanelAction::DeletePermanently, "Shift+F8"),
     (b'D' as u16, Modifiers::ALT, PanelAction::GoToPath, "Alt+D"),
-    (
-        VK_UP,
-        Modifiers::ALT,
-        PanelAction::Up,
-        "Alt+strzałka w górę",
-    ),
     (VK_TAB, Modifiers::NONE, PanelAction::SwitchPanel, "Tab"),
     (
         VK_TAB,
@@ -787,7 +791,7 @@ const PANEL_KEYS: &[(u16, Modifiers, PanelAction, &str)] = &[
     (
         VK_RIGHT,
         Modifiers::NONE,
-        PanelAction::SwitchPanel,
+        PanelAction::FileApplications,
         RIGHT_ARROW_LABEL,
     ),
     (VK_BACK, Modifiers::NONE, PanelAction::Up, "Backspace"),

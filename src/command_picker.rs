@@ -1373,6 +1373,27 @@ impl Picker<'_> {
         let Some(command) = ResultCommand::ALL.into_iter()
             .find(|command| command.applies_in(self.mode) && Some(command.action()) == action)
         else { return false; };
+        if let ResultCommand::JumpMarked(forward) = command && !self.result_help {
+            let row = SendMessageW(self.list, LB_GETCURSEL, 0, 0) as usize;
+            let next = super::range_selection::nearest_marked(row, self.visible.len(), forward, |i| {
+                self.entries[self.visible[i]].target.file_index()
+                    .and_then(|index| self.result_file_path(index))
+                    .is_some_and(|path| view.marked.contains(path))
+            });
+            if let Some(next) = next {
+                self.range_selection = None;
+                SendMessageW(self.list, LB_SETCURSEL, next, 0);
+                self.update_secondary_button();
+                self.schedule_details(hwnd);
+            } else {
+                self.nvda.speak_non_interrupting(if forward {
+                    "Dalej nie ma zaznaczonych pozycji."
+                } else {
+                    "Wcześniej nie ma zaznaczonych pozycji."
+                });
+            }
+            return true;
+        }
         if let ResultCommand::ExtendSelection(forward) | ResultCommand::ExtendToEdge(forward) = command && !self.result_help {
             self.extend_result_selection(hwnd, forward, matches!(command, ResultCommand::ExtendToEdge(_)));
             return true;

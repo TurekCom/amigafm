@@ -225,8 +225,15 @@ Systemowe „Otwórz za pomocą” i udostępnianie korzystają z pulpitu, któr
   Jeśli F6 zapisze kopię, a lokalne źródło zmieni się w trakcie, wynik podaje, że kopia jest już w folderze docelowym i przenoszenie pozostało nieukończone. Po wyborze „Zachowaj obie wersje” wynik podaje nową nazwę kopii.
 - Przy konflikcie nazwy w folderze dostępnym przez Windows wybierz „Zachowaj obie wersje”, aby dodać numer do nazwy zapisywanej pozycji, np. `Plan (2).md`. To domyślny wybór po naciśnięciu Entera na opisie konfliktu.
 - `Ctrl+N` lub `F7` – utwórz nowy katalog.
-- `Ctrl+R` lub `F12` – odśwież aktywny panel.
-- Foldery lokalne odświeżają się też automatycznie po zmianach w innych programach. Filtr i zaznaczenia pozostają aktywne. Gdy plik pod kursorem zniknie, fokus przechodzi do sąsiedniej pozycji. Aby wyłączyć tę funkcję, naciśnij `Ctrl+przecinek` i na karcie „Operacje plikowe” odznacz „Automatycznie odświeżaj lokalne foldery po zmianach w innych programach”. Funkcja nie odświeża serwerów, archiwów ani wyników wyszukiwania.
+Nowe pliki w folderach lokalnych trafiają automatycznie na miejsce zgodne z sortowaniem. Dotyczy to obu paneli. Kursor zostaje na dotychczasowym pliku. Filtr i zaznaczenia pozostają aktywne. Gdy plik pod kursorem zniknie, fokus przechodzi do sąsiedniej pozycji. Aktualizacja w tle nie ogłasza ponownie zawartości folderu. Nie obejmuje archiwów, serwerów i wyników wyszukiwania.
+
+- Ctrl+przecinek – na karcie „Operacje plikowe” włącz lub wyłącz opcję „Automatycznie odświeżaj lokalne foldery po zmianach w innych programach”. Domyślnie jest włączona.
+- Ctrl+R – odśwież aktywny panel ręcznie.
+- F12 – odśwież aktywny panel ręcznie.
+
+Strzałka w lewo – sprawdź liczbę znaków i wyrazów w dokumencie lub w folderze. W folderze najpierw usłyszysz liczbę sprawdzonych dokumentów, na przykład „2 dokumenty, 17 znaków, 4 wyrazy”. Liczba znaków uwzględnia spacje. Gdy nie uda się sprawdzić wszystkich dokumentów, usłyszysz informację o wyniku częściowym.
+
+W szczegółach pliku domyślnie usłyszysz jego rozmiar tylko raz. Aby sprawdzić również miejsce faktycznie zajęte na dysku, otwórz ustawienia, kartę „Odczyt”, grupę „Szczegóły pliku na żądanie” i włącz „Miejsce na dysku, gdy różni się od rozmiaru”. Wcześniejszy domyślny układ zostanie zmieniony raz. Własny układ pól pozostanie bez zmian.
 - `Ctrl+F1` – włącz lub wyłącz tryb pomocy klawiaturowej. Klawisze w trybie pomocy zapowiadają działanie. Escape wyłącza tryb.
 - `F1` – pokaż listę dostępnych skrótów. Możesz filtrować listę po nazwie działania lub kombinacji klawiszy.
 - `F11` – sprawdź dostępność aktualizacji Amiga FM. Instalator automatycznie wymienia również dołączone FFmpeg, FFprobe i Pandoc. Amiga preferuje te kopie. Instalacje systemowe pozostają bez zmian.
@@ -234,7 +241,13 @@ Systemowe „Otwórz za pomocą” i udostępnianie korzystają z pulpitu, któr
 - `Ctrl+Shift+K` – otwórz paletę poleceń. Wpisz nazwę, skrót lub fragment opisu i przejdź strzałką w dół na listę. Enter lub Alt+W wykonuje polecenie. Alt+S wraca do szukania, a Escape zamyka paletę.
 - `Ctrl+K` – filtruj nazwy na wczytanej liście aktywnego panelu. Enter lub strzałka w dół wraca do wyników. Escape anuluje edycję i przywraca poprzedni filtr.
 - `Alt+Shift+F` – pokaż szybkie filtry panelu. „Zmień przypisania cyfr…” pozwala wybrać cyfrę, zmienić jej filtr albo utworzyć własny filtr z nazwy, maski lub wyrażenia regularnego. Przypisanie filtru zajmującego już inną cyfrę zamienia oba przypisania.
-- `Alt+Shift+1` – Dokumenty. `Alt+Shift+2` – Audio. `Alt+Shift+3` – Obrazy. `Alt+Shift+4` – Aplikacje. `Alt+Shift+5` – tylko pliki o rozszerzeniu pozycji pod kursorem. Cyfry 6–9 są początkowo wolne.
+- Alt+Shift+1 – dokumenty.
+- Alt+Shift+2 – pliki audio.
+- Alt+Shift+3 – obrazy.
+- Alt+Shift+4 – aplikacje.
+- Alt+Shift+5 – tylko pliki o rozszerzeniu pozycji pod kursorem.
+
+Cyfry od 6 do 9 są początkowo wolne. Możesz zmienić przypisania szybkich filtrów. Korzystają z nich oba panele i listy wyników, historii, zmienionych oraz odłożonych plików.
 - `Alt+Shift+0` – wyczyść filtr aktywnego panelu. Escape na liście plików pozostawia filtr.
 - `Ctrl+D` – otwórz listę ulubionych plików i folderów.
 - `Ctrl+Shift+D` – dodaj wskazany plik lub folder do ulubionych. Na pozycji już zapisanej usuń jej wpis i zwolnij przypisaną cyfrę. Na liście `Ctrl+D` ten sam skrót usuwa wpis, podobnie jak `Delete`. Pliki i foldery pozostają na dysku.
@@ -251,12 +264,21 @@ Po `Ctrl+D` fokus jest na pierwszym wpisie. NVDA czyta „Sideload, 1” dla fol
 - `Alt+F2` – wybierz dysk prawego panelu.
 - `Alt+strzałka w lewo` lub `Alt+strzałka w prawo` – przejdź wstecz lub dalej w historii aktywnego panelu.
 - Gdy Amiga przenosi folder lub zmienia jego nazwę, otwarty w nim panel podąża za nową ścieżką. Zachowuje podfolder, wskazany plik i filtr. Historia przejść oraz cofnięcie przez Ctrl+Z uwzględniają zmianę ścieżki.
-- `Alt+strzałka w górę` – przejdź poziom wyżej, tak jak klawiszem Backspace.
+- Strzałka w lewo – w szczegółach folderu usłyszysz sam czas, na przykład „45:20”. Jeżeli pomiar jest niepełny, po wyniku usłyszysz „czas częściowy” i informację o pominiętych nagraniach.
+- Strzałka w prawo – w obu panelach wybierz aplikację dla pliku pod kursorem. Gdy wybór aplikacji jest niedostępny, fokus zostaje w tym samym panelu.
+- Tab – przełącz panel.
+- Shift+Tab – przełącz panel w odwrotnym kierunku.
+- Alt+Góra – przejdź do poprzedniej widocznej zaznaczonej pozycji. Gdy w panelu nie ma zaznaczeń, przejdź do folderu nadrzędnego.
+- Alt+Dół – przejdź do następnej widocznej zaznaczonej pozycji.
+- Backspace – przejdź do folderu nadrzędnego także przy zaznaczonych plikach.
+
+Skoki działają też na listach plików w historii, wynikach wyszukiwania, obserwowanych folderach, plikach nowych i zmienionych oraz odłożonych. Zachowują zaznaczenia i nie przeskakują z końca listy na początek. Na karcie „Odczyt” skróty z klawiszem Alt nadal przesuwają pola w wybranej kolejności.
 - `Alt+Enter` – pokaż właściwości wskazanego pliku lub folderu.
 - Strzałka w lewo na pliku – odczytaj wartości, takie jak „12,4 MB”, „48 na 27 pikseli” lub „520 znaków”. Dla lokalnych plików dostępne są też miejsce na dysku i parametry audio. Strzałka w lewo podaje liczbę znaków ze spacjami oraz wyrazów w tekście, treści DOCX i rozdziałach EPUB. W PDF liczy odczytany tekst i informuje o OCR lub nieodczytanych stronach. Dla zwykłego tekstu liczy końce wierszy i pomija BOM.
 - Strzałka w lewo na lokalnym pliku EXE – odczytaj firmę wpisaną w metadanych, podpisującego i wynik lokalnej weryfikacji Authenticode. Amiga rozróżnia podpis osadzony, podpis katalogowy Windows, brak podpisu i błąd weryfikacji. Naciśnięcie nie uruchamia pliku. Podpis jest sprawdzany na żądanie, także w listach wyników z tym skrótem.
-- Strzałka w prawo na pliku dostępnym dla Windows – otwórz tę samą listę aplikacji co pod `Shift+Enter`. Lista dotyczy pliku pod kursorem także wtedy, gdy w panelu zaznaczono inne pliki. Lewa strzałka na liście aplikacji lub Escape wraca do pliku. Zmiana skrótu polecenia w ustawieniach przywraca prawej strzałce przełączanie panelu.
-- `Tab` lub strzałka w lewo albo w prawo na folderze – przejdź do drugiego panelu.
+- Shift+Enter – wybierz aplikację do otwarcia pliku pod kursorem. Wybór dotyczy bieżącego pliku nawet wtedy, gdy zaznaczono inne pliki.
+- Escape – zamknij listę aplikacji i wróć do pliku.
+- Strzałka w lewo – z listy aplikacji wróć do pliku.
 - `Delete`: usuwanie.
 - `Ctrl+F`: wyszukiwanie.
 - Klawisz Menu kontekstowe, `Shift+F10` albo `Ctrl+M` – menu kontekstowe Amiga FM.

@@ -451,9 +451,9 @@ impl Folder {
         let mut text = if self.total == 0.0 {
             "Nie udało się odczytać czasu nagrań".to_owned()
         } else if incomplete || self.skipped != 0 {
-            format!("Czas odczytanych nagrań {}", duration(self.total))
+            format!("{}, czas częściowy", duration(self.total))
         } else {
-            format!("Łączny czas nagrań {}", duration(self.total))
+            duration(self.total)
         };
         if self.skipped != 0 {
             text.push_str(&format!(". Pominięto nagrań {}", self.skipped));
@@ -529,16 +529,16 @@ mod tests {
         };
         assert_eq!(
             f.summary(false).as_deref(),
-            Some("Łączny czas nagrań 3 sekundy")
+            Some("3 sekundy")
         );
         assert_eq!(
             f.summary(true).as_deref(),
-            Some("Czas odczytanych nagrań 3 sekundy")
+            Some("3 sekundy, czas częściowy")
         );
         f.skipped = 2;
         assert_eq!(
             f.summary(false).as_deref(),
-            Some("Czas odczytanych nagrań 3 sekundy. Pominięto nagrań 2")
+            Some("3 sekundy, czas częściowy. Pominięto nagrań 2")
         );
         f.total = 0.0;
         assert!(f.summary(false).unwrap().starts_with("Nie udało"));
@@ -642,7 +642,7 @@ mod tests {
         }
         assert_eq!(
             f.summary(false).as_deref(),
-            Some("Łączny czas nagrań 3 sekundy")
+            Some("3 sekundy")
         );
         fs::write(&a, wave(64000)).unwrap();
         assert_eq!(

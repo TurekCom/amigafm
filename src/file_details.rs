@@ -452,7 +452,7 @@ impl TextCounts {
                 else { many };
             format!("{count} {unit}")
         }
-        format!("{} ze spacjami. {}.",
+        format!("{}, {}.",
             plural(self.characters, "znak", "znaki", "znaków"),
             plural(self.words, "wyraz", "wyrazy", "wyrazów"))
     }
@@ -545,7 +545,11 @@ impl FolderText {
             if incomplete || self.skipped != 0 {
                 result.push_str(" Wynik częściowy.");
             }
-            result.push_str(&format!(" Dokumentów odczytano {}. {}", self.documents, self.total.label()));
+            let n = self.documents;
+            let unit = if n == 1 { "dokument" }
+                else if (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)) { "dokumenty" }
+                else { "dokumentów" };
+            result.push_str(&format!(" {n} {unit}, {}", self.total.label()));
         }
         if self.skipped != 0 {
             result.push_str(&format!(" Pominięto dokumentów {}.", self.skipped));
@@ -630,6 +634,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn short_document_count_starts_with_a_number() {
+        for (n, expected) in [(1, "1 dokument,"), (2, "2 dokumenty,"), (10, "10 dokumentów,"),
+                               (13, "13 dokumentów,"), (22, "22 dokumenty,")] {
+            let folder = FolderText { documents: n, ..Default::default() };
+            assert!(folder.summary(false).trim_start().starts_with(expected));
+        }
+    }
+
+    #[test]
     fn equal_spoken_file_sizes_are_reported_only_once() {
         assert_eq!(spoken_size(552 * 1024 - 20), "552 KB");
         assert_eq!(allocation_label(Some(552 * 1024 - 20), 552 * 1024), None);
@@ -672,13 +685,13 @@ mod tests {
         assert!(!reordered.contains("kbps"));
         let summary = folder_details(root.path(), false, options, &cancel).unwrap();
         eprintln!("Folder {summary}");
-        assert!(summary.starts_with("Łączny czas nagrań 7 sekund, 3 pliki, 1 katalog"), "{summary}");
-        assert!(summary.ends_with("5 znaków ze spacjami. 2 wyrazy."), "{summary}");
+        assert!(summary.starts_with("7 sekund, 3 pliki, 1 katalog"), "{summary}");
+        assert!(summary.ends_with("1 dokument, 5 znaków, 2 wyrazy."), "{summary}");
         options.set_field(Scope::Directory, Field::Duration, false);
         let short = folder_details(root.path(), false, options, &cancel).unwrap();
         assert!(!short.contains("czas nagrań"));
         assert!(!folder_help(options).contains("czas"));
-        assert!(short.contains("5 znaków ze spacjami"));
+        assert!(short.contains("5 znaków"));
         options.set_field(Scope::Directory, Field::Text, false);
         let terse = folder_details(root.path(), false, options, &cancel).unwrap();
         assert!(!terse.contains("znaków"));
@@ -702,12 +715,12 @@ mod tests {
         let summary = folder_summary(&root, false, true, &cancel).unwrap();
         assert!(summary.starts_with("2 pliki, 1 katalog, "));
         assert!(summary.contains(&format_bytes(5)));
-        assert!(summary.ends_with("5 znaków ze spacjami. 2 wyrazy."));
+        assert!(summary.ends_with("5 znaków, 2 wyrazy."));
         let summary = folder_summary(&root, true, true, &cancel).unwrap();
         assert!(summary.starts_with("3 pliki, 1 katalog, "));
         assert!(summary.contains(&format_bytes(9)));
-        assert!(summary.ends_with("9 znaków ze spacjami. 3 wyrazy."));
-        assert!(!folder_summary(&root, true, false, &cancel).unwrap().contains("ze spacjami"));
+        assert!(summary.ends_with("9 znaków, 3 wyrazy."));
+        assert!(!folder_summary(&root, true, false, &cancel).unwrap().contains("znaków"));
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -728,13 +741,14 @@ mod tests {
         zip.write_all(b"<document><body><p><r><t>Ala ma</t></r></p><p><r><t>kota</t></r></p></body></document>").unwrap();
         drop(zip.finish().unwrap());
         let summary = folder_summary(root, false, true, &stop).unwrap();
-        assert!(summary.ends_with("Dokumentów odczytano 2. 17 znaków ze spacjami. 4 wyrazy."), "{summary}");
+        assert!(!summary.contains("odczytano") && !summary.contains("ze spacjami"));
+        assert!(summary.ends_with("2 dokumenty, 17 znaków, 4 wyrazy."), "{summary}");
         assert!(!summary.contains("częściowy"));
         fs::write(root.join("Urwany.docx"), b"abc").unwrap();
         fs::write(root.join("Skład.pdf"), b"abc").unwrap();
         let summary = folder_summary(root, false, true, &stop).unwrap();
         assert!(summary.contains("Wynik częściowy."));
-        assert!(summary.ends_with("17 znaków ze spacjami. 4 wyrazy. Pominięto dokumentów 2."));
+        assert!(summary.ends_with("17 znaków, 4 wyrazy. Pominięto dokumentów 2."));
         stop.store(true, Ordering::Relaxed);
         assert_eq!(folder_summary(root, false, true, &stop).unwrap_err().kind(), io::ErrorKind::Interrupted);
     }

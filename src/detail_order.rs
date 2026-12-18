@@ -119,14 +119,35 @@ impl Layout {
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SavedReading")]
 pub(super) struct Reading {
     layouts: [Layout; 5],
+    separate_disk_size: bool,
+}
+
+#[derive(Deserialize)]
+struct SavedReading {
+    layouts: [Layout; 5],
+    #[serde(default)]
+    separate_disk_size: bool,
+}
+impl From<SavedReading> for Reading {
+    fn from(saved: SavedReading) -> Self {
+        let mut layouts = saved.layouts;
+        // Only migrate the unchanged old file layout once. An explicit opt-in
+        // may later have exactly the same mask as the original default.
+        if !saved.separate_disk_size && layouts[0] == Layout::new(0x1ff) {
+            layouts[0] = Self::default().layouts[0];
+        }
+        Self { layouts, separate_disk_size: true }
+    }
 }
 impl Default for Reading {
     fn default() -> Self {
         Self {
+            separate_disk_size: true,
             layouts: [
-                Layout::new(0x1ff),
+                Layout::new(0x1df), // Size on disk is opt-in.
                 Layout::new(0x1f),
                 Layout::new(0),
                 Layout::new(1),
@@ -331,6 +352,25 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_single_file_size_is_the_default_and_opt_in_survives_reopening() {
+        let mut options = ViewOptions::default();
+        assert!(options.reads(Scope::File, Size));
+        assert!(!options.reads(Scope::File, Allocated));
+        options.set_field(Scope::File, Allocated, true);
+        let mut saved = serde_json::to_value(options.reading).unwrap();
+        let recovered: Reading = serde_json::from_value(saved.clone()).unwrap();
+        assert!(recovered == options.reading);
+        saved.as_object_mut().unwrap().remove("separate_disk_size");
+        let migrated: Reading = serde_json::from_value(saved.clone()).unwrap();
+        assert!(migrated == Reading::default());
+        saved["layouts"][0]["order"] = serde_json::json!([2,1,0,3,4,5,6,7,8,9]);
+        options.reading = serde_json::from_value(saved).unwrap();
+        assert!(options.reads(Scope::File, Allocated));
+        assert_eq!(options.detail_field(Scope::File, 0), Size);
+        options.reset_scope(Scope::File);
+        assert!(!options.reads(Scope::File, Allocated));
+    }
     #[test]
     fn old_profiles_keep_general_and_folder_flags() {
         let options: ViewOptions =

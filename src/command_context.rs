@@ -4,7 +4,7 @@ use shortcut_bindings::KeyChord;
 use std::borrow::Cow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_ESCAPE, VK_F4, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_RCONTROL, VK_RMENU,
-    VK_RETURN, VK_RIGHT, VK_RSHIFT, VK_UP,
+    VK_RETURN, VK_RSHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CheckMenuItem, EnableMenuItem, GetMenuItemCount, GetMenuItemID, GetMenuStringW, GetSubMenu,
@@ -12,6 +12,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const LEFT_ARROW: KeyChord = KeyChord::new(VK_LEFT, Modifiers::NONE);
+#[cfg(test)]
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RIGHT;
+#[cfg(test)]
 const RIGHT_ARROW: KeyChord = KeyChord::new(VK_RIGHT, Modifiers::NONE);
 pub(super) const WINDOWS_OPEN_WITH_IN_PROGRESS: &str = "Trwa systemowy wybór aplikacji";
 const SETTINGS_FILE_COMMANDS: &[(u16, &str, &str)] = &[
@@ -84,12 +87,11 @@ impl AppState {
                     && self.action_unavailable(panel_index, PanelAction::FileDetails).is_some()))
         {
             Some(PanelAction::SwitchPanel)
-        } else if chord == RIGHT_ARROW
-            && binding == Some(PanelAction::SwitchPanel)
-            && panel_commands::right_arrow_opens_applications(&self.settings.keyboard_shortcuts)
-            && self.action_unavailable(panel_index, PanelAction::FileApplications).is_none()
+        } else if chord == KeyChord::new(VK_UP, Modifiers::ALT)
+            && binding == Some(PanelAction::JumpMarked(false))
+            && self.panels[panel_index].marked.is_empty()
         {
-            Some(PanelAction::FileApplications)
+            Some(PanelAction::Up)
         } else {
             binding
         }
@@ -214,6 +216,11 @@ impl AppState {
             PanelAction::DeletePermanently => {
                 "Usuń widoczne zaznaczenie lub wskazaną pozycję trwale, z pominięciem Kosza. Po usunięciu grupy usłyszysz liczbę elementów. Trwałe usunięcie zamyka historię cofania. Cyfra od razu wykonuje wybór. Escape anuluje"
             }
+            PanelAction::Refresh if self.view_options.auto_refresh_local
+                && matches!(&panel.location, PanelLocation::Filesystem(path) if !is_unc_path(path))
+                && !panel.is_search_active() => {
+                "Odśwież aktywny panel. W folderach lokalnych nowe pliki pojawiają się też automatycznie w kolejności sortowania. Odczyt liczby elementów przy ręcznym odświeżeniu można włączyć na karcie Dostępność"
+            }
             PanelAction::Refresh => {
                 "Odśwież aktywny panel. Odczyt liczby elementów można włączyć na karcie Dostępność. Przy nieudanym odświeżeniu folderu sieciowego zachowaj ostatnią wczytaną listę"
             }
@@ -223,6 +230,8 @@ impl AppState {
             PanelAction::SelectLast => "Przejdź do ostatniej pozycji na liście",
             PanelAction::SelectPage(false) => "Przejdź o stronę w górę listy",
             PanelAction::SelectPage(true) => "Przejdź o stronę w dół listy",
+            PanelAction::JumpMarked(false) => "Przejdź do poprzedniej widocznej zaznaczonej pozycji bez zmiany zaznaczenia",
+            PanelAction::JumpMarked(true) => "Przejdź do następnej widocznej zaznaczonej pozycji bez zmiany zaznaczenia",
             PanelAction::PreviousSameExtension => "Przejdź do poprzedniego widocznego pliku o tym samym rozszerzeniu",
             PanelAction::NextSameExtension => "Przejdź do następnego widocznego pliku o tym samym rozszerzeniu",
             PanelAction::BackgroundAudio(_) => panel_commands::menu_name_for_action(action).unwrap_or("Steruj odtwarzaniem w tle"),
@@ -587,7 +596,7 @@ impl AppState {
             {
                 Some("Brak pozycji do zaznaczenia")
             }
-            PanelAction::UnmarkAll if panel.marked.is_empty() => Some("Brak zaznaczonych pozycji"),
+            PanelAction::JumpMarked(_) | PanelAction::UnmarkAll if panel.marked.is_empty() => Some("Brak zaznaczonych pozycji"),
             PanelAction::UnmarkAll if panel.only_hidden_marks() => {
                 Some("Brak widocznych zaznaczeń. Wyczyść filtr, aby je zobaczyć")
             }
@@ -2494,6 +2503,67 @@ mod tests {
     }
 
     #[test]
+    fn both_panels_keep_their_own_marks_and_filtered_order() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        let up = KeyChord::new(VK_UP, Modifiers::ALT);
+        for p in 0..2 {
+            let panel = &mut app.panels[p];
+            panel.location = PanelLocation::Filesystem(PathBuf::from(r"C:\Test"));
+            panel.loading = false;
+            panel.entries = ["pierwszy.txt","drugi.mp3","trzeci.txt","czwarty.txt"].into_iter().map(|name| {
+                let mut item = PanelEntry::loading();
+                item.kind=EntryKind::File;
+                item.name=name.to_owned();
+                item.path=Some(PathBuf::from(r"C:\Test").join(name));
+                item
+            }).collect();
+            panel.selected = 0;
+            assert_eq!(app.contextual_binding(p, up, app.shortcut_action(VK_UP, Modifiers::ALT)), Some(PanelAction::Up));
+            assert!(!app.menu_command_available(p, IDM_PREVIOUS_MARKED));
+            assert!(!app.menu_command_available(p, IDM_NEXT_MARKED));
+            for slot in 1..=4 {
+                let action = PanelAction::QuickFilterSlot(slot);
+                assert_eq!(app.shortcut_action((b'0' + slot) as u16, Modifiers::ALT_SHIFT), Some(action));
+                assert_eq!(app.action_unavailable(p, action), None);
+            }
+            let panel = &mut app.panels[p];
+            for index in [0,1,3] {
+                panel.marked.insert(panel.entries[index].path.clone().unwrap());
+            }
+            let expected = panel.marked.clone();
+            assert_eq!(panel.adjacent_marked(true), Some(1));
+            panel.filter.set_query("*.txt".into());
+            panel.filter.rebuild(&panel.entries);
+            assert_eq!(panel.adjacent_marked(true), Some(3));
+            panel.set_selection(3);
+            assert_eq!(panel.adjacent_marked(false), Some(0));
+            assert_eq!(panel.adjacent_marked(true), None);
+            assert_eq!(panel.marked, expected);
+            for (cmd, key) in [(&panel_commands::PREVIOUS_MARKED, VK_UP), (&panel_commands::NEXT_MARKED, VK_DOWN)] {
+                let chord=KeyChord::new(key, Modifiers::ALT);
+                let action=cmd.action;
+                let id=cmd.menu_id;
+                assert_eq!(PanelAction::from_wparam(action.as_wparam()),Some(action));
+                assert_eq!(app.contextual_binding(p, chord, app.shortcut_action(key, Modifiers::ALT)),Some(action));
+                assert!(app.menu_command_available(p, id));
+                let shortcut=chord.label().unwrap();
+                assert!(cmd.menu_caption(&app.settings.keyboard_shortcuts).contains(&shortcut));
+                let desc = app.description_for_panel(p, action);
+                assert_eq!(app.palette_description(p, Target::Menu(id)),Some(desc));
+                assert!(app.shortcut_help_entries(p).any(|entry| entry.target == Target::Panel(action)
+                    && entry.label == format!("{shortcut} – {desc}")));
+            }
+            assert_eq!(app.contextual_binding(p, RIGHT_ARROW, app.shortcut_action(VK_RIGHT, Modifiers::NONE)),
+                       Some(PanelAction::FileApplications));
+            assert_eq!(app.shortcut_action(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB, Modifiers::NONE),Some(PanelAction::SwitchPanel));
+        }
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
     fn right_arrow_uses_the_file_application_command_only_on_supported_rows() {
         let directory = unique_temp_file_path("AmigaFmTests", "right-arrow-applications").unwrap();
         fs::create_dir(&directory).unwrap();
@@ -2512,8 +2582,8 @@ mod tests {
         panel.selected = 0;
         panel.loading = false;
         let binding = app.shortcut_action(VK_RIGHT, Modifiers::NONE);
-        assert_eq!(binding, Some(PanelAction::SwitchPanel));
         let action = PanelAction::FileApplications;
+        assert_eq!(binding, Some(action));
         assert_eq!(app.windows_file(0).as_deref(), Some(marked.as_path()));
         assert_eq!(app.focused_windows_file(0), Some(path.as_path()));
         assert_eq!(app.contextual_binding(0, RIGHT_ARROW, binding), Some(action));
@@ -2533,10 +2603,11 @@ mod tests {
         assert!(palette[0].label.contains("Strzałka w prawo"));
         app.panels[0].entries[0].kind = EntryKind::Directory;
         assert!(!app.menu_command_available(0, IDM_FILE_APPS));
-        assert_eq!(app.contextual_binding(0, RIGHT_ARROW, binding), Some(PanelAction::SwitchPanel));
+        assert_eq!(app.contextual_binding(0, RIGHT_ARROW, binding), Some(action));
+        assert!(app.unavailable_action_message(0, action).is_some());
         app.panels[0].entries[0].kind = EntryKind::File;
         app.settings.keyboard_shortcuts.replace(action, vec![KeyChord::new(VK_F8, Modifiers::NONE)]);
-        assert_eq!(app.contextual_binding(0, RIGHT_ARROW, binding), Some(PanelAction::SwitchPanel));
+        assert_eq!(app.shortcut_action(VK_RIGHT, Modifiers::NONE), None);
         assert!(!menu.menu_caption(&app.settings.keyboard_shortcuts).contains("Strzałka w prawo"));
         unsafe {
             DeleteObject(app.font as _);

@@ -56,6 +56,7 @@ impl<'a> Watch<'a> {
         mut dirty: bool,
         mut publish: impl FnMut(Vec<PanelEntry>) -> bool,
     ) {
+        let mut last_scan = Instant::now();
         while !cancel.load(Ordering::Relaxed) {
             match unsafe { WaitForSingleObject(self.handle, 350) } {
                 WAIT_OBJECT_0 => {
@@ -63,30 +64,32 @@ impl<'a> Watch<'a> {
                         break;
                     }
                     dirty = true;
-                }
-                WAIT_TIMEOUT
-                    if dirty && (owner.is_null() || unsafe { IsWindowEnabled(owner) } != 0) =>
-                {
-                    if cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let Ok(mut rows) = read_filesystem_entries(self.path, show_hidden, cancel)
-                    else {
-                        // Do not replace a usable listing or open an error dialog in the background.
-                        dirty = false;
+                    // Do not wait forever for a quiet folder during a download.
+                    if last_scan.elapsed() < Duration::from_secs(2) {
                         continue;
-                    };
-                    if cancel.load(Ordering::Relaxed) {
-                        break;
                     }
-                    sort.apply(&mut rows);
-                    if !publish(rows) {
-                        break;
-                    }
-                    dirty = false;
                 }
                 WAIT_TIMEOUT => {}
                 _ => break,
+            }
+            if dirty && (owner.is_null() || unsafe { IsWindowEnabled(owner) } != 0) {
+                last_scan = Instant::now();
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut rows) = read_filesystem_entries(self.path, show_hidden, cancel) else {
+                    // Do not replace a usable listing or open an error dialog in the background.
+                    dirty = false;
+                    continue;
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                sort.apply(&mut rows);
+                if !publish(rows) {
+                    break;
+                }
+                dirty = false;
             }
         }
     }
@@ -155,7 +158,21 @@ impl PanelModel {
             self.marked.retain(|p| present.contains(p));
         }
         if start + tail != old_rows.len() || start + tail != new_len {
-            self.range_selection = None;
+            // The anchor is a visible row, so inserting above a Shift
+            // selection also has to move its anchor, even under a filter.
+            if let Some(range) = &mut self.range_selection {
+                let anchor = old_rows.get(range.anchor).and_then(|&i| old.get(i));
+                let mapped = anchor.and_then(|a| {
+                    (0..new_len).find(|&r| {
+                        entry_at(r).is_some_and(|b| a.path == b.path && a.kind == b.kind)
+                    })
+                });
+                if let Some(row) = mapped {
+                    range.anchor = row;
+                } else {
+                    self.range_selection = None;
+                }
+            }
             self.name_jump.reset();
         }
         (start, old_rows.len() - tail, new_len - tail)
@@ -270,6 +287,50 @@ mod tests {
                 assert_eq!(SendMessageW(list, LB_GETCARETINDEX, 0, 0), expected);
             }
             DestroyWindow(parent);
+        }
+    }
+
+    #[test]
+    fn additions_obey_current_sort_and_keep_the_range_anchor_in_each_panel() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        let root = PathBuf::from(r"C:\Test");
+        let file = |name: &str| PanelEntry {
+            name: name.into(),
+            path: Some(root.join(name)),
+            kind: EntryKind::File,
+            ..PanelEntry::loading()
+        };
+        for (index, panel) in app.panels.iter_mut().enumerate() {
+            panel.location = PanelLocation::Filesystem(root.clone());
+            let sort = PanelSort {
+                descending: index != 0,
+                ..PanelSort::default()
+            };
+            let options = ViewOptions {
+                sort,
+                ..ViewOptions::default()
+            };
+            let mut rows = vec![file("B.txt"), file("D.txt")];
+            sort.apply(&mut rows);
+            panel.entries = PanelModel::base_entries(&panel.location);
+            panel.entries.extend(rows);
+            panel.selected = 2;
+            let paths = [
+                None,
+                panel.entries[1].path.as_deref(),
+                panel.entries[2].path.as_deref(),
+            ];
+            range_selection::extend(&mut panel.range_selection, &mut panel.marked, 1, 2, |i| {
+                paths[i]
+            });
+            let current = panel.selected_entry().unwrap().name.clone();
+            let mut fresh = ["D.txt", "B.txt", "C.txt", "A.txt", "E.txt"].map(file);
+            sort.apply(&mut fresh);
+            panel.replace_local_rows(fresh.into(), options);
+            assert_eq!(panel.entries[3].name, "C.txt");
+            assert_eq!(panel.selected_entry().unwrap().name, current);
+            assert_eq!(panel.range_selection.as_ref().unwrap().anchor, 2);
+            assert_eq!(panel.marked.len(), 2);
         }
     }
 

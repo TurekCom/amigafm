@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- W podsumowaniu folderu usłyszysz na przykład „2 dokumenty, 17 znaków, 4 wyrazy”. Spacje nadal wliczają się do sumy.
+- Szczegóły pliku domyślnie podają jeden rozmiar. Dodatkowy odczyt zajętego miejsca można włączyć na karcie „Odczyt”.
+- Nowy plik trafia na swoje miejsce w kolejności sortowania także podczas dłuższego pobierania. Gdy pojawi się nad zaznaczeniem, można nadal rozszerzać i skracać ten sam zakres.
+
+- Strzałka w lewo – w szczegółach folderu usłyszysz sam czas, na przykład „45:20”. Jeżeli pomiar jest niepełny, po wyniku usłyszysz „czas częściowy” i informację o pominiętych nagraniach.
+- Strzałka w prawo – w obu panelach wybierz aplikację dla pliku pod kursorem. Gdy wybór aplikacji jest niedostępny, fokus zostaje w tym samym panelu.
+- Tab – przełącz panel.
+- Shift+Tab – przełącz panel w odwrotnym kierunku.
+- Alt+Góra – przejdź do poprzedniej widocznej zaznaczonej pozycji. Gdy w panelu nie ma zaznaczeń, przejdź do folderu nadrzędnego.
+- Alt+Dół – przejdź do następnej widocznej zaznaczonej pozycji.
+- Backspace – przejdź do folderu nadrzędnego także przy zaznaczonych plikach.
+
+Skoki działają też na listach plików w historii, wynikach wyszukiwania, obserwowanych folderach, plikach nowych i zmienionych oraz odłożonych. Zachowują zaznaczenia i nie przeskakują z końca listy na początek. Na karcie „Odczyt” skróty z klawiszem Alt nadal przesuwają pola w wybranej kolejności.
+
 - Strzałka w lewo – sprawdź czas, bitrate i rozmiar nagrania lub łączny czas nagrań w folderze wraz z podfolderami.
 - Ctrl+przecinek – na karcie „Odczyt” wybierz pola dla plików, folderów, listy, paska stanu i tytułu okna.
 - Spacja – na karcie „Odczyt” zmień stan pola.

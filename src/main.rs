@@ -311,6 +311,8 @@ const IDM_EXTEND_SELECTION_UP: u16 = 2130;
 const IDM_EXTEND_SELECTION_DOWN: u16 = 2131;
 const IDM_EXTEND_TO_FIRST: u16 = 2132;
 const IDM_EXTEND_TO_LAST: u16 = 2133;
+const IDM_PREVIOUS_MARKED: u16 = 2134;
+const IDM_NEXT_MARKED: u16 = 2135;
 const IDM_EXPORT_SETTINGS: u16 = 2191;
 const IDM_IMPORT_SETTINGS: u16 = 2192;
 
@@ -2476,6 +2478,16 @@ impl PanelModel {
         Some(pluralized_elements(visible))
     }
 
+    fn adjacent_marked(&self, forward: bool) -> Option<usize> {
+        let count = self.entries.len();
+        let row = self.filter.row_index(self.selected, count)?;
+        let next = range_selection::nearest_marked(row, self.filter.len(count), forward, |row| {
+            self.filter.entry_index(row, count).and_then(|i| self.entries[i].mark_key())
+                .is_some_and(|path| self.marked.contains(path))
+        })?;
+        self.filter.entry_index(next, count)
+    }
+
     fn file_with_same_extension(&self, forward: bool) -> Option<usize> {
         let current = self.selected_entry()?;
         if current.kind != EntryKind::File {
@@ -2629,6 +2641,7 @@ enum PanelAction {
     ExtractArchive,
     PreviousSameExtension,
     NextSameExtension,
+    JumpMarked(bool),
     BackgroundAudio(u8),
     ConvertDocument,
     QuickFilters,
@@ -2786,6 +2799,7 @@ impl PanelAction {
             148 => Some(Self::CreateArchive),
             149 => Some(Self::ExtractArchive),
             150..=151 => Some(Self::ExtendToEdge(value == 151)),
+            152..=153 => Some(Self::JumpMarked(value == 153)),
             _ => None,
         }
     }
@@ -2882,6 +2896,7 @@ impl PanelAction {
             Self::CreateArchive => 148,
             Self::ExtractArchive => 149,
             Self::ExtendToEdge(last) => 150 + last as WPARAM,
+            Self::JumpMarked(forward) => 152 + forward as WPARAM,
         }
     }
 }
@@ -4596,6 +4611,8 @@ impl AppState {
         append_panel_command(edit_menu, &panel_commands::CLEAR_PANEL_FILTER, shortcuts);
         append_panel_command(edit_menu, &panel_commands::PREVIOUS_SAME_EXTENSION, shortcuts);
         append_panel_command(edit_menu, &panel_commands::NEXT_SAME_EXTENSION, shortcuts);
+        append_panel_command(edit_menu, &panel_commands::PREVIOUS_MARKED, shortcuts);
+        append_panel_command(edit_menu, &panel_commands::NEXT_MARKED, shortcuts);
 
         append_panel_command(mark_menu, &panel_commands::MARK_ALL, shortcuts);
         append_panel_command(mark_menu, &panel_commands::EXTEND_SELECTION_UP, shortcuts);
@@ -5478,6 +5495,17 @@ impl AppState {
                 self.select_visible_row(panel_index, panel.filter.len(panel.entries.len()).saturating_sub(1));
             }
             PanelAction::SelectPage(forward) => self.select_visible_page(panel_index, forward),
+            PanelAction::JumpMarked(forward) => {
+                if let Some(index) = self.panels[panel_index].adjacent_marked(forward) {
+                    self.select_index(panel_index, index, true);
+                } else {
+                    self.notify(if forward {
+                        "Dalej nie ma zaznaczonych pozycji."
+                    } else {
+                        "Wcześniej nie ma zaznaczonych pozycji."
+                    });
+                }
+            }
             PanelAction::PreviousSameExtension | PanelAction::NextSameExtension => {
                 let forward = action == PanelAction::NextSameExtension;
                 if let Some(index) = self.panels[panel_index].file_with_same_extension(forward) {
@@ -10854,7 +10882,8 @@ unsafe fn handle_main_panel_shortcut(
     }
     let repeatable = matches!(action, PanelAction::SelectFirst | PanelAction::SelectLast | PanelAction::SelectPage(_)
         | PanelAction::ExtendSelection(_) | PanelAction::ExtendToEdge(_)
-        | PanelAction::PreviousSameExtension | PanelAction::NextSameExtension | PanelAction::SwitchPanel);
+        | PanelAction::PreviousSameExtension | PanelAction::NextSameExtension | PanelAction::JumpMarked(_)
+        | PanelAction::SwitchPanel);
     if repeatable || message.lParam & (1 << 30) == 0 {
         app.handle_panel_action(panel_index, action);
     }
