@@ -1,5 +1,22 @@
 # Amiga FM
 
+### Kolejność informacji o folderze
+
+- Ctrl+przecinek – otwórz ustawienia. Na karcie „Odczyt” wybierz „Szczegóły folderu na żądanie”.
+- Tab – przechodź między polami. Ich kolejność odpowiada kolejności odczytu.
+- Spacja – włącz lub wyłącz wskazane pole.
+- Alt+Góra – przenieś pole wcześniej.
+- Alt+Dół – przenieś pole później.
+- Enter – zapisz wybór, gdy fokus jest na polu wyboru.
+- Escape – anuluj zmiany.
+- Strzałka w lewo – sprawdź wynik na folderze w panelu.
+
+Aby usłyszeć „6 znaków, 2 wyrazy, 2 pliki”, ustaw najpierw liczbę znaków, następnie liczbę wyrazów i liczbę plików. Wyłącz pozostałe pola. Jeśli potrzebujesz tylko długości tekstu i liczby plików, wyłącz też liczbę wyrazów. Możesz osobno wybrać liczbę dokumentów, w których udało się policzyć tekst. Wcześniejsze ustawienie całego bloku zachowuje miejsce w kolejności po aktualizacji.
+
+W folderze mieszanym liczba plików i rozmiar obejmują wszystkie znalezione pliki w folderze oraz podfolderach zgodnie z widocznością plików ukrytych. Czas dotyczy obsługiwanych nagrań. Znaki ze spacjami i wyrazy pochodzą z dostępnych lokalnie tekstów, dokumentów DOCX i książek EPUB. Zdjęcia i nagrania nie zwiększają liczby dokumentów. Ta sama zawartość wskazana przez dowiązania twarde jest liczona raz przy analizie tekstu. Folder nie uruchamia OCR ani programu Word. Pominięte dokumenty, na przykład PDF, DOC, RTF i ODT, są zgłaszane oddzielnie. Obowiązuje limit 2000 prób odczytu dokumentów i 128 MiB danych wejściowych.
+
+Dla znanych plików dostępnych tylko online Amiga korzysta z informacji o pliku i pomija analizę treści. Nie wchodzi do folderów oznaczonych jako dostępne tylko online ani do punktów ponownej analizy systemu Windows. Gdy nie da się ustalić pełnej sumy, usłyszysz ostrzeżenie. Dostawca chmury może potrzebować sieci do wyświetlenia samej listy plików.
+
 ## Zaznaczenie w panelach plików
 
 Operacje grupowe obejmują widoczne zaznaczenie. Kiedy nie ma zaznaczenia, działają na wskazanej pozycji. Jeśli wszystkie zaznaczone pozycje są ukryte przez filtr, najpierw zmień filtr lub usuń zaznaczenie. W pytaniu o dwie lub trzy pozycje sprawdź ich nazwy. Po pełnym wykonaniu operacji grupowej usłyszysz liczbę elementów.

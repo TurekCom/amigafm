@@ -30,12 +30,12 @@ use super::{
 const OFFLINE: u32 = FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 const LINK_OR_OFFLINE: u32 = OFFLINE | FILE_ATTRIBUTE_REPARSE_POINT;
 pub(super) const FOLDER_DETAILS: &str = "Odczytaj szczegóły folderu wybrane na karcie Odczyt, w tym łączny czas lokalnych nagrań";
-pub(super) const FOLDER_WITH_TEXT: &str = "Odczytaj szczegóły folderu wybrane na karcie Odczyt, w tym łączny czas lokalnych nagrań oraz znaki ze spacjami i wyrazy w dokumentach";
+pub(super) const FOLDER_WITH_TEXT: &str = "Odczytaj szczegóły folderu wybrane na karcie Odczyt, w tym łączny czas lokalnych nagrań oraz wybrane statystyki dokumentów. Na karcie Odczyt ustaw osobno dokumenty, znaki ze spacjami i wyrazy";
 pub(super) fn folder_help(options: ViewOptions) -> &'static str {
     match (options.reads(Scope::Directory, Field::Duration), options.count_folder_text) {
         (true, true) => FOLDER_WITH_TEXT,
         (true, false) => FOLDER_DETAILS,
-        (false, true) => "Odczytaj szczegóły folderu wybrane na karcie Odczyt, w tym znaki ze spacjami i wyrazy w dokumentach",
+        (false, true) => "Odczytaj szczegóły folderu wybrane na karcie Odczyt, w tym wybrane statystyki dokumentów. Na karcie Odczyt ustaw osobno dokumenty, znaki ze spacjami i wyrazy",
         (false, false) => "Odczytaj szczegóły folderu wybrane na karcie Odczyt",
     }
 }
@@ -193,8 +193,9 @@ fn folder_details(path: &Path, show_hidden: bool, options: ViewOptions, cancel: 
     let local = is_drive_path(path) && is_local_volume(path);
     let mut durations = (local && options.reads(Scope::Directory, Field::Duration))
         .then(audio_summary::Folder::default);
-    let mut articles = (local && options.reads(Scope::Directory, Field::Text))
-        .then(FolderText::default);
+    let count_text = [Field::Text, Field::Words, Field::Documents].iter()
+        .any(|&field| options.reads(Scope::Directory, field));
+    let mut articles = (local && count_text).then(FolderText::default);
     super::walk_entries_skipping(path, true, show_hidden, cancel, OFFLINE, |path, entry| {
         if entry.is_dir() {
             total.directories += 1;
@@ -219,10 +220,17 @@ fn folder_details(path: &Path, show_hidden: bool, options: ViewOptions, cancel: 
         Field::Files => Some(super::pluralized_files(total.files)),
         Field::Subfolders => Some(super::pluralized_directories(total.directories)),
         Field::Size => Some(format_bytes(total.bytes).replace('.', ",")),
-        Field::Text => articles.as_ref().map(|counts| counts.summary(skipped).trim().trim_end_matches('.').to_string()),
+        Field::Text | Field::Words | Field::Documents => articles.as_ref().and_then(|counts| counts.value(f)),
         _ => None,
     });
     let mut result = parts.join(", ").trim_end_matches('.').to_string();
+    let warning = articles.as_ref().map(|a| a.warning(skipped)).unwrap_or_default();
+    if result.is_empty() && !warning.is_empty() {
+        result = warning.trim().trim_end_matches('.').to_string();
+    } else if !warning.is_empty() {
+        result.push('.');
+        result.push_str(warning.trim_end_matches('.'));
+    }
     if result.is_empty(){result="Brak dostępnych informacji w wybranych polach".into();}
     result.push('.');
     if skipped { result.push_str(" Część pozycji pominięto."); }
@@ -446,15 +454,19 @@ impl TextCounts {
     }
 
     fn label(&self) -> String {
-        fn plural(count: u64, one: &str, few: &str, many: &str) -> String {
-            let unit = if count == 1 { one }
-                else if (2..=4).contains(&(count % 10)) && !(12..=14).contains(&(count % 100)) { few }
-                else { many };
-            format!("{count} {unit}")
-        }
-        format!("{}, {}.",
-            plural(self.characters, "znak", "znaki", "znaków"),
-            plural(self.words, "wyraz", "wyrazy", "wyrazów"))
+        format!("{}, {}.", self.characters_label(), self.words_label())
+    }
+    fn characters_label(&self) -> String {
+        Self::plural(self.characters, "znak", "znaki", "znaków")
+    }
+    fn words_label(&self) -> String {
+        Self::plural(self.words, "wyraz", "wyrazy", "wyrazów")
+    }
+    fn plural(count: u64, one: &str, few: &str, many: &str) -> String {
+        let unit = if count == 1 { one }
+            else if (2..=4).contains(&(count % 10)) && !(12..=14).contains(&(count % 100)) { few }
+            else { many };
+        format!("{count} {unit}")
     }
 }
 
@@ -469,6 +481,7 @@ struct FolderText {
     attempted: usize,
     bytes: u64,
     documents: usize,
+    online: usize,
     skipped: usize,
     limited: bool,
     total: TextCounts,
@@ -484,7 +497,11 @@ impl FolderText {
         if !media_window::is_text(path) && format.is_none() {
             return;
         }
-        if metadata.file_attributes() & LINK_OR_OFFLINE != 0
+        if metadata.file_attributes() & OFFLINE != 0 {
+            self.online += 1;
+            return;
+        }
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
             || matches!(format, Some(Format::LegacyWord | Format::OpenDocument | Format::RichText | Format::Pdf))
         {
             self.skipped += 1;
@@ -534,22 +551,28 @@ impl FolderText {
         Ok(())
     }
 
-    fn summary(&self, incomplete: bool) -> String {
-        if self.skipped == 0 && self.documents == 0 {
+    fn value(&self, field: Field) -> Option<String> {
+        if self.documents == 0 {return None;}
+        Some(match field {
+            Field::Documents => TextCounts::plural(self.documents as u64, "dokument", "dokumenty", "dokumentów"),
+            Field::Words => self.total.words_label(),
+            Field::Text => self.total.characters_label(),
+            _ => return None,
+        })
+    }
+
+    fn warning(&self, incomplete: bool) -> String {
+        if self.skipped == 0 && self.online == 0 && self.documents == 0 {
             return String::new();
         }
         let mut result = String::new();
         if self.documents == 0 {
             result.push_str(" Nie udało się policzyć tekstu.");
-        } else {
-            if incomplete || self.skipped != 0 {
-                result.push_str(" Wynik częściowy.");
-            }
-            let n = self.documents;
-            let unit = if n == 1 { "dokument" }
-                else if (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)) { "dokumenty" }
-                else { "dokumentów" };
-            result.push_str(&format!(" {n} {unit}, {}", self.total.label()));
+        } else if incomplete || self.skipped != 0 || self.online > 0 {
+            result.push_str(" Wynik częściowy.");
+        }
+        if self.online > 0 {
+            result.push_str(&format!(" Tylko online {}.", self.online));
         }
         if self.skipped != 0 {
             result.push_str(&format!(" Pominięto dokumentów {}.", self.skipped));
@@ -638,7 +661,7 @@ mod tests {
         for (n, expected) in [(1, "1 dokument,"), (2, "2 dokumenty,"), (10, "10 dokumentów,"),
                                (13, "13 dokumentów,"), (22, "22 dokumenty,")] {
             let folder = FolderText { documents: n, ..Default::default() };
-            assert!(folder.summary(false).trim_start().starts_with(expected));
+            assert_eq!(folder.value(Field::Documents).unwrap(), expected.trim_end_matches(','));
         }
     }
 
@@ -693,12 +716,38 @@ mod tests {
         assert!(!folder_help(options).contains("czas"));
         assert!(short.contains("5 znaków"));
         options.set_field(Scope::Directory, Field::Text, false);
+        options.set_field(Scope::Directory, Field::Words, false);
+        options.set_field(Scope::Directory, Field::Documents, false);
         let terse = folder_details(root.path(), false, options, &cancel).unwrap();
         assert!(!terse.contains("znaków"));
         assert!(!folder_help(options).contains("znaki"));
         cancel.store(true, Ordering::Release);
         assert!(inspect_list_path(mp3, cancel, true, options).is_none());
         audio_summary::shutdown();
+    }
+
+    #[test]
+    fn mixed_folder_supports_characters_first_words_only_and_disabled_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("tekst.txt"), "Ala ma").unwrap();
+        fs::write(root.join("obraz.jpg"), "xyz").unwrap();
+        let cancel = AtomicBool::new(false);
+        let scope = Scope::Directory;
+        let mut options = ViewOptions::default();
+        for f in [Field::Duration, Field::Size, Field::Documents, Field::Words, Field::Subfolders] {
+            options.set_field(scope, f, false);
+        }
+        options.move_field(scope, 5, 0);
+        let report = |o| folder_details(root, false, o, &cancel).unwrap();
+        assert_eq!(report(options),"6 znaków, 2 pliki.");
+        options.set_field(scope, Field::Words, true);
+        options.move_field(scope, 6, 1);
+        assert_eq!(report(options),"6 znaków, 2 wyrazy, 2 pliki.");
+        options.set_field(scope, Field::Text, false);
+        assert_eq!(report(options),"2 wyrazy, 2 pliki.");
+        options.set_field(scope, Field::Words, false);
+        assert_eq!(report(options),"2 pliki.");
     }
 
     #[test]
@@ -748,7 +797,7 @@ mod tests {
         fs::write(root.join("Skład.pdf"), b"abc").unwrap();
         let summary = folder_summary(root, false, true, &stop).unwrap();
         assert!(summary.contains("Wynik częściowy."));
-        assert!(summary.ends_with("17 znaków, 4 wyrazy. Pominięto dokumentów 2."));
+        assert!(summary.ends_with("17 znaków, 4 wyrazy. Wynik częściowy. Pominięto dokumentów 2."));
         stop.store(true, Ordering::Relaxed);
         assert_eq!(folder_summary(root, false, true, &stop).unwrap_err().kind(), io::ErrorKind::Interrupted);
     }
@@ -762,12 +811,12 @@ mod tests {
         fs::write(&path, "opis").unwrap();
         let cancel = AtomicBool::new(false);
         assert_ne!(unsafe { SetFileAttributesW(path_wide(&path).as_ptr(), FILE_ATTRIBUTE_OFFLINE) }, 0);
-        assert!(folder_summary(root, false, true, &cancel).unwrap().ends_with("Pominięto dokumentów 1."));
+        assert!(folder_summary(root, false, true, &cancel).unwrap().ends_with("Tylko online 1."));
         let mut articles = FolderText { attempted: MAX_FOLDER_DOCUMENTS, ..Default::default() };
         let text = root.join("Dostępny.txt");
         fs::write(&text, b"tekst").unwrap();
         articles.include(&text, &fs::metadata(&text).unwrap(), &cancel);
-        assert!(articles.summary(false).contains("limit odczytu"));
+        assert!(articles.warning(false).contains("limit odczytu"));
         assert_eq!(articles.bytes, 0);
     }
 

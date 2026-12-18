@@ -1258,22 +1258,52 @@ mod tests {
             5 => {
                 assert_eq!(selected(),1);
                 assert_eq!(read_window_text(group),"Szczegóły folderu na żądanie");
-                press(38);
+                press(VK_TAB);
             }
-            6 => { assert_eq!(selected(),0); press(VK_TAB); }
-            7 => {
+            6..=9 => {
+                assert!(read_window_text(focus).ends_with(&format!("{} z 8",step-5)));
+                press(VK_TAB);
+            }
+            10 => {
+                assert_eq!(read_window_text(focus),"Liczba dokumentów z policzonym tekstem, 5 z 8");
+                press(VK_TAB);
+            }
+            11 => {
+                assert_eq!(read_window_text(focus),"Liczba znaków ze spacjami, 6 z 8");
+                PostMessageW(focus, WM_SYSKEYDOWN, 38, 1<<29);
+            }
+            12 => {
+                assert_eq!(read_window_text(focus),"Liczba znaków ze spacjami, 5 z 8");
+                PostMessageW(focus, WM_SYSKEYDOWN, VK_DOWN as usize, 1<<29);
+            }
+            13 => {
+                assert_eq!(read_window_text(focus),"Liczba znaków ze spacjami, 6 z 8");
+                press(VK_TAB);
+            }
+            14 => {
+                assert_eq!(read_window_text(focus),"Liczba wyrazów, 7 z 8");
+                assert_eq!(checked(),initial);
+                press(32);
+            }
+            15 => {
+                assert_ne!(checked(),initial);
+                SetFocus(group);
+            }
+            16 => { assert_eq!(focus,group); press(38); }
+            17 => { assert_eq!(selected(),0); press(VK_TAB); }
+            18 => {
                 assert_eq!(read_window_text(focus),if initial {"Czas trwania nagrania, 1 z 10"} else {"Bitrate w kbps, 1 z 10"});
                 if initial {PostMessageW(focus, WM_SYSKEYDOWN, VK_DOWN as usize, 1<<29);}
                 else {press(VK_TAB);}
             }
-            8 => {
+            19 => {
                 assert_eq!(read_window_text(focus),"Czas trwania nagrania, 2 z 10");
                 assert_eq!(checked(),initial);
                 press(32);
             }
-            9 => { assert_ne!(checked(),initial); }
-            10 => { assert_eq!(checked(), dialog.draft.view.reads(crate::detail_order::Scope::File, crate::detail_order::Field::Duration)); }
-            11 => press(if save {VK_RETURN} else {VK_ESCAPE}),
+            20 => { assert_ne!(checked(),initial); }
+            21 => { assert_eq!(checked(), dialog.draft.view.reads(crate::detail_order::Scope::File, crate::detail_order::Field::Duration)); }
+            22 => press(if save {VK_RETURN} else {VK_ESCAPE}),
             _ => panic!("Okno nie zareagowało na zapis lub anulowanie"),
         }
         STEPS.set(Some((step+1, save, initial)));
@@ -1307,7 +1337,7 @@ mod tests {
             for (save, expected) in [(false, true), (true, true), (false, false)] {
                 STEPS.set(Some((0, save, expected)));
                 let result = show(owner, &[], &NvdaController::silent(), draft.clone(), READING_PAGE).unwrap();
-                assert_eq!(STEPS.take(), Some((12,save,expected)));
+                assert_eq!(STEPS.take(), Some((23,save,expected)));
                 assert_eq!(GetFocus(), panel);
                 assert_eq!(result.is_some(), save);
                 if let Some((new, page)) = result {
@@ -1316,6 +1346,8 @@ mod tests {
                 }
             }
             assert!(!draft.view.reads(crate::detail_order::Scope::File, crate::detail_order::Field::Duration));
+            assert!(!draft.view.reads(crate::detail_order::Scope::Directory, crate::detail_order::Field::Words));
+            assert!(draft.view.reads(crate::detail_order::Scope::Directory, crate::detail_order::Field::Text));
             DestroyWindow(owner);
         }
     }

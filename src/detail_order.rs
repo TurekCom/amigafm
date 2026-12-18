@@ -12,6 +12,8 @@ pub(super) enum Field {
     Channels,
     Allocated,
     Text,
+    Documents,
+    Words,
     Dimensions,
     Signature,
     Name,
@@ -36,7 +38,10 @@ impl Field {
             Frequency => "Częstotliwość próbkowania",
             Channels => "Kanały dźwięku",
             Allocated => "Miejsce na dysku, gdy różni się od rozmiaru",
-            Text => "Znaki ze spacjami i wyrazy w dokumentach",
+            Text if scope == Scope::Directory => "Liczba znaków ze spacjami",
+            Text => "Znaki ze spacjami i wyrazy w dokumencie",
+            Documents => "Liczba dokumentów z policzonym tekstem",
+            Words => "Liczba wyrazów",
             Dimensions => "Wymiary obrazu",
             Signature => "Podpis i wydawca programu",
             Name => "Nazwa pozycji",
@@ -84,7 +89,7 @@ impl Scope {
                 Duration, Bitrate, Size, Frequency, Channels, Allocated, Text, Dimensions,
                 Signature, Name,
             ],
-            Self::Directory => &[Duration, Files, Subfolders, Size, Text, Name],
+            Self::Directory => &[Duration, Files, Subfolders, Size, Text, Name, Documents, Words],
             Self::Row => &[Size, Kind, Created, Modified],
             Self::Status | Self::Title => {
                 &[Name, Folder, Panel, Position, Size, Kind, Created, Modified]
@@ -123,6 +128,7 @@ impl Layout {
 pub(super) struct Reading {
     layouts: [Layout; 5],
     separate_disk_size: bool,
+    separate_folder_counts: bool,
 }
 
 #[derive(Deserialize)]
@@ -130,6 +136,8 @@ struct SavedReading {
     layouts: [Layout; 5],
     #[serde(default)]
     separate_disk_size: bool,
+    #[serde(default)]
+    separate_folder_counts: bool,
 }
 impl From<SavedReading> for Reading {
     fn from(saved: SavedReading) -> Self {
@@ -139,16 +147,41 @@ impl From<SavedReading> for Reading {
         if !saved.separate_disk_size && layouts[0] == Layout::new(0x1ff) {
             layouts[0] = Self::default().layouts[0];
         }
-        Self { layouts, separate_disk_size: true }
+        if !saved.separate_folder_counts {
+            let at = Scope::Directory as usize;
+            layouts[at] = layouts[at].split_folder_counts();
+        }
+        Self { layouts, separate_disk_size: true, separate_folder_counts: true }
+    }
+}
+const FOLDER_COUNTS: u16 = (1 << 4) | (1 << 6) | (1 << 7);
+impl Layout {
+    fn split_folder_counts(self) -> Self {
+        // Old slot 4 was spoken as a single block. Expand it in place,
+        // keeping all the other fields in the user's existing order.
+        let mut result = Self::new(self.enabled | FOLDER_COUNTS);
+        let mut pos = 0;
+        for i in 0..6 {
+            let slot = self.slot(Scope::Directory, i);
+            if slot == 4 {
+                result.order[pos..pos + 3].copy_from_slice(&[6, 4, 7]);
+                pos += 3;
+            } else {
+                result.order[pos] = slot as u8;
+                pos += 1;
+            }
+        }
+        result
     }
 }
 impl Default for Reading {
     fn default() -> Self {
         Self {
             separate_disk_size: true,
+            separate_folder_counts: true,
             layouts: [
                 Layout::new(0x1df), // Size on disk is opt-in.
-                Layout::new(0x1f),
+                Layout::new(0x1f).split_folder_counts(),
                 Layout::new(0),
                 Layout::new(1),
                 Layout::new(0),
@@ -167,7 +200,7 @@ impl ViewOptions {
             (Scope::Row, Kind) => self.show_type,
             (Scope::Row, Created) => self.show_created,
             (Scope::Row, Modified) => self.show_modified,
-            (Scope::Directory, Text) => self.count_folder_text,
+            (Scope::Directory, Text | Words | Documents) if !self.count_folder_text => false,
             _ => scope
                 .fields()
                 .iter()
@@ -183,7 +216,21 @@ impl ViewOptions {
             (Scope::Row, Kind) => self.show_type = enabled,
             (Scope::Row, Created) => self.show_created = enabled,
             (Scope::Row, Modified) => self.show_modified = enabled,
-            (Scope::Directory, Text) => self.count_folder_text = enabled,
+            (Scope::Directory, Text | Words | Documents) => {
+                let slot = scope.fields().iter().position(|&f| f == field).unwrap();
+                let mask = &mut self.reading.layouts[scope as usize].enabled;
+                if enabled {
+                    if !self.count_folder_text { *mask &= !FOLDER_COUNTS; }
+                    *mask |= 1 << slot;
+                    self.count_folder_text = true;
+                } else {
+                    *mask &= !(1 << slot);
+                    if *mask & FOLDER_COUNTS == 0 {
+                        self.count_folder_text = false;
+                        *mask |= FOLDER_COUNTS;
+                    }
+                }
+            }
             _ => {
                 if let Some(slot) = scope.fields().iter().position(|&f| f == field) {
                     let mask = &mut self.reading.layouts[scope as usize].enabled;
@@ -370,6 +417,29 @@ mod tests {
         assert_eq!(options.detail_field(Scope::File, 0), Size);
         options.reset_scope(Scope::File);
         assert!(!options.reads(Scope::File, Allocated));
+    }
+    #[test]
+    fn split_counts_in_place_and_keep_hidden_fields_independent() {
+        let mut options = ViewOptions::default();
+        let mut saved = serde_json::to_value(options.reading).unwrap();
+        saved.as_object_mut().unwrap().remove("separate_folder_counts");
+        saved["layouts"][1] = serde_json::json!({"order":[4,1,5,0,2,3,6,7,8,9],"enabled":31});
+        options.reading = serde_json::from_value(saved).unwrap();
+        let scope = Scope::Directory;
+        assert_eq!([0,1,2,3,4].map(|i| options.detail_field(scope,i)), [Documents,Text,Words,Files,Name]);
+        options.set_field(scope, Documents, false);
+        options.set_field(scope, Words, false);
+        options.move_field(scope,1,0);
+        let mut options: ViewOptions = serde_json::from_str(&serde_json::to_string(&options).unwrap()).unwrap();
+        assert!(options.reads(scope, Text) && options.reads(scope, Files));
+        assert!(!options.reads(scope, Documents) && !options.reads(scope, Words));
+        assert_eq!(options.detail_field(scope,0),Text);
+        options.set_field(scope,Text,false);
+        assert!(!options.count_folder_text);
+        options.set_field(scope, Words, true);
+        assert!(!options.reads(scope,Text) && options.reads(scope,Words));
+        options.reset_scope(scope);
+        assert!(options.reads(scope, Documents) && options.reads(scope, Words));
     }
     #[test]
     fn old_profiles_keep_general_and_folder_flags() {

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Na karcie „Odczyt” liczba znaków, liczba wyrazów i liczba dokumentów są osobnymi polami folderu. Możesz zmienić ich kolejność względem liczby plików, rozmiaru i czasu nagrań.
+- W folderze mieszanym podsumowanie odróżnia liczbę wszystkich plików od liczby sprawdzonych dokumentów. Informacja o dokumentach tylko online nie wymaga pobierania ich treści.
+
 - W podsumowaniu folderu usłyszysz na przykład „2 dokumenty, 17 znaków, 4 wyrazy”. Spacje nadal wliczają się do sumy.
 - Szczegóły pliku domyślnie podają jeden rozmiar. Dodatkowy odczyt zajętego miejsca można włączyć na karcie „Odczyt”.
 - Nowy plik trafia na swoje miejsce w kolejności sortowania także podczas dłuższego pobierania. Gdy pojawi się nad zaznaczeniem, można nadal rozszerzać i skracać ten sam zakres.
