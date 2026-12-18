@@ -1,5 +1,24 @@
 # Amiga FM
 
+### Przenoszenie plików w folderach synchronizowanych
+
+- Ctrl+X – wytnij zaznaczone pliki do schowka.
+- Ctrl+V – wklej je do otwartego folderu.
+
+W oknie „Konflikt nazw” przy wklejaniu lokalnych plików możesz porównać rozmiary i daty zmian obu wersji. Ta sama wielkość nie gwarantuje identycznej treści.
+
+- Zachowaj obie wersje – przenieś plik pod wolną nazwą z numerem, na przykład „Utwór (2).m4a”.
+- Zastąp – przenieś wskazany plik pod dotychczasową nazwę. Przy przenoszeniu między folderami w tym samym obszarze synchronizacji Windows Amiga może zmienić położenie bez kopiowania całej treści. Poprzednia wersja pliku w chmurze trafi do Kosza, jeśli pozwoli na to usługa. W przeciwnym razie obok pliku pozostanie kopia z dopiskiem „poprzednia wersja”. Amiga poda jej ścieżkę.
+- Pomiń – pozostaw obie wersje i przejdź do następnej pozycji.
+- Anuluj – przerwij operację. Wcześniej przeniesione pliki pozostaną na miejscu.
+- Wykonaj dla wszystkich – wybierz wspólną odpowiedź. Program ponowi pytanie, gdy zmieni się sposób zabezpieczenia poprzedniej wersji w chmurze.
+
+Jeśli plik jest chwilowo zajęty, Amiga ponowi próbę. Jeżeli po błędzie pliki w chmurze nadal są na swoich miejscach, przy przenoszeniu wielu plików możesz pominąć tę pozycję i kontynuować. Przy wycinaniu pominięte pliki pozostają w schowku. Wklej ponownie, gdy blokada ustąpi.
+
+- Ctrl+Z – cofnij operację tylko wtedy, gdy jest dostępna w menu Edycja. Samo zachowanie poprzedniej wersji w chmurze lub w Koszu nie zapewnia cofnięcia całej grupy.
+
+Zmiany dotyczą plików synchronizowanych przez Windows. Dostęp do plików tylko online zależy od dostawcy. Nie wyłączaj synchronizacji w trakcie operacji.
+
 ### Kolejność informacji o folderze
 
 - Ctrl+przecinek – otwórz ustawienia. Na karcie „Odczyt” wybierz „Szczegóły folderu na żądanie”.

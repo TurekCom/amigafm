@@ -157,7 +157,7 @@ impl AppState {
             }
             PanelAction::ClipboardCut => "Wytnij do schowka widoczne zaznaczenie lub wskazaną pozycję. Usłyszysz liczbę elementów. Pliki zostaną przeniesione dopiero po wklejeniu",
             PanelAction::ClipboardPaste => {
-                "Wklej pliki ze schowka do folderu w aktywnym panelu. Usłyszysz liczbę wklejonych elementów. Kopie między folderami NTFS zachowują dodatkowe strumienie. Strzałki odczytują szczegóły, a Escape przerywa operację. Po wycięciu możesz ponowić wklejenie pominiętych pozycji"
+                "Wklej pliki ze schowka do folderu w aktywnym panelu. Usłyszysz liczbę wklejonych elementów. Kopie między folderami NTFS zachowują dodatkowe strumienie. Strzałki odczytują szczegóły, a Escape przerywa operację. Po wycięciu możesz ponowić wklejenie pominiętych pozycji. Przy zgodnych nazwach sprawdź rozmiary i daty. Wybranie „Zachowaj obie wersje” dodaje numer do nazwy. W chmurze poprzednia wersja po zastąpieniu może pozostać obok pliku"
             }
             PanelAction::UnmarkAll => "Odznacz wszystko",
             PanelAction::InvertMarks => "Odwróć zaznaczenie",
@@ -188,7 +188,7 @@ impl AppState {
                 "Przenieś do drugiego panelu na tym samym serwerze WebDAV. Ctrl+Z może cofnąć przeniesienie pliku na wolną ścieżkę, gdy serwer potwierdzi jego wersję. Fokus zostaje w panelu źródłowym"
             }
             PanelAction::Move => {
-                "Przenieś widoczne zaznaczenie lub wskazaną pozycję do drugiego panelu. Po przeniesieniu grupy usłyszysz liczbę elementów. Potwierdzenie podaje pliki i cel. Przy dłuższym przenoszeniu strzałki odczytują szczegóły, a Escape przerywa operację. Jeśli przeniesienie wymaga kopii, wykrycie zmiany źródła wstrzymuje jego usunięcie. Fokus zostaje w panelu źródłowym"
+                "Przenieś widoczne zaznaczenie lub wskazaną pozycję do drugiego panelu. Po przeniesieniu grupy usłyszysz liczbę elementów. Potwierdzenie podaje pliki i cel. Przy dłuższym przenoszeniu strzałki odczytują szczegóły, a Escape przerywa operację. Jeśli przeniesienie wymaga kopii, wykrycie zmiany źródła wstrzymuje jego usunięcie. Fokus zostaje w panelu źródłowym. Przy zgodnych nazwach sprawdź rozmiary i daty. Wybranie „Zachowaj obie wersje” dodaje numer do nazwy. W chmurze poprzednia wersja po zastąpieniu może pozostać obok pliku"
             }
             PanelAction::NewFolder if archive => "Utwórz pusty folder w bieżącym katalogu archiwum",
             PanelAction::NewFolder => "Utwórz folder w aktywnym panelu",
@@ -278,13 +278,13 @@ impl AppState {
             PanelAction::CopyPath => "Skopiuj pełne ścieżki zaznaczonych pozycji jako tekst",
             PanelAction::WindowsShare => "Otwórz systemowy panel udostępniania dla wskazanego pliku",
             PanelAction::PasteToFolder => {
-                "Wybierz folder lokalny lub sieciowy dla plików ze schowka. Kopiuj do otwiera się dla skopiowanych plików, a Przenieś do dla wyciętych. Użyj strzałek, cyfry lub wyszukiwania. Po wycięciu możesz ponowić wklejenie pominiętych pozycji"
+                "Wybierz folder lokalny lub sieciowy dla plików ze schowka. Kopiuj do otwiera się dla skopiowanych plików, a Przenieś do dla wyciętych. Użyj strzałek, cyfry lub wyszukiwania. Po wycięciu możesz ponowić wklejenie pominiętych pozycji. Przy zgodnych nazwach sprawdź rozmiary i daty. Wybranie „Zachowaj obie wersje” dodaje numer do nazwy. W chmurze poprzednia wersja po zastąpieniu może pozostać obok pliku"
             }
             PanelAction::CopyToFolder => {
                 "Skopiuj zaznaczone pliki do wskazanego folderu lokalnego lub sieciowego. Szukaj bez polskich znaków albo wybierz cel cyfrą lub strzałkami. Po udanych transferach dostępne są najczęściej używane cele"
             }
             PanelAction::MoveToFolder => {
-                "Przenieś zaznaczone pliki do wskazanego folderu lokalnego lub sieciowego. Skrót w panelu wybiera te pliki, gdy schowek nie zawiera plików. Szukaj bez polskich znaków albo wybierz cel cyfrą lub strzałkami. Po udanych transferach dostępne są najczęściej używane cele. Jeśli przenoszenie wymaga kopii, wykrycie zmiany źródła wstrzymuje jego usunięcie"
+                "Przenieś zaznaczone pliki do wskazanego folderu lokalnego lub sieciowego. Skrót w panelu wybiera te pliki, gdy schowek nie zawiera plików. Szukaj bez polskich znaków albo wybierz cel cyfrą lub strzałkami. Po udanych transferach dostępne są najczęściej używane cele. Jeśli przenoszenie wymaga kopii, wykrycie zmiany źródła wstrzymuje jego usunięcie. Przy zgodnych nazwach sprawdź rozmiary i daty. Wybranie „Zachowaj obie wersje” dodaje numer do nazwy. W chmurze poprzednia wersja po zastąpieniu może pozostać obok pliku"
             }
             PanelAction::MediaPreview if archive => {
                 "Włącz lub wyłącz odtwarzanie w tle podczas poruszania się po nagraniach w archiwum"

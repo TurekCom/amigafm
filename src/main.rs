@@ -3373,6 +3373,8 @@ struct ProgressReporter {
     destination: Option<PathBuf>,
     numbered_copies: Vec<PathBuf>,
     remote_staging_paths: Vec<String>,
+    retained_versions: Vec<PathBuf>,
+    local_transfer_source: Option<PathBuf>,
     partial_move_destination: Option<PathBuf>,
     replacement_requires_bin: bool,
     conflict_response_receiver: Receiver<ConflictChoice>,
@@ -3383,7 +3385,9 @@ enum ProgressEvent {
     DownloadMark { destination: PathBuf, answer: Sender<bool> },
     Measured(Vec<String>, Option<u8>),
     Update(Vec<String>),
+    FileProblem { message: String, answer: Sender<bool> },
     Conflict {
+        details: Vec<String>,
         destination: PathBuf,
         can_keep_both: bool,
         backup: ConflictBackup,
@@ -3398,6 +3402,7 @@ enum ProgressEvent {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ConflictBackup {
     None,
+    Cloud,
     Recycled,
     Undoable,
 }
@@ -3406,6 +3411,7 @@ impl ConflictBackup {
     fn description(self) -> Option<&'static str> {
         match self {
             Self::None => None,
+            Self::Cloud => Some("Po zastąpieniu pliku Amiga spróbuje przenieść poprzednią wersję do Kosza. Jeśli się nie uda, zachowa ją obok pod inną nazwą."),
             Self::Recycled => Some("Po wybraniu Zastąp poprzednia wersja trafi do Kosza Windows."),
             Self::Undoable => Some("Po wybraniu Zastąp poprzednia wersja trafi do Kosza Windows. Ctrl+Z może ją przywrócić."),
         }
@@ -7182,6 +7188,9 @@ impl AppState {
                         conflict_receiver,
                     );
                     progress.report_saved_counts = true;
+                    // Request real cloud attributes on this worker only. This
+                    // also keeps the origin, conflict and final snapshot consistent.
+                    let _cloud_metadata = transfer_io::cloud_move::visible_metadata();
 
                     for (target, summary, source_needs_fallback) in &progress_targets {
                         if progress.is_canceled() {
@@ -7219,6 +7228,8 @@ impl AppState {
                             progress_source_remote.as_ref()
                         };
                         progress.replacement_requires_bin = false;
+                        let local = source_remote.is_none() && destination_remote.is_none();
+                        progress.local_transfer_source = local.then(|| target.clone());
                         let previous_numbered_copies = progress.numbered_copies.len();
                         let result = (|| -> io::Result<OperationResult> {
                             let verification_remote = source_fallback.or(source_remote);
@@ -7316,6 +7327,14 @@ impl AppState {
                             }
                             Ok(result)
                         })();
+                        let result = if local {
+                            result.map_err(|error| {
+                                let reason = if transfer_io::cloud_move::is_busy(&error) {
+                                    "Plik jest używany. Zamknij jego podgląd lub poczekaj na zakończenie synchronizacji.".to_owned()
+                                } else { error.to_string() };
+                                io::Error::new(error.kind(), format!("{}. {reason}", display_name(target)))
+                            })
+                        } else { result };
                         if result.is_err() && progress.replacement_requires_bin {
                             progress_failed_replacement.store(true, Ordering::Relaxed);
                         }
@@ -13664,7 +13683,24 @@ unsafe extern "system" fn progress_dialog_proc(
                             SetFocus(state.action_hwnd);
                         }
                     }
-                    ProgressEvent::Conflict { destination, can_keep_both, backup } => {
+                    ProgressEvent::FileProblem { message, answer } => {
+                        let hidden = state.options.defer_open && IsWindowVisible(hwnd) == 0;
+                        if hidden { KillTimer(hwnd, PROGRESS_SHOW_TIMER); }
+                        let nvda = app_state_mut(state.owner).map(|app| &app.nvda);
+                        let skip = show_choice_prompt(hwnd, "Nie udało się przenieść pliku",
+                            vec![message, "Pominięty plik pozostanie w źródle. Możesz kontynuować z pozostałymi plikami.".into()],
+                            vec![
+                                DialogButton { id: ID_DIALOG_SKIP, label: "&Pomiń plik i kontynuuj", is_default: true },
+                                DialogButton { id: ID_DIALOG_CANCEL, label: "P&rzerwij operację", is_default: false },
+                            ], nvda) == ID_DIALOG_SKIP;
+                        let _ = answer.send(skip);
+                        if !hidden { SetFocus(state.action_hwnd); }
+                        else if skip && SetTimer(hwnd, PROGRESS_SHOW_TIMER, PROGRESS_OPEN_DELAY_MS, None) == 0 {
+                            ShowWindow(hwnd, SW_SHOW);
+                            SetFocus(state.action_hwnd);
+                        }
+                    }
+                    ProgressEvent::Conflict { destination, can_keep_both, backup, details } => {
                         if let Some(choice) = state.conflict_policy.and_then(|policy| policy.for_conflict(can_keep_both, backup)) {
                             let _ = state.conflict_response_sender.send(choice);
                             continue;
@@ -13674,7 +13710,7 @@ unsafe extern "system" fn progress_dialog_proc(
                             KillTimer(hwnd, PROGRESS_SHOW_TIMER);
                         }
                         let nvda = app_state_mut(state.owner).map(|app| &app.nvda);
-                        let (choice, apply_to_all) = choose_transfer_conflict(hwnd, &destination, can_keep_both, backup, nvda);
+                        let (choice, apply_to_all) = choose_transfer_conflict(hwnd, &destination, can_keep_both, backup, details, nvda);
                         if apply_to_all {
                             state.conflict_policy = Some(ConflictPolicy { choice, backup });
                         }
@@ -15062,6 +15098,8 @@ impl ConflictPolicy {
     fn for_conflict(self, can_keep_both: bool, backup: ConflictBackup) -> Option<ConflictChoice> {
         match self.choice {
             ConflictChoice::KeepBoth if can_keep_both => Some(self.choice),
+            ConflictChoice::Replace if backup != self.backup
+                && (backup == ConflictBackup::Cloud || self.backup == ConflictBackup::Cloud) => None,
             ConflictChoice::Replace if backup >= self.backup => Some(self.choice),
             ConflictChoice::Skip => Some(self.choice),
             _ => None,
@@ -15074,9 +15112,12 @@ unsafe fn choose_transfer_conflict(
     destination: &Path,
     can_keep_both: bool,
     backup: ConflictBackup,
+    details: Vec<String>,
     nvda: Option<&NvdaController>,
 ) -> (ConflictChoice, bool) {
-    let mut lines = vec!["Element docelowy już istnieje.".to_owned(), destination.display().to_string()];
+    let mut lines = vec![format!("Już istnieje plik lub folder {}.", display_name(destination))];
+    lines.extend(details);
+    lines.push(destination.display().to_string());
     if let Some(description) = backup.description() {
         lines.push(description.to_owned());
     }
@@ -15151,6 +15192,10 @@ mod conflict_policy_tests {
         let replace = ConflictPolicy { choice: ConflictChoice::Replace, backup: ConflictBackup::Recycled };
         assert!(replace.for_conflict(false, ConflictBackup::Undoable) == Some(ConflictChoice::Replace));
         assert!(replace.for_conflict(true, ConflictBackup::None).is_none());
+        assert!(replace.for_conflict(true, ConflictBackup::Cloud).is_none());
+        let cloud = ConflictPolicy { choice: ConflictChoice::Replace, backup: ConflictBackup::Cloud };
+        assert!(cloud.for_conflict(true, ConflictBackup::Undoable).is_none());
+        assert!(cloud.for_conflict(true, ConflictBackup::Cloud) == Some(ConflictChoice::Replace));
     }
 }
 
@@ -15213,6 +15258,8 @@ impl ProgressReporter {
             destination: None,
             numbered_copies: Vec::new(),
             remote_staging_paths: Vec::new(),
+            retained_versions: Vec::new(),
+            local_transfer_source: None,
             partial_move_destination: None,
             replacement_requires_bin: false,
             conflict_response_receiver,
@@ -15289,7 +15336,11 @@ impl ProgressReporter {
     }
 
     fn request_conflict(&mut self, destination: &Path, can_keep_both: bool, backup: ConflictBackup) -> io::Result<ConflictChoice> {
+        let details = if self.local_transfer_source.is_some() {
+            transfer_io::cloud_move::details(self.local_transfer_source.as_deref(), destination)
+        } else { Vec::new() };
         let _ = self.sender.send(ProgressEvent::Conflict {
+            details,
             destination: destination.to_path_buf(),
             can_keep_both,
             backup,
@@ -15354,6 +15405,11 @@ impl ProgressReporter {
             copies => announce(&format!("Liczba pozycji zapisanych pod nową nazwą: {}", copies.len())),
         }
         lines.extend(self.numbered_copies.iter().map(|path| format!("Zapisano jako: {}", display_name(path))));
+        for path in &self.retained_versions {
+            let warning = format!("Poprzednia wersja pozostała w pliku {}", path.display());
+            announce(&warning);
+            lines.push(warning);
+        }
         if !self.remote_staging_paths.is_empty() {
             announce("Wynik zawiera ścieżki robocze, które mogą nadal istnieć na serwerze");
             lines.extend(self.remote_staging_paths.iter().map(|path| format!("Możliwa pozostałość na serwerze: {path}")));
@@ -22080,6 +22136,13 @@ unsafe fn move_item(
                 Some(destination),
             );
         return Ok(OperationResult::Done);
+    }
+    match transfer_io::cloud_move::move_if_cloud(source, destination, summary, progress) {
+        Ok(Some(done)) => return Ok(done),
+        Ok(None) => {}
+        Err(e) if progress.is_canceled() && e.kind() == io::ErrorKind::Interrupted =>
+            return Ok(OperationResult::Canceled),
+        Err(e) => return Err(e),
     }
     progress.update("Sprawdzanie stanu źródła przed przeniesieniem.", Some(source), Some(destination));
     let before = transfer_io::MoveSourceSnapshot::capture(None, source)?;

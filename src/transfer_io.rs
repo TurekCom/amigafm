@@ -1,3 +1,4 @@
+pub(super) mod cloud_move;
 use std::sync::atomic::AtomicU64;
 
 use std::os::windows::{
@@ -271,6 +272,15 @@ fn numbered_copy(
     destination: &Path,
     canceled: impl Fn() -> bool,
 ) -> io::Result<Option<PathBuf>> {
+    numbered_copy_with(staged, destination, canceled, |path| rename_new(staged, path))
+}
+
+fn numbered_copy_with(
+    staged: &Path,
+    destination: &Path,
+    canceled: impl Fn() -> bool,
+    move_to: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<Option<PathBuf>> {
     let name = destination
         .file_name()
         .ok_or_else(|| io::Error::other("Brak nazwy pozycji docelowej"))?;
@@ -297,7 +307,7 @@ fn numbered_copy(
         if canceled() {
             return Ok(None);
         }
-        match rename_new(staged, &alternative) {
+        match move_to(&alternative) {
             Ok(()) => return Ok(Some(alternative)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(_) if path_exists(&alternative)? => {}
@@ -692,6 +702,7 @@ pub(super) unsafe fn stage_local_item_with_mode(
     }
     let mut keep_both = false;
     let mut previous = None;
+    let mut cloud_replace = false;
     let replace = if path_exists(destination)? {
         if matches!(mode, LocalCopyMode::RequireVacant) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Poprzednia nazwa jest już zajęta"));
@@ -705,7 +716,12 @@ pub(super) unsafe fn stage_local_item_with_mode(
         } else {
             None
         };
+        let cloud = match &current {
+            Ok(state) => cloud_move::cloud_file(destination, state)?,
+            Err(_) => false,
+        };
         let notice = match (&backup, &mode) {
+            (None, _) if cloud => ConflictBackup::Cloud,
             (None, _) => ConflictBackup::None,
             (Some(_), LocalCopyMode::VerifyPublication { undoable: false }) => ConflictBackup::Recycled,
             (Some(_), _) => ConflictBackup::Undoable,
@@ -713,7 +729,8 @@ pub(super) unsafe fn stage_local_item_with_mode(
         match progress.ask_local_conflict(destination, notice)? {
             ConflictChoice::Replace => {
                 previous = backup;
-                progress.replacement_requires_bin = previous.is_some();
+                cloud_replace = cloud;
+                progress.replacement_requires_bin = cloud || previous.is_some();
                 Some(current?)
             }
             ConflictChoice::KeepBoth => {
@@ -770,6 +787,15 @@ pub(super) unsafe fn stage_local_item_with_mode(
             }
             recycled = Some(stage.commit_replacement(destination, original, expected, &progress.cancel_flag)?);
             destination.to_path_buf()
+        } else if cloud_replace {
+            // The staged copy is complete. Protect the old cloud item just as
+            // for a same-tree move, including copies into the provider.
+            drop(payload);
+            let staged = stage.payload();
+            let incoming = LocalPathState::read(&staged)?;
+            let old = replace.as_ref().ok_or_else(|| io::Error::other("Brak poprzedniej wersji pliku"))?;
+            cloud_move::replace(&staged, destination, &incoming, old, progress)?;
+            return Ok(OperationResult::Done);
         } else {
             stage.commit(destination, replace)?;
             destination.to_path_buf()
@@ -1268,8 +1294,11 @@ fn read_local_move_source(
 ) -> io::Result<()> {
     let file = LocalPathState::open_metadata(path)?;
     let state = LocalPathState::read_handle(&file)?;
-    let recurse = state.kind == FILE_ATTRIBUTE_DIRECTORY;
-    let streams = if state.supports_undo() { ntfs_streams::inventory(&file)? } else { Vec::new() };
+    // Cloud folders are not link targets. Include their contents when a move
+    // between volumes has to verify a tree before removing the source.
+    let cloud = state.kind & FILE_ATTRIBUTE_REPARSE_POINT != 0 && cloud_move::cloud_handle(&file)?;
+    let recurse = state.kind == FILE_ATTRIBUTE_DIRECTORY || (cloud && state.is_directory());
+    let streams = if state.supports_undo() || cloud { ntfs_streams::inventory(&file)? } else { Vec::new() };
     entries.insert(relative.to_path_buf(), LocalMoveVersion { state, streams });
     if recurse {
         for child in fs::read_dir(path)? {

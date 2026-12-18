@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Przy przenoszeniu pliku z chmury w tym samym obszarze synchronizacji można rozwiązać konflikt nazw bez kopiowania pliku i późniejszego usuwania źródła. W razie niepowodzenia Amiga próbuje przywrócić poprzednią nazwę. Gdy inny program zdąży ją zająć, obie wersje pozostają dostępne.
+- Okno konfliktu przy wklejaniu lokalnych plików podaje rozmiary i daty obu wersji. Błąd zawiera nazwę pliku. Zajęty plik w grupie można pominąć, jeśli Amiga potwierdzi, że obie pozycje pozostały na miejscu.
+- Przy przenoszeniu folderu między dyskami sprawdzenie źródła uwzględnia zawartość folderów zarządzanych przez usługę synchronizacji Windows.
+
 - Na karcie „Odczyt” liczba znaków, liczba wyrazów i liczba dokumentów są osobnymi polami folderu. Możesz zmienić ich kolejność względem liczby plików, rozmiaru i czasu nagrań.
 - W folderze mieszanym podsumowanie odróżnia liczbę wszystkich plików od liczby sprawdzonych dokumentów. Informacja o dokumentach tylko online nie wymaga pobierania ich treści.
 
