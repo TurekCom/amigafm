@@ -414,7 +414,7 @@ pub(super) fn from_epub(reader: impl Read + Seek, title: &str) -> io::Result<Doc
     for (index, (url, _, chapter)) in chapters.into_iter().enumerate() {
         let cleaned = clean_epub_chapter(&chapter, index, url, Arc::clone(&routes));
         if !cleaned.trim().is_empty() {
-            let _ = write!(markup, "<span id=\"{}\" tabindex=\"-1\"></span>{cleaned}", epub_anchor(index, ""));
+            append_epub_article(&mut markup, index, &cleaned);
         }
     }
     if markup.is_empty() {
@@ -423,6 +423,29 @@ pub(super) fn from_epub(reader: impl Read + Seek, title: &str) -> io::Result<Doc
         ));
     }
     build_document(title, &markup, None, shortened)
+}
+
+fn append_epub_article(markup: &mut String, index: usize, cleaned: &str) {
+    let _ = write!(markup, "<article><span id=\"{}\" tabindex=\"-1\"></span>", epub_anchor(index, ""));
+    // The sanitizer normalizes HTML tag names. Preserve authored heading levels.
+    if !(1..=6).any(|level| cleaned.contains(&format!("<h{level}>"))
+        || cleaned.contains(&format!("<h{level} "))) {
+        let _ = write!(markup, "<h2>Rozdział {}</h2>", index + 1);
+    }
+    markup.push_str(cleaned);
+    markup.push_str("</article>");
+}
+
+#[test]
+fn epub_articles_survive_final_sanitizing() {
+    let mut body = String::new();
+    append_epub_article(&mut body, 0, "<p>Tekst</p>");
+    append_epub_article(&mut body, 1, "<h3 id=\"abc\">Dalej</h3>");
+    let doc = build_document("Test", &body, None, false).unwrap();
+    assert_eq!(doc.html.matches("<article>").count(), 2);
+    assert!(doc.html.contains("<h2>Rozdział 1</h2>"));
+    assert!(!doc.html.contains("Rozdział 2"));
+    assert!(doc.html.contains("<h3 id=\"abc\">"));
 }
 
 fn epub_spine<R: Read + Seek>(archive: &mut ZipArchive<R>) -> io::Result<Vec<(url::Url, String)>> {

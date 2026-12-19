@@ -543,3 +543,13 @@ Na zwykłym lokalnym pliku MP3 lub FLAC naciśnij F3, a następnie Ctrl+E. Może
 Po otwarciu zaznaczony jest tytuł. Tab przechodzi przez pola Wykonawca i Album oraz przyciski. Delete usuwa zaznaczony tekst. Enter w polu zapisuje, Escape anuluje. Po zapisie usłyszysz „Zapisano tagi.”. Fokus wraca do podglądu F3.
 Przycisk „Usuń wszystkie tagi…” usuwa także pozostałe opisy i okładkę po potwierdzeniu. Domyślna odpowiedź to Nie. Zmiany są trwałe. Program sprawdza zakodowany dźwięk przed zastąpieniem pliku i nie pozostawia kopii zapasowej.
 Jeśli odtwarzacz blokuje zapis, zatrzymaj odtwarzanie przed ponowną edycją. Przy pliku z chmury, archiwum lub udziału sieciowego użyj zwykłej kopii lokalnej. Edycja zmienia plik, z którego mogą też korzystać inne programy. Nazwa pliku pozostaje bez zmian.
+
+## F3 i odczyt przez NVDA
+
+- Ctrl+Shift+E – czas od początku.
+- Ctrl+Shift+R – czas do końca.
+- Ctrl+Shift+T – całkowity czas.
+- NVDA+End – stan i czas w oknie audio. Długość i przepływność pojawiają się, gdy zwróci je silnik audio.
+- Ustawienia, Dostępność, Odczytuj dodatkowe komunikaty o wykonanych operacjach – dodaje nazwy do wartości czasu. Domyślnie wystarczy sama wartość, np. „1:30”.
+- Ustawienia, Audio – dwa niezależne przełączniki pamięci miejsca. Oba są domyślnie wyłączone. Pierwszy dotyczy lokalnych nagrań. Drugi dotyczy lokalnych tekstów i książek. Po zamknięciu podglądu zapisywana jest pozycja kursora tekstu albo wysokość przewinięcia dokumentu. Zmiana układu strony może zmienić widoczny fragment. Nie jest zapisywany wirtualny kursor NVDA.
+- EPUB – nawigacja czytnikiem po artykułach i nagłówkach. Gdy w części książki brakuje nagłówka, podgląd dodaje nazwę „Rozdział” i numer. Enter na odsyłaczu wewnętrznym nadal prowadzi do celu.

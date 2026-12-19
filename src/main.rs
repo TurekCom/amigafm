@@ -440,6 +440,7 @@ struct ViewOptions {
     confirm_recycle: bool,
     confirm_permanent_delete: bool,
     audio_autoplay: bool,
+    text_resume: bool,
     audio_resume: bool,
     audio_announcements: bool,
     open_pdf_text_in_preview: bool,
@@ -469,6 +470,7 @@ impl Default for ViewOptions {
             confirm_recycle: true,
             confirm_permanent_delete: true,
             audio_autoplay: false,
+            text_resume: false,
             audio_resume: false,
             audio_announcements: false,
             open_pdf_text_in_preview: false,
@@ -3887,6 +3889,12 @@ impl BassRuntime {
             let duration = transport.seconds(stream, (transport.length)(stream, BASS_POS_BYTE));
             state.duration = duration.map(|seconds| seconds as u64);
             state.can_seek = seekable && state.position.is_some() && duration.is_some_and(|length| length > 0.0);
+        }
+        if let Ok(get) = load_bass_symbol::<BassChannelGetAttribute>(&self._library, b"BASS_ChannelGetAttribute\0") {
+            let mut bitrate = 0.0;
+            if get(stream, 12, &mut bitrate) != 0 && bitrate.is_finite() && bitrate >= 0.5 {
+                state.bitrate = Some(bitrate.round() as u32);
+            }
         }
         if let Some(rate) = &self.rate {
             state.rate = rate.percent(stream);
@@ -10576,7 +10584,7 @@ fn run() -> Result<(), String> {
 
         let mut common_controls = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_STANDARD_CLASSES,
+            dwICC: ICC_STANDARD_CLASSES | windows_sys::Win32::UI::Controls::ICC_BAR_CLASSES,
         };
         InitCommonControlsEx(&mut common_controls);
 

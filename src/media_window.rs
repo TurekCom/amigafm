@@ -116,6 +116,7 @@ fn shortcut_help(state: &Snapshot) -> Vec<String> {
         .filter(|(_, command, _)| command.available(state))
         .filter_map(|(binding, _, name)| binding.label().map(|label| format!("{label} – {name}")))
         .collect();
+    lines.push("NVDA+End – stan i czas, a gdy są dostępne, także długość i przepływność.".to_owned());
     if Transport::SeekPercent(0).available(state) {
         lines.push("Cyfry od 0 do 9 – skocz do 0, 10, 20 procent i dalej do 90 procent.".to_owned());
     }
@@ -196,6 +197,7 @@ pub(super) struct Snapshot {
     pub status: PlaybackStatus,
     pub position: Option<u64>,
     pub duration: Option<u64>,
+    pub bitrate: Option<u32>,
     pub can_pause: bool,
     pub can_seek: bool,
     pub rate: Option<u16>,
@@ -208,6 +210,7 @@ impl Snapshot {
             status,
             position: None,
             duration: None,
+            bitrate: None,
             can_pause: false,
             can_seek: false,
             rate: None,
@@ -215,14 +218,14 @@ impl Snapshot {
         }
     }
 
-    pub(super) fn time_report(&self, action: Transport) -> Option<String> {
+    pub(super) fn time_report(&self, action: Transport, detailed: bool) -> Option<String> {
         let (label, seconds) = match action {
             Transport::TimeElapsed => ("Upłynęło", self.position?),
             Transport::TimeRemaining => ("Pozostało", self.duration?.saturating_sub(self.position?)),
             Transport::TimeTotal => ("Całkowity czas", self.duration?),
             _ => return None,
         };
-        Some(format!("{label} {}", time(seconds)))
+        Some(if detailed { format!("{label} {}", time(seconds)) } else { time(seconds) })
     }
 
     pub(super) fn transport_feedback(&self, action: Transport, succeeded: bool) -> Option<ControlFeedback> {
@@ -246,6 +249,9 @@ impl Snapshot {
         }
         if let Some(duration) = self.duration {
             text.push_str(&format!(" z {}", time(duration)));
+        }
+        if let Some(kbps) = self.bitrate {
+            text.push_str(&format!(", {kbps} kb/s"));
         }
         if let Some(rate) = self.rate {
             text.push_str(&format!(", {}", rate_label(rate)));
@@ -272,13 +278,15 @@ pub(super) struct SavedPosition {
     path: PathBuf,
     bytes: u64,
     modified: SystemTime,
+    #[serde(default)]
+    offset: Option<u64>,
     seconds: u64,
 }
 
 impl SavedPosition {
     fn for_path(path: PathBuf) -> Option<Self> {
         let metadata = fs::metadata(&path).ok()?;
-        Some(Self { path, bytes: metadata.len(), modified: metadata.modified().ok()?, seconds: 0 })
+        Some(Self { path, bytes: metadata.len(), modified: metadata.modified().ok()?, offset: None, seconds: 0 })
     }
 
     fn same_file(&self, other: &Self) -> bool {
@@ -713,6 +721,7 @@ struct View<'a> {
     conversion: Option<&'a shortcut_bindings::Bindings>,
     convert: bool,
     announce_audio: bool,
+    detailed: bool,
     controls: Vec<HWND>,
     status: HWND,
     play: HWND,
@@ -811,6 +820,9 @@ impl AppState {
             self.show_structured_document(panel_index, location, entry, path.to_path_buf(), format, select_output);
             return;
         }
+        let text_key = path.filter(|p| is_text(p)).and_then(|p| self.text_key(location, p));
+        let mut caret = self.text_offset(&text_key);
+        let detailed = self.view_options.announce_extra_actions;
         let mut position_key = None;
         let mut conversion_path = None;
         let contents = if let Some(path) = path.filter(|path| is_text(path)) {
@@ -899,13 +911,14 @@ impl AppState {
         };
         let conversion = conversion_path.is_some().then_some(&mut convert as &mut dyn FnMut(HWND));
         let (audio, announce_audio) = match show(owner, &entry.name, contents, &nvda,
-            autoplay, announce_audio, &bindings, conversion) {
+            autoplay, announce_audio, detailed, &mut caret, &bindings, conversion) {
             Ok(result) => result,
             Err(error) => {
                 self.report_error(error);
                 return;
             }
         };
+        let audio_was_text = audio.is_none();
         let mut settings_changed = announce_audio != self.view_options.audio_announcements;
         self.view_options.audio_announcements = announce_audio;
         if let Some(audio) = audio {
@@ -936,7 +949,34 @@ impl AppState {
                 settings_changed = true;
             }
         }
+        if audio_was_text {
+            self.store_text_offset(text_key, caret);
+        }
         if settings_changed {
+            self.save_settings_or_report();
+        }
+    }
+
+    fn text_key(&self, location: &PanelLocation, path: &Path) -> Option<SavedPosition> {
+        if !self.view_options.text_resume || matches!(location, PanelLocation::Remote(_) | PanelLocation::Archive(_)) {
+            return None;
+        }
+        SavedPosition::for_path(path.to_owned())
+    }
+
+    fn text_offset(&self, key: &Option<SavedPosition>) -> u64 {
+        key.as_ref().and_then(|current| self.settings.audio_positions.iter()
+            .find(|saved| current.same_file(saved))).and_then(|saved| saved.offset).unwrap_or_default()
+    }
+
+    unsafe fn store_text_offset(&mut self, key: Option<SavedPosition>, offset: u64) {
+        if let Some(mut item) = key {
+            self.settings.audio_positions.retain(|saved| saved.path != item.path);
+            if offset > 0 {
+                item.offset = Some(offset);
+                self.settings.audio_positions.insert(0, item);
+                self.settings.audio_positions.truncate(128);
+            }
             self.save_settings_or_report();
         }
     }
@@ -956,6 +996,8 @@ impl AppState {
         let conversion_path = Self::can_convert_preview(location, &path).then(|| path.clone());
         let size = entry.size_bytes;
         let title = entry.name.clone();
+        let key = if format == Format::Pdf { None } else { self.text_key(location, &path) };
+        let mut offset = self.text_offset(&key);
         let result = if format == Format::Pdf && archive.is_none() && remote.is_none() {
             Ok(Some(document_preview::from_pdf(path, false)))
         } else {
@@ -1038,9 +1080,11 @@ impl AppState {
                 };
                 let conversion = conversion_path.is_some().then_some(&mut convert as &mut dyn FnMut(HWND));
                 if let Err(error) = document_window::show(owner, &entry.name, document, &nvda,
-                    &bindings, conversion, false, open_pdf_text)
+                    &bindings, conversion, false, open_pdf_text, key.as_ref().map(|_| &mut offset))
                 {
                     self.report_error(error);
+                } else {
+                    self.store_text_offset(key, offset);
                 }
             }
             Ok(None) => {}
@@ -1056,13 +1100,15 @@ unsafe fn show(
     nvda: &NvdaController,
     autoplay: bool,
     announce_audio: bool,
+    detailed: bool,
+    caret: &mut u64,
     bindings: &shortcut_bindings::Bindings,
     mut convert: Option<&mut dyn FnMut(HWND)>,
 ) -> Result<(Option<AudioSession>, bool), String> {
     let old_focus = GetFocus();
     let height = match &contents {
         Contents::Audio(audio) if audio.clip.is_some() => 282,
-        Contents::Audio(_) => 248,
+        Contents::Audio(_) => 282,
         Contents::Text(_) => 475,
     };
     let mut view = View {
@@ -1072,6 +1118,7 @@ unsafe fn show(
         conversion: convert.is_some().then_some(bindings),
         convert: false,
         announce_audio,
+        detailed,
         controls: Vec::new(),
         status: null_mut(),
         play: null_mut(),
@@ -1110,6 +1157,11 @@ unsafe fn show(
         return Err(last_error_message("Nie udało się otworzyć podglądu"));
     }
     ShowWindow(hwnd, SW_SHOW);
+    if !view.text_field.is_null() && *caret > 0 {
+        let offset = (*caret).min(GetWindowTextLengthW(view.text_field) as u64);
+        SendMessageW(view.text_field, EM_SETSEL, offset as usize, offset as isize);
+        SendMessageW(view.text_field, windows_sys::Win32::UI::Controls::EM_SCROLLCARET, 0, 0);
+    }
     SetFocus(view.controls[0]);
     if autoplay && let Contents::Audio(audio) = &mut view.contents {
         audio.play_or_pause();
@@ -1230,7 +1282,7 @@ unsafe fn show(
                 }
                 if let Some(action) = audio_transport(key, modifiers, left_alt_only()) {
                     let state = audio.snapshot();
-                    if let Some(report) = state.time_report(action) {
+                    if let Some(report) = state.time_report(action, view.detailed) {
                         if message.lParam & (1 << 30) == 0 {
                             view.nvda.speak(&report);
                         }
@@ -1297,6 +1349,11 @@ unsafe fn show(
         }
         TranslateMessage(&message);
         DispatchMessageW(&message);
+    }
+    if !view.text_field.is_null() {
+        let mut start = 0u32;
+        SendMessageW(view.text_field, windows_sys::Win32::UI::Controls::EM_GETSEL, (&mut start as *mut u32) as usize, 0);
+        *caret = start.into();
     }
     KillTimer(hwnd, TIMER);
     EnableWindow(owner, 1);
@@ -1372,7 +1429,7 @@ unsafe fn show_audio_palette(hwnd: HWND, view: &mut View<'_>) {
             Some(Button(id)) => { PostMessageW(hwnd, WM_COMMAND, usize::from(id), 0); }
             Some(MoveOrReport(command)) => {
                 let state = audio.snapshot();
-                if let Some(text) = state.time_report(command) {
+                if let Some(text) = state.time_report(command, view.detailed) {
                     view.nvda.speak(&text);
                 } else if command.available(&state) {
                     audio.control(command);
@@ -1674,7 +1731,7 @@ unsafe fn create_controls(hwnd: HWND, view: &mut View<'_>) -> bool {
             view.controls.push(button("Zamknij", CLOSE, [546, 392, 110, 30]));
         }
         Contents::Audio(audio) => {
-            view.status = control("STATIC", "Gotowe do odtwarzania", 0, 0, [12, 15, 644, 38]);
+            view.status = control("msctls_statusbar32", "Gotowe do odtwarzania", 0, 0, [12, 15, 644, 38]);
             view.play = button("Odtwórz", PLAY, [12, 65, 110, 32]);
             view.stop = button("Zatrzymaj", STOP, [130, 65, 110, 32]);
             view.back = button("Cofnij 10 sekund", BACK, [248, 65, 138, 32]);
@@ -1721,7 +1778,8 @@ unsafe fn update_audio(view: &mut View<'_>) {
     let announce = view.previous_status != state.status;
     view.previous_status = state.status;
     view.previous_text = text;
-    SetWindowTextW(view.status, wide(&view.previous_text).as_ptr());
+    SendMessageW(view.status, windows_sys::Win32::UI::Controls::SB_SETTEXTW,
+        0, wide(&view.previous_text).as_ptr() as LPARAM);
     let label = if state.status == PlaybackStatus::Playing {
         "Wstrzymaj"
     } else if state.status == PlaybackStatus::Paused {
@@ -1887,6 +1945,18 @@ mod tests {
     }
 
     #[test]
+    fn preview_position_preferences_default_off_and_times_are_short() {
+        let options = ViewOptions::default();
+        assert!(!options.text_resume && !options.audio_resume);
+        let mut state = Snapshot::new(PlaybackStatus::Playing);
+        state.duration = Some(150);
+        state.position = Some(60);
+        assert_eq!(state.time_report(Transport::TimeRemaining, false).as_deref(), Some("1:30"));
+        assert_eq!(state.time_report(Transport::TimeTotal, false).as_deref(), Some("2:30"));
+        assert!(!state.text().contains("kb/s"));
+    }
+
+    #[test]
     fn playback_position_has_a_stable_readable_format() {
         let mut state = Snapshot::new(PlaybackStatus::Paused);
         state.position = Some(65);
@@ -1907,7 +1977,10 @@ mod tests {
         assert_eq!(percent.spoken(true), Some("50 procent"));
         let error = state.transport_feedback(Transport::Seek(5), false).unwrap();
         assert!(error.spoken(false).is_some());
-        assert_eq!(state.time_report(Transport::TimeElapsed).as_deref(), Some("Upłynęło 0:36"));
+        assert_eq!(state.time_report(Transport::TimeElapsed, false).as_deref(), Some("0:36"));
+        state.bitrate = Some(320);
+        assert!(state.text().contains("320 kb/s"));
+        assert_eq!(state.time_report(Transport::TimeElapsed, true).as_deref(), Some("Upłynęło 0:36"));
         let toggle = ANNOUNCEMENTS_CHORD.label().unwrap();
         assert!(shortcut_help(&state).iter().any(|entry| entry.starts_with(&toggle)));
     }
@@ -1955,6 +2028,6 @@ mod tests {
         assert_eq!(rate_label(100), "1,00×, normalna prędkość");
         assert_eq!(rate_label(110), "1,10×, szybciej");
         assert_eq!(audio_transport(u16::from(b'5'), Modifiers::NONE, false), Some(Transport::SeekPercent(50)));
-        assert_eq!(state.time_report(Transport::TimeRemaining).as_deref(), Some("Pozostało 1:30"));
+        assert_eq!(state.time_report(Transport::TimeRemaining, true).as_deref(), Some("Pozostało 1:30"));
     }
 }
