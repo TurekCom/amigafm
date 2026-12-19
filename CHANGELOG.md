@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-19
+
+- Shift+Home i Shift+End zaznaczają zakres do początku lub końca listy. NVDA potwierdza liczbę elementów także przy operacjach grupowych.
+- W widoku Ctrl+Shift+H foldery chmur są wykrywane również bezpośrednio po uruchomieniu programu.
+- Program szybciej zlicza pliki przed kopiowaniem i przenoszeniem oraz wcześniej reaguje na anulowanie listowania i wyszukiwania.
+
 - Ctrl+Shift+H uzupełnia wyniki Windows o dostępne foldery Google Drive, iCloud Drive, OneDrive i Dropbox, także spoza indeksu.
 
 - Ctrl+Shift+H domyślnie pomija także katalogi robocze Codexa, .venv i pamięci podręczne narzędzi programistycznych.
