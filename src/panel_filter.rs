@@ -78,7 +78,7 @@ impl PanelFilter {
         self.active() || self.editing()
     }
 
-    fn set_query(&mut self, query: String) {
+    pub(super) fn set_query(&mut self, query: String) {
         self.preset_label = None;
         let text = query.trim();
         self.pattern = if text.is_empty() {

@@ -12,6 +12,40 @@
 
 - F3 – krótsze komunikaty czasu, pasek stanu audio dla NVDA, artykuły w EPUB i opcjonalne zapamiętywanie miejsca w lokalnych tekstach i książkach.
 
+- Przy przenoszeniu pliku z chmury w tym samym obszarze synchronizacji można rozwiązać konflikt nazw bez kopiowania pliku i późniejszego usuwania źródła. W razie niepowodzenia Amiga próbuje przywrócić poprzednią nazwę. Gdy inny program zdąży ją zająć, obie wersje pozostają dostępne.
+- Okno konfliktu przy wklejaniu lokalnych plików podaje rozmiary i daty obu wersji. Błąd zawiera nazwę pliku. Zajęty plik w grupie można pominąć, jeśli Amiga potwierdzi, że obie pozycje pozostały na miejscu.
+- Przy przenoszeniu folderu między dyskami sprawdzenie źródła uwzględnia zawartość folderów zarządzanych przez usługę synchronizacji Windows.
+
+- Na karcie „Odczyt” liczba znaków, liczba wyrazów i liczba dokumentów są osobnymi polami folderu. Możesz zmienić ich kolejność względem liczby plików, rozmiaru i czasu nagrań.
+- W folderze mieszanym podsumowanie odróżnia liczbę wszystkich plików od liczby sprawdzonych dokumentów. Informacja o dokumentach tylko online nie wymaga pobierania ich treści.
+
+- W podsumowaniu folderu usłyszysz na przykład „2 dokumenty, 17 znaków, 4 wyrazy”. Spacje nadal wliczają się do sumy.
+- Szczegóły pliku domyślnie podają jeden rozmiar. Dodatkowy odczyt zajętego miejsca można włączyć na karcie „Odczyt”.
+- Nowy plik trafia na swoje miejsce w kolejności sortowania także podczas dłuższego pobierania. Gdy pojawi się nad zaznaczeniem, można nadal rozszerzać i skracać ten sam zakres.
+
+- Strzałka w lewo – w szczegółach folderu usłyszysz sam czas, na przykład „45:20”. Jeżeli pomiar jest niepełny, po wyniku usłyszysz „czas częściowy” i informację o pominiętych nagraniach.
+- Strzałka w prawo – w obu panelach wybierz aplikację dla pliku pod kursorem. Gdy wybór aplikacji jest niedostępny, fokus zostaje w tym samym panelu.
+- Tab – przełącz panel.
+- Shift+Tab – przełącz panel w odwrotnym kierunku.
+- Alt+Góra – przejdź do poprzedniej widocznej zaznaczonej pozycji. Gdy w panelu nie ma zaznaczeń, przejdź do folderu nadrzędnego.
+- Alt+Dół – przejdź do następnej widocznej zaznaczonej pozycji.
+- Backspace – przejdź do folderu nadrzędnego także przy zaznaczonych plikach.
+
+Skoki działają też na listach plików w historii, wynikach wyszukiwania, obserwowanych folderach, plikach nowych i zmienionych oraz odłożonych. Zachowują zaznaczenia i nie przeskakują z końca listy na początek. Na karcie „Odczyt” skróty z klawiszem Alt nadal przesuwają pola w wybranej kolejności.
+
+- Strzałka w lewo – sprawdź czas, bitrate i rozmiar nagrania lub łączny czas nagrań w folderze wraz z podfolderami.
+- Ctrl+przecinek – na karcie „Odczyt” wybierz pola dla plików, folderów, listy, paska stanu i tytułu okna.
+- Spacja – na karcie „Odczyt” zmień stan pola.
+- Alt+Góra – przesuń pole wcześniej.
+- Alt+Dół – przesuń pole później.
+- NVDA+End – odczytaj systemowy pasek stanu w oknie głównym.
+- Listy wyników i historii honorują skrót przypisany do odczytu szczegółów pliku.
+- Amiga rozróżnia stały bitrate MP3 potwierdzony nagłówkiem od wartości średniej dla nagrań o zmiennym bitrate.
+
+- Strzałka w lewo – szczegóły lokalnego folderu obejmują sumę znaków ze spacjami i liczbę wyrazów w dokumentach. Opcja dostępna na karcie „Dostępność”. Przy niepełnym odczycie program sygnalizuje pominięcia.
+- Delete – przed przeniesieniem nagrania do Kosza Amiga zwalnia swój podgląd tego nagrania również przy pauzie i ponawia próbę przy krótkiej blokadzie. Anulowanie pytania zachowuje podgląd.
+- F8 – działa tak samo jak Delete.
+
 ## 0.5.0 - 2026-12-14
 
 - Lokalne foldery odświeżają się po zmianach z innych programów, bez komunikatu o przeładowaniu. Opcję można wyłączyć na karcie „Operacje plikowe”.

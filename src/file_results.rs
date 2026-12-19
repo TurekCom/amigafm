@@ -64,6 +64,8 @@ pub(super) enum ResultCommand {
     MarkVisible,
     ClearVisibleMarks,
     ExtendSelection(bool),
+    ExtendToEdge(bool),
+    JumpMarked(bool),
     Rename,
     Undo,
     Preview,
@@ -80,9 +82,11 @@ pub(super) enum ResultCommand {
 }
 
 impl ResultCommand {
-    pub(super) const ALL: [Self; 18] = [
+    pub(super) const ALL: [Self; 22] = [
+        Self::JumpMarked(false), Self::JumpMarked(true),
         Self::ToggleMark, Self::MarkVisible, Self::ClearVisibleMarks,
-        Self::ExtendSelection(false), Self::ExtendSelection(true), Self::Rename,
+        Self::ExtendSelection(false), Self::ExtendSelection(true),
+        Self::ExtendToEdge(false), Self::ExtendToEdge(true), Self::Rename,
         Self::Undo, Self::Preview, Self::Edit,
         Self::CopyFiles, Self::CutFiles, Self::CopyPaths, Self::CopyToFolder, Self::PasteToFolder, Self::ConvertDocuments,
         Self::DeferFiles, Self::ShowDeferredFiles, Self::RemoveDeferred,
@@ -94,6 +98,8 @@ impl ResultCommand {
             Self::MarkVisible => PanelAction::MarkAll,
             Self::ClearVisibleMarks => PanelAction::UnmarkAll,
             Self::ExtendSelection(forward) => PanelAction::ExtendSelection(forward),
+            Self::ExtendToEdge(last) => PanelAction::ExtendToEdge(last),
+            Self::JumpMarked(forward) => PanelAction::JumpMarked(forward),
             Self::Rename => PanelAction::Rename,
             Self::Undo => PanelAction::UndoFileOperation,
             Self::Preview => PanelAction::FilePreview,
@@ -117,6 +123,10 @@ impl ResultCommand {
             Self::ClearVisibleMarks => "Odznacz widoczne pliki",
             Self::ExtendSelection(false) => panel_commands::EXTEND_SELECTION_UP.name,
             Self::ExtendSelection(true) => panel_commands::EXTEND_SELECTION_DOWN.name,
+            Self::ExtendToEdge(false) => panel_commands::EXTEND_TO_FIRST.name,
+            Self::ExtendToEdge(true) => panel_commands::EXTEND_TO_LAST.name,
+            Self::JumpMarked(false) => panel_commands::PREVIOUS_MARKED.name,
+            Self::JumpMarked(true) => panel_commands::NEXT_MARKED.name,
             Self::Rename => "Zmień nazwę pliku pod kursorem",
             Self::Undo => panel_commands::UNDO_FILE_OPERATION.name,
             Self::Preview => "Otwórz podgląd pliku",
@@ -150,7 +160,14 @@ impl ResultCommand {
         if !self.applies_in(files.mode) {
             return Some("Polecenie jest niedostępne na tej liście");
         }
-        if let Self::ExtendSelection(forward) = self {
+        if let Self::JumpMarked(forward) = self {
+            return files.marked_step(marks, forward).is_none().then_some(if forward {
+                "Dalej nie ma zaznaczonych pozycji."
+            } else {
+                "Wcześniej nie ma zaznaczonych pozycji."
+            });
+        }
+        if let Self::ExtendSelection(forward) | Self::ExtendToEdge(forward) = self {
             return if files.focused.is_none() {
                 Some("Wskaż plik na liście")
             } else if files.selection_step(forward).is_none() {
@@ -194,9 +211,18 @@ impl ResultCommand {
         }
         Ok(match self {
             command if command.is_mark_command() => ResultAction::Mark(files.change_marks(command, marks)),
-            Self::ExtendSelection(forward) => {
+            Self::ExtendSelection(forward) | Self::ExtendToEdge(forward) => {
                 let (row, next) = files.selection_step(forward).unwrap();
-                range_selection::extend(&mut None, marks, row, next, |row| files.visible.get(row).copied());
+                let next = match self {
+                    Self::ExtendToEdge(true) => files.visible.len() - 1,
+                    Self::ExtendToEdge(false) => 0,
+                    _ => next,
+                };
+                range_selection::extend_to(&mut None, marks, row, next, |row| files.visible.get(row).copied());
+                ResultAction::Focus(files.visible[next].to_path_buf())
+            }
+            Self::JumpMarked(forward) => {
+                let next = files.marked_step(marks, forward).ok_or("Brak zaznaczonej pozycji")?;
                 ResultAction::Focus(files.visible[next].to_path_buf())
             }
             Self::Rename => ResultAction::Rename(files.focused.unwrap().to_path_buf()),
@@ -220,6 +246,12 @@ impl ResultCommand {
 }
 
 impl ResultFiles<'_> {
+    fn marked_step(&self, marks: &HashSet<PathBuf>, forward: bool) -> Option<usize> {
+        let focused = self.focused?;
+        let row = self.visible.iter().position(|&path| path == focused)?;
+        range_selection::nearest_marked(row, self.visible.len(), forward, |i| marks.contains(self.visible[i]))
+    }
+
     fn selection_step(&self, forward: bool) -> Option<(usize, usize)> {
         let focused = self.focused?;
         let row = self.visible.iter().position(|&path| path == focused)?;
@@ -468,12 +500,37 @@ mod tests {
     }
 
     #[test]
+    fn jump_to_marked_files_respects_the_filter_and_preserves_every_mark() {
+        let bindings = shortcut_bindings::Bindings::default();
+        let paths = ["A","B","C","D"].map(Path::new);
+        let mut marks = ["A","B","D"].map(PathBuf::from).into_iter().collect::<HashSet<_>>();
+        let original = marks.clone();
+        for mode in [Mode::RecentFiles, Mode::DeferredFiles, Mode::ChangedFiles] {
+            for (forward, key, start, end) in [(true,0x28,0,3),(false,0x26,3,0)] {
+                let cmd = ResultCommand::JumpMarked(forward);
+                let position = ResultPosition { focused: Some(start), visible: vec![0,2,3], ..Default::default() };
+                let files = position.files(mode, |i| Some(paths[i]));
+                assert_eq!(bindings.action_for_key(key, Modifiers::ALT),Some(cmd.action()));
+                assert!(ResultCommand::ALL.contains(&cmd));
+                assert!(cmd.unavailable(&files, &marks, false).is_none());
+                assert!(matches!(cmd.prepare(&files, &mut marks, false),
+                    Ok(ResultAction::Focus(path)) if path == paths[end]));
+                assert_eq!(marks, original);
+                let reverse = ResultCommand::JumpMarked(!forward);
+                assert!(reverse.unavailable(&files, &marks, false).is_some());
+            }
+        }
+    }
+
+    #[test]
     fn range_commands_use_visible_file_order_and_the_public_shortcuts() {
         let paths = [Some(Path::new("A")), None, Some(Path::new("C")), Some(Path::new("D"))];
         let bindings = shortcut_bindings::Bindings::default();
         for (command, key, start, end, label) in [
             (ResultCommand::ExtendSelection(false), 0x26, 2, 0, "Zaznacz zakres w górę"),
             (ResultCommand::ExtendSelection(true), 0x28, 0, 2, "Zaznacz zakres w dół"),
+            (ResultCommand::ExtendToEdge(false), 0x24, 2, 0, "Zaznacz do początku listy"),
+            (ResultCommand::ExtendToEdge(true), 0x23, 0, 2, "Zaznacz do końca listy"),
         ] {
             assert!(ResultCommand::ALL.contains(&command));
             assert_eq!(command.label(), label);

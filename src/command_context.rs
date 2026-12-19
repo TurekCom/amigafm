@@ -4,7 +4,7 @@ use shortcut_bindings::KeyChord;
 use std::borrow::Cow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_ESCAPE, VK_F4, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_RCONTROL, VK_RMENU,
-    VK_RETURN, VK_RIGHT, VK_RSHIFT, VK_UP,
+    VK_RETURN, VK_RSHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CheckMenuItem, EnableMenuItem, GetMenuItemCount, GetMenuItemID, GetMenuStringW, GetSubMenu,
@@ -12,6 +12,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const LEFT_ARROW: KeyChord = KeyChord::new(VK_LEFT, Modifiers::NONE);
+#[cfg(test)]
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RIGHT;
+#[cfg(test)]
 const RIGHT_ARROW: KeyChord = KeyChord::new(VK_RIGHT, Modifiers::NONE);
 pub(super) const WINDOWS_OPEN_WITH_IN_PROGRESS: &str = "Trwa systemowy wybór aplikacji";
 const SETTINGS_FILE_COMMANDS: &[(u16, &str, &str)] = &[
@@ -84,12 +87,11 @@ impl AppState {
                     && self.action_unavailable(panel_index, PanelAction::FileDetails).is_some()))
         {
             Some(PanelAction::SwitchPanel)
-        } else if chord == RIGHT_ARROW
-            && binding == Some(PanelAction::SwitchPanel)
-            && panel_commands::right_arrow_opens_applications(&self.settings.keyboard_shortcuts)
-            && self.action_unavailable(panel_index, PanelAction::FileApplications).is_none()
+        } else if chord == KeyChord::new(VK_UP, Modifiers::ALT)
+            && binding == Some(PanelAction::JumpMarked(false))
+            && self.panels[panel_index].marked.is_empty()
         {
-            Some(PanelAction::FileApplications)
+            Some(PanelAction::Up)
         } else {
             binding
         }
@@ -144,16 +146,18 @@ impl AppState {
             PanelAction::ToggleMark => "Zaznacz lub odznacz wskazany element. Krótkie komunikaty mowy i brajla ustawisz na karcie Dostępność",
             PanelAction::ExtendSelection(false) => "Zaznacz zakres o jeden wiersz w górę. Zmiana kierunku skraca zakres. Wcześniejsze zaznaczenia pozostają",
             PanelAction::ExtendSelection(true) => "Zaznacz zakres o jeden wiersz w dół. Zmiana kierunku skraca zakres. Wcześniejsze zaznaczenia pozostają",
+            PanelAction::ExtendToEdge(false) => "Zaznacz do początku listy wraz z bieżącą pozycją. Filtr ogranicza zakres. Wcześniejsze pojedyncze zaznaczenia pozostają",
+            PanelAction::ExtendToEdge(true) => "Zaznacz do końca listy wraz z bieżącą pozycją. Filtr ogranicza zakres. Wcześniejsze pojedyncze zaznaczenia pozostają",
             PanelAction::ClipboardCopy if matches!(&self.panels[panel_index].location, PanelLocation::Remote(_)) => {
                 "Skopiuj zaznaczone pliki z serwera do schowka. Escape przerywa oczekiwanie podczas sprawdzania źródła"
             }
-            PanelAction::ClipboardCopy => "Skopiuj zaznaczone pliki do schowka",
+            PanelAction::ClipboardCopy => "Skopiuj do schowka widoczne zaznaczenie lub wskazaną pozycję. Po skopiowaniu usłyszysz liczbę elementów",
             PanelAction::ClipboardCut if matches!(&self.panels[panel_index].location, PanelLocation::Remote(_)) => {
                 "Wytnij pliki z serwera do schowka. Escape przerywa oczekiwanie podczas sprawdzania źródła. Poza Amiga FM pliki zostaną wklejone jako kopie"
             }
-            PanelAction::ClipboardCut => "Wytnij zaznaczone pliki do schowka",
+            PanelAction::ClipboardCut => "Wytnij do schowka widoczne zaznaczenie lub wskazaną pozycję. Usłyszysz liczbę elementów. Pliki zostaną przeniesione dopiero po wklejeniu",
             PanelAction::ClipboardPaste => {
-                "Wklej pliki ze schowka do panelu. Kopie między folderami NTFS zachowują dodatkowe strumienie. Strzałki odczytują szczegóły, a Escape przerywa operację. Po wycięciu możesz ponowić wklejenie pominiętych pozycji"
+                "Wklej pliki ze schowka do folderu w aktywnym panelu. Usłyszysz liczbę wklejonych elementów. Kopie między folderami NTFS zachowują dodatkowe strumienie. Strzałki odczytują szczegóły, a Escape przerywa operację. Po wycięciu możesz ponowić wklejenie pominiętych pozycji. Przy zgodnych nazwach sprawdź rozmiary i daty. Wybranie „Zachowaj obie wersje” dodaje numer do nazwy. W chmurze poprzednia wersja po zastąpieniu może pozostać obok pliku"
             }
             PanelAction::UnmarkAll => "Odznacz wszystko",
             PanelAction::InvertMarks => "Odwróć zaznaczenie",
@@ -170,7 +174,7 @@ impl AppState {
                 "Kopiuj do bieżącego folderu w archiwum drugiego panelu. Escape anuluje zapis przed podmianą archiwum. Fokus zostaje w panelu źródłowym"
             }
             PanelAction::Copy => {
-                "Kopiuj do drugiego panelu. Potwierdzenie podaje pliki i cel. Kopie między folderami NTFS zachowują dodatkowe strumienie. Strzałki odczytują szczegóły, a Escape przerywa operację. Fokus zostaje w panelu źródłowym"
+                "Kopiuj widoczne zaznaczenie lub wskazaną pozycję do drugiego panelu. Po skopiowaniu grupy usłyszysz liczbę elementów. Potwierdzenie podaje pliki i cel. Kopie między folderami NTFS zachowują dodatkowe strumienie. Strzałki odczytują szczegóły, a Escape przerywa operację. Fokus zostaje w panelu źródłowym"
             }
             PanelAction::Move if archive => {
                 "Przenieś pliki lub foldery z archiwum do lokalnego folderu drugiego panelu. Wpisy zostaną usunięte z archiwum po sprawdzeniu zapisanych kopii. Fokus zostaje w panelu źródłowym"
@@ -184,7 +188,7 @@ impl AppState {
                 "Przenieś do drugiego panelu na tym samym serwerze WebDAV. Ctrl+Z może cofnąć przeniesienie pliku na wolną ścieżkę, gdy serwer potwierdzi jego wersję. Fokus zostaje w panelu źródłowym"
             }
             PanelAction::Move => {
-                "Przenieś do drugiego panelu. Potwierdzenie podaje pliki i cel. Przy dłuższym przenoszeniu strzałki odczytują szczegóły, a Escape przerywa operację. Jeśli przeniesienie wymaga kopii, wykrycie zmiany źródła wstrzymuje jego usunięcie. Fokus zostaje w panelu źródłowym"
+                "Przenieś widoczne zaznaczenie lub wskazaną pozycję do drugiego panelu. Po przeniesieniu grupy usłyszysz liczbę elementów. Potwierdzenie podaje pliki i cel. Przy dłuższym przenoszeniu strzałki odczytują szczegóły, a Escape przerywa operację. Jeśli przeniesienie wymaga kopii, wykrycie zmiany źródła wstrzymuje jego usunięcie. Fokus zostaje w panelu źródłowym. Przy zgodnych nazwach sprawdź rozmiary i daty. Wybranie „Zachowaj obie wersje” dodaje numer do nazwy. W chmurze poprzednia wersja po zastąpieniu może pozostać obok pliku"
             }
             PanelAction::NewFolder if archive => "Utwórz pusty folder w bieżącym katalogu archiwum",
             PanelAction::NewFolder => "Utwórz folder w aktywnym panelu",
@@ -195,22 +199,27 @@ impl AppState {
                 "Usuń wpisy z archiwum. Cyfra od razu wykonuje wybór, Escape anuluje. Ctrl+Z przywraca wpisy w tej sesji"
             }
             PanelAction::Delete if !self.view_options.confirm_recycle => {
-                "Przenieś pliki lub foldery bezpośrednio do Kosza Windows. Przy odmowie podsumowanie podaje przyczynę"
+                "Przenieś widoczne zaznaczenie lub wskazaną pozycję bezpośrednio do Kosza Windows. Podgląd wybranego nagrania zakończy się także podczas pauzy. Po przeniesieniu grupy usłyszysz liczbę elementów. Przy odmowie podsumowanie podaje przyczynę"
             }
             PanelAction::Delete if self.view_options.confirm_numbered_choice_with_enter => {
-                "Przenieś pliki lub foldery do Kosza Windows. Cyfra wskazuje odpowiedź. Enter zatwierdza. Escape anuluje. Przy odmowie podsumowanie podaje przyczynę"
+                "Przenieś widoczne zaznaczenie lub wskazaną pozycję do Kosza Windows. Cyfra wskazuje odpowiedź. Enter zatwierdza. Escape anuluje. Po zatwierdzeniu podgląd wybranego nagrania zakończy się także podczas pauzy. Po przeniesieniu grupy usłyszysz liczbę elementów. Przy odmowie podsumowanie podaje przyczynę"
             }
             PanelAction::Delete => {
-                "Przenieś pliki lub foldery do Kosza Windows. Cyfra od razu wykonuje wybór. Escape anuluje. Przy odmowie podsumowanie podaje przyczynę"
+                "Przenieś widoczne zaznaczenie lub wskazaną pozycję do Kosza Windows. Cyfra od razu wykonuje wybór. Escape anuluje. Po zatwierdzeniu podgląd wybranego nagrania zakończy się także podczas pauzy. Po przeniesieniu grupy usłyszysz liczbę elementów. Przy odmowie podsumowanie podaje przyczynę"
             }
             PanelAction::DeletePermanently if !self.view_options.confirm_permanent_delete => {
-                "Usuń pliki lub foldery trwale bez pytania. Trwałe usunięcie zamyka historię cofania"
+                "Usuń widoczne zaznaczenie lub wskazaną pozycję trwale, z pominięciem Kosza, bez pytania. Po usunięciu grupy usłyszysz liczbę elementów. Trwałe usunięcie zamyka historię cofania"
             }
             PanelAction::DeletePermanently if self.view_options.confirm_numbered_choice_with_enter => {
-                "Usuń pliki lub foldery trwale. Trwałe usunięcie zamyka historię cofania. Cyfra wskazuje odpowiedź. Enter zatwierdza. Escape anuluje"
+                "Usuń widoczne zaznaczenie lub wskazaną pozycję trwale, z pominięciem Kosza. Po usunięciu grupy usłyszysz liczbę elementów. Trwałe usunięcie zamyka historię cofania. Cyfra wskazuje odpowiedź. Enter zatwierdza. Escape anuluje"
             }
             PanelAction::DeletePermanently => {
-                "Usuń pliki lub foldery trwale. Trwałe usunięcie zamyka historię cofania. Cyfra od razu wykonuje wybór. Escape anuluje"
+                "Usuń widoczne zaznaczenie lub wskazaną pozycję trwale, z pominięciem Kosza. Po usunięciu grupy usłyszysz liczbę elementów. Trwałe usunięcie zamyka historię cofania. Cyfra od razu wykonuje wybór. Escape anuluje"
+            }
+            PanelAction::Refresh if self.view_options.auto_refresh_local
+                && matches!(&panel.location, PanelLocation::Filesystem(path) if !is_unc_path(path))
+                && !panel.is_search_active() => {
+                "Odśwież aktywny panel. W folderach lokalnych nowe pliki pojawiają się też automatycznie w kolejności sortowania. Odczyt liczby elementów przy ręcznym odświeżeniu można włączyć na karcie Dostępność"
             }
             PanelAction::Refresh => {
                 "Odśwież aktywny panel. Odczyt liczby elementów można włączyć na karcie Dostępność. Przy nieudanym odświeżeniu folderu sieciowego zachowaj ostatnią wczytaną listę"
@@ -221,6 +230,8 @@ impl AppState {
             PanelAction::SelectLast => "Przejdź do ostatniej pozycji na liście",
             PanelAction::SelectPage(false) => "Przejdź o stronę w górę listy",
             PanelAction::SelectPage(true) => "Przejdź o stronę w dół listy",
+            PanelAction::JumpMarked(false) => "Przejdź do poprzedniej widocznej zaznaczonej pozycji bez zmiany zaznaczenia",
+            PanelAction::JumpMarked(true) => "Przejdź do następnej widocznej zaznaczonej pozycji bez zmiany zaznaczenia",
             PanelAction::PreviousSameExtension => "Przejdź do poprzedniego widocznego pliku o tym samym rozszerzeniu",
             PanelAction::NextSameExtension => "Przejdź do następnego widocznego pliku o tym samym rozszerzeniu",
             PanelAction::BackgroundAudio(_) => panel_commands::menu_name_for_action(action).unwrap_or("Steruj odtwarzaniem w tle"),
@@ -262,18 +273,18 @@ impl AppState {
             PanelAction::CheckUpdate => {
                 "Sprawdź aktualizację Amiga FM wraz z FFmpeg, FFprobe i Pandoc. Escape anuluje pobieranie. Alt+U sprawdza pakiet i uruchamia instalator po zapisaniu kopii ustawień. Podczas synchronizacji WebDAV możesz ponowić próbę po zakończeniu zapisu"
             }
-            PanelAction::Preferences => "Otwórz ustawienia Amiga FM. Ctrl+Tab przechodzi między kartami, między innymi Skróty klawiszowe, Dostępność, Audio i Operacje plikowe. Alt+Z zapisuje ustawienia",
+            PanelAction::Preferences => "Otwórz ustawienia Amiga FM. Ctrl+Tab zmienia kartę. Na karcie Odczyt wybierz miejsce odczytu. Spacja przełącza pole, Alt ze strzałką w górę lub w dół zmienia jego miejsce. Alt+Z zapisuje ustawienia",
             PanelAction::SystemContextMenu => "Otwórz klasyczne menu kontekstowe Windows. Zmień nazwę otwiera pole edycji dla jednej pozycji",
             PanelAction::CopyPath => "Skopiuj pełne ścieżki zaznaczonych pozycji jako tekst",
             PanelAction::WindowsShare => "Otwórz systemowy panel udostępniania dla wskazanego pliku",
             PanelAction::PasteToFolder => {
-                "Wybierz folder lokalny lub sieciowy dla plików ze schowka. Kopiuj do otwiera się dla skopiowanych plików, a Przenieś do dla wyciętych. Użyj strzałek, cyfry lub wyszukiwania. Po wycięciu możesz ponowić wklejenie pominiętych pozycji"
+                "Wybierz folder lokalny lub sieciowy dla plików ze schowka. Kopiuj do otwiera się dla skopiowanych plików, a Przenieś do dla wyciętych. Użyj strzałek, cyfry lub wyszukiwania. Po wycięciu możesz ponowić wklejenie pominiętych pozycji. Przy zgodnych nazwach sprawdź rozmiary i daty. Wybranie „Zachowaj obie wersje” dodaje numer do nazwy. W chmurze poprzednia wersja po zastąpieniu może pozostać obok pliku"
             }
             PanelAction::CopyToFolder => {
                 "Skopiuj zaznaczone pliki do wskazanego folderu lokalnego lub sieciowego. Szukaj bez polskich znaków albo wybierz cel cyfrą lub strzałkami. Po udanych transferach dostępne są najczęściej używane cele"
             }
             PanelAction::MoveToFolder => {
-                "Przenieś zaznaczone pliki do wskazanego folderu lokalnego lub sieciowego. Skrót w panelu wybiera te pliki, gdy schowek nie zawiera plików. Szukaj bez polskich znaków albo wybierz cel cyfrą lub strzałkami. Po udanych transferach dostępne są najczęściej używane cele. Jeśli przenoszenie wymaga kopii, wykrycie zmiany źródła wstrzymuje jego usunięcie"
+                "Przenieś zaznaczone pliki do wskazanego folderu lokalnego lub sieciowego. Skrót w panelu wybiera te pliki, gdy schowek nie zawiera plików. Szukaj bez polskich znaków albo wybierz cel cyfrą lub strzałkami. Po udanych transferach dostępne są najczęściej używane cele. Jeśli przenoszenie wymaga kopii, wykrycie zmiany źródła wstrzymuje jego usunięcie. Przy zgodnych nazwach sprawdź rozmiary i daty. Wybranie „Zachowaj obie wersje” dodaje numer do nazwy. W chmurze poprzednia wersja po zastąpieniu może pozostać obok pliku"
             }
             PanelAction::MediaPreview if archive => {
                 "Włącz lub wyłącz odtwarzanie w tle podczas poruszania się po nagraniach w archiwum"
@@ -322,8 +333,8 @@ impl AppState {
             PanelAction::Properties => "Pokaż właściwości pliku lub folderu",
             PanelAction::FileDetails if self.panels[panel_index].selected_entry().is_some_and(|entry| {
                 file_details::can_inspect_folder(entry, &self.panels[panel_index].location)
-            }) => "Oblicz liczbę plików i podfolderów oraz ich łączny rozmiar",
-            PanelAction::FileDetails => "Odczytaj rozmiar i parametry pliku, na przykład wymiary, liczbę znaków ze spacjami i wyrazów w dokumentach, parametry audio lub podpis lokalnego EXE. Miejsce na dysku jest podawane, gdy jego odczytana wartość jest inna",
+            }) => file_details::folder_help(self.view_options),
+            PanelAction::FileDetails => "Odczytaj dostępne szczegóły pliku wybrane na karcie Odczyt. Możesz wybrać między innymi czas trwania, bitrate, rozmiar, znaki ze spacjami i wyrazy w dokumentach, wymiary obrazu lub podpis lokalnego EXE",
             PanelAction::FileDates => "Odczytaj daty modyfikacji i utworzenia wskazanego pliku lub folderu, gdy są dostępne",
             PanelAction::CreateArchive => "Spakuj wybrane pliki lub foldery. W oknie wybierz format, nazwę i kompresję. Fokus pozostaje w panelu źródłowym",
             PanelAction::ExtractArchive => "Wypakuj archiwum lub zaznaczone pozycje z archiwum do lokalnego folderu drugiego panelu. Fokus zostaje w panelu źródłowym",
@@ -573,7 +584,8 @@ impl AppState {
                 Some("Najpierw ustaw fokus na pliku")
             }
             PanelAction::ToggleMark if !has_item() => Some("Wybierz element do zaznaczenia"),
-            PanelAction::ExtendSelection(forward) if panel.adjacent_selection_row(forward).is_none() => {
+            PanelAction::ExtendSelection(forward) | PanelAction::ExtendToEdge(forward)
+                if panel.adjacent_selection_row(forward).is_none() => {
                 Some(if forward { "To ostatni wiersz listy" } else { "To pierwszy wiersz listy" })
             }
             PanelAction::MarkAll
@@ -584,7 +596,7 @@ impl AppState {
             {
                 Some("Brak pozycji do zaznaczenia")
             }
-            PanelAction::UnmarkAll if panel.marked.is_empty() => Some("Brak zaznaczonych pozycji"),
+            PanelAction::JumpMarked(_) | PanelAction::UnmarkAll if panel.marked.is_empty() => Some("Brak zaznaczonych pozycji"),
             PanelAction::UnmarkAll if panel.only_hidden_marks() => {
                 Some("Brak widocznych zaznaczeń. Wyczyść filtr, aby je zobaczyć")
             }
@@ -1226,7 +1238,152 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_range_matches_targets_keyboard_and_command_descriptions() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.nvda = NvdaController::silent();
+        let root = PathBuf::from(r"C:\Próba");
+        let paths = ["A.txt", "B.txt", "C.txt", "D.txt"].map(|name| root.join(name));
+        for index in 0..2 {
+            let panel = &mut app.panels[index];
+            panel.location = PanelLocation::Filesystem(root.clone());
+            panel.entries = paths.iter().map(|path| {
+                let mut file = PanelEntry::loading();
+                file.path = Some(path.clone());
+                file.kind = EntryKind::File;
+                file
+            }).collect();
+            panel.filter.rebuild(&panel.entries);
+            panel.selected = 0;
+            unsafe {
+                app.extend_panel_selection(index, true);
+                app.extend_panel_selection(index, true);
+                app.extend_panel_selection(index, false);
+            }
+            app.panels[index].set_selection(3);
+            assert_eq!(app.recursive_targets(index).unwrap(), &paths[..2]);
+            for (key, action) in [
+                (b'C', PanelAction::ClipboardCopy),
+                (b'X', PanelAction::ClipboardCut),
+            ] {
+                assert_eq!(app.shortcut_action(key.into(), Modifiers::CONTROL), Some(action));
+                assert_eq!(app.action_unavailable(index, action), None);
+                let description = app.description_for_panel(index, action);
+                assert!(description.contains("liczbę elementów"));
+                assert_eq!(app.palette_description(index, Target::Panel(action)), Some(description));
+                let label = format!("Ctrl+{} – {description}", char::from(key));
+                assert!(app.shortcut_help_entries(index).any(|entry| {
+                    entry.target == Target::Panel(action) && entry.label == label
+                }));
+                if let Some(id) = panel_commands::menu_id_for_action(action) {
+                    assert!(app.menu_command_available(index, id));
+                    assert_eq!(app.palette_description(index, Target::Menu(id)), Some(description));
+                }
+            }
+            app.panels[index].entries.clear();
+            app.panels[index].marked.clear();
+            for action in [PanelAction::ClipboardCopy, PanelAction::ClipboardCut] {
+                assert!(app.action_unavailable(index, action).is_some());
+                assert!(!app.shortcut_help_entries(index).any(|e| e.target == Target::Panel(action)));
+            }
+        }
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
+    fn batch_keys_use_the_visible_range_in_both_panels() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F5, VK_F6, VK_F8, VK_DELETE};
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.nvda = NvdaController::silent();
+        let root = std::env::temp_dir();
+        let paths = ["A.txt", "B.txt", "C.txt", "D.txt"].map(|name| root.join(name));
+        for panel in &mut app.panels {
+            panel.location = PanelLocation::Filesystem(root.clone());
+            panel.entries = paths.iter().map(|path| {
+                let mut file = PanelEntry::loading();
+                file.path = Some(path.clone());
+                file.kind = EntryKind::File;
+                file
+            }).collect();
+            panel.filter.rebuild(&panel.entries);
+            panel.selected = 0;
+        }
+        for index in 0..2 {
+            unsafe {
+                app.extend_panel_selection(index, true);
+                app.extend_panel_selection(index, true);
+            }
+            app.panels[index].set_selection(3);
+            let selected = app.recursive_targets(index).unwrap();
+            assert_eq!(selected, &paths[..3]);
+            assert_eq!(app.operation_selection(index, &selected), "3 elementy, A.txt, B.txt, C.txt");
+            for (key, modifiers, action) in [
+                (VK_DELETE, Modifiers::SHIFT, PanelAction::DeletePermanently),
+                (VK_F8, Modifiers::SHIFT, PanelAction::DeletePermanently),
+                (VK_F5, Modifiers::NONE, PanelAction::Copy),
+                (VK_F6, Modifiers::NONE, PanelAction::Move),
+                (VK_DELETE, Modifiers::NONE, PanelAction::Delete),
+                (VK_F8, Modifiers::NONE, PanelAction::Delete),
+            ] {
+                assert_eq!(app.shortcut_action(key, modifiers), Some(action));
+                let enabled = action != PanelAction::Delete || app.recycle_selection_available(index);
+                assert_eq!(app.action_unavailable(index, action).is_none(), enabled);
+                let description = app.description_for_panel(index, action);
+                assert!(description.contains("widoczne zaznaczenie") && description.contains("liczbę elementów"));
+                if action == PanelAction::Delete {
+                    assert!(description.contains("także podczas pauzy"));
+                }
+                let menu = panel_commands::menu_id_for_action(action).unwrap();
+                assert_eq!(app.menu_command_available(index, menu), enabled);
+                assert_eq!(app.shortcut_help_entries(index).any(|e| e.target == Target::Panel(action)
+                    && e.label.contains(description)), enabled);
+                if enabled {
+                    assert_eq!(app.palette_description(index, Target::Menu(menu)), Some(description));
+                    assert_eq!(app.palette_description(index, Target::Panel(action)), Some(description));
+                }
+            }
+        }
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
+    fn home_and_end_mark_every_file_and_allow_reversing_the_range() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.nvda = NvdaController::silent();
+        let paths: Vec<_> = (0..100).map(|i| PathBuf::from(format!("plik-{i:03}.txt"))).collect();
+        for index in 0..2 {
+            let panel = &mut app.panels[index];
+            panel.entries = paths.iter().map(|path| {
+                let mut file = PanelEntry::loading();
+                file.path = Some(path.clone());
+                file.kind = EntryKind::File;
+                file
+            }).collect();
+            panel.filter.rebuild(&panel.entries);
+            panel.selected = 41;
+            unsafe { app.extend_panel_range(index, false, true); }
+            assert_eq!(app.panels[index].selected, 0);
+            assert_eq!(app.recursive_targets(index).unwrap(), &paths[..42]);
+            unsafe { app.extend_panel_range(index, true, true); }
+            assert_eq!(app.panels[index].selected, 99);
+            assert_eq!(app.recursive_targets(index).unwrap(), &paths[41..]);
+            unsafe { app.extend_panel_selection(index, false); }
+            assert_eq!(app.recursive_targets(index).unwrap(), &paths[41..99]);
+        }
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
     fn range_selection_agrees_in_menu_palette_and_help_at_each_edge() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_HOME, VK_END};
         let mut app = AppState::with_settings(AppSettings::default()).unwrap();
         let panel = &mut app.panels[0];
         panel.entries = vec![PanelEntry::empty_folder(), PanelEntry::empty_folder()];
@@ -1234,6 +1391,8 @@ mod tests {
         for (command, key, shortcut, enabled_row) in [
             (&panel_commands::EXTEND_SELECTION_UP, VK_UP, "Shift+strzałka w górę", 1),
             (&panel_commands::EXTEND_SELECTION_DOWN, VK_DOWN, "Shift+strzałka w dół", 0),
+            (&panel_commands::EXTEND_TO_FIRST, VK_HOME, "Shift+Home", 1),
+            (&panel_commands::EXTEND_TO_LAST, VK_END, "Shift+End", 0),
         ] {
             assert_eq!(app.shortcut_action(key, Modifiers::SHIFT), Some(command.action));
             let target = Target::Menu(command.menu_id);
@@ -2344,6 +2503,67 @@ mod tests {
     }
 
     #[test]
+    fn both_panels_keep_their_own_marks_and_filtered_order() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        let up = KeyChord::new(VK_UP, Modifiers::ALT);
+        for p in 0..2 {
+            let panel = &mut app.panels[p];
+            panel.location = PanelLocation::Filesystem(PathBuf::from(r"C:\Test"));
+            panel.loading = false;
+            panel.entries = ["pierwszy.txt","drugi.mp3","trzeci.txt","czwarty.txt"].into_iter().map(|name| {
+                let mut item = PanelEntry::loading();
+                item.kind=EntryKind::File;
+                item.name=name.to_owned();
+                item.path=Some(PathBuf::from(r"C:\Test").join(name));
+                item
+            }).collect();
+            panel.selected = 0;
+            assert_eq!(app.contextual_binding(p, up, app.shortcut_action(VK_UP, Modifiers::ALT)), Some(PanelAction::Up));
+            assert!(!app.menu_command_available(p, IDM_PREVIOUS_MARKED));
+            assert!(!app.menu_command_available(p, IDM_NEXT_MARKED));
+            for slot in 1..=4 {
+                let action = PanelAction::QuickFilterSlot(slot);
+                assert_eq!(app.shortcut_action((b'0' + slot) as u16, Modifiers::ALT_SHIFT), Some(action));
+                assert_eq!(app.action_unavailable(p, action), None);
+            }
+            let panel = &mut app.panels[p];
+            for index in [0,1,3] {
+                panel.marked.insert(panel.entries[index].path.clone().unwrap());
+            }
+            let expected = panel.marked.clone();
+            assert_eq!(panel.adjacent_marked(true), Some(1));
+            panel.filter.set_query("*.txt".into());
+            panel.filter.rebuild(&panel.entries);
+            assert_eq!(panel.adjacent_marked(true), Some(3));
+            panel.set_selection(3);
+            assert_eq!(panel.adjacent_marked(false), Some(0));
+            assert_eq!(panel.adjacent_marked(true), None);
+            assert_eq!(panel.marked, expected);
+            for (cmd, key) in [(&panel_commands::PREVIOUS_MARKED, VK_UP), (&panel_commands::NEXT_MARKED, VK_DOWN)] {
+                let chord=KeyChord::new(key, Modifiers::ALT);
+                let action=cmd.action;
+                let id=cmd.menu_id;
+                assert_eq!(PanelAction::from_wparam(action.as_wparam()),Some(action));
+                assert_eq!(app.contextual_binding(p, chord, app.shortcut_action(key, Modifiers::ALT)),Some(action));
+                assert!(app.menu_command_available(p, id));
+                let shortcut=chord.label().unwrap();
+                assert!(cmd.menu_caption(&app.settings.keyboard_shortcuts).contains(&shortcut));
+                let desc = app.description_for_panel(p, action);
+                assert_eq!(app.palette_description(p, Target::Menu(id)),Some(desc));
+                assert!(app.shortcut_help_entries(p).any(|entry| entry.target == Target::Panel(action)
+                    && entry.label == format!("{shortcut} – {desc}")));
+            }
+            assert_eq!(app.contextual_binding(p, RIGHT_ARROW, app.shortcut_action(VK_RIGHT, Modifiers::NONE)),
+                       Some(PanelAction::FileApplications));
+            assert_eq!(app.shortcut_action(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB, Modifiers::NONE),Some(PanelAction::SwitchPanel));
+        }
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
     fn right_arrow_uses_the_file_application_command_only_on_supported_rows() {
         let directory = unique_temp_file_path("AmigaFmTests", "right-arrow-applications").unwrap();
         fs::create_dir(&directory).unwrap();
@@ -2362,8 +2582,8 @@ mod tests {
         panel.selected = 0;
         panel.loading = false;
         let binding = app.shortcut_action(VK_RIGHT, Modifiers::NONE);
-        assert_eq!(binding, Some(PanelAction::SwitchPanel));
         let action = PanelAction::FileApplications;
+        assert_eq!(binding, Some(action));
         assert_eq!(app.windows_file(0).as_deref(), Some(marked.as_path()));
         assert_eq!(app.focused_windows_file(0), Some(path.as_path()));
         assert_eq!(app.contextual_binding(0, RIGHT_ARROW, binding), Some(action));
@@ -2383,10 +2603,11 @@ mod tests {
         assert!(palette[0].label.contains("Strzałka w prawo"));
         app.panels[0].entries[0].kind = EntryKind::Directory;
         assert!(!app.menu_command_available(0, IDM_FILE_APPS));
-        assert_eq!(app.contextual_binding(0, RIGHT_ARROW, binding), Some(PanelAction::SwitchPanel));
+        assert_eq!(app.contextual_binding(0, RIGHT_ARROW, binding), Some(action));
+        assert!(app.unavailable_action_message(0, action).is_some());
         app.panels[0].entries[0].kind = EntryKind::File;
         app.settings.keyboard_shortcuts.replace(action, vec![KeyChord::new(VK_F8, Modifiers::NONE)]);
-        assert_eq!(app.contextual_binding(0, RIGHT_ARROW, binding), Some(PanelAction::SwitchPanel));
+        assert_eq!(app.shortcut_action(VK_RIGHT, Modifiers::NONE), None);
         assert!(!menu.menu_caption(&app.settings.keyboard_shortcuts).contains("Strzałka w prawo"));
         unsafe {
             DeleteObject(app.font as _);
@@ -2454,10 +2675,19 @@ mod tests {
         assert!(app.menu_command_available(1, IDM_FILE_DETAILS));
         assert_eq!(
             app.palette_description(1, Target::Menu(IDM_FILE_DETAILS)),
-            Some("Oblicz liczbę plików i podfolderów oraz ich łączny rozmiar")
+            Some(file_details::FOLDER_WITH_TEXT)
         );
         assert!(app.shortcut_help_entries(1).any(|entry| {
-            entry.target == Target::Panel(action) && entry.label.contains("oraz ich łączny rozmiar")
+            entry.target == Target::Panel(action) && entry.label.contains("łączny czas lokalnych nagrań")
+        }));
+        app.view_options.count_folder_text = false;
+        assert_eq!(
+            app.palette_description(1, Target::Menu(IDM_FILE_DETAILS)),
+            Some(file_details::FOLDER_DETAILS)
+        );
+        assert!(app.shortcut_help_entries(1).any(|entry| {
+            entry.target == Target::Panel(action) && entry.label.contains(file_details::FOLDER_DETAILS)
+                && !entry.label.contains("znaki ze spacjami")
         }));
         app.panels[1].entries[0].path = None;
         let custom = KeyChord::new(VK_F8, Modifiers::NONE);
@@ -2506,7 +2736,7 @@ mod tests {
                 Modifiers::CONTROL,
                 "Ctrl+przecinek",
                 "Ustawienia",
-                "Otwórz ustawienia Amiga FM. Ctrl+Tab przechodzi między kartami, między innymi Skróty klawiszowe, Dostępność, Audio i Operacje plikowe. Alt+Z zapisuje ustawienia",
+                "Otwórz ustawienia Amiga FM. Ctrl+Tab zmienia kartę. Na karcie Odczyt wybierz miejsce odczytu. Spacja przełącza pole, Alt ze strzałką w górę lub w dół zmienia jego miejsce. Alt+Z zapisuje ustawienia",
             ),
             (
                 &panel_commands::COPY_PATH,

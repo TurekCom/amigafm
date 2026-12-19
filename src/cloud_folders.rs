@@ -359,7 +359,7 @@ fn drive_index(path: &Path) -> Option<u8> {
     None
 }
 
-fn same_path(left: &Path, right: &Path) -> bool {
+pub(super) fn same_path(left: &Path, right: &Path) -> bool {
     // Components also collapse interchangeable separators and trailing backslashes.
     fn comparison_text(path: &Path) -> Vec<u16> {
         let path: PathBuf = path.components().collect();

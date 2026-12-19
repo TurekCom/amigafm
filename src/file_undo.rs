@@ -512,6 +512,12 @@ impl Origin {
         (parent.supports_undo() && before.supports_undo()).then(|| Self { path: path.to_path_buf(), parent, before, counts })
     }
 
+    pub(super) fn unchanged_for_recycle(&self, path: &Path) -> bool {
+        path == self.path && path.parent().is_some_and(|folder| {
+            LocalPathState::read(folder).is_ok_and(|parent| parent.same_object(&self.parent))
+        }) && LocalPathState::read(path).is_ok_and(|current| current == self.before)
+    }
+
     pub(super) fn renamed(self, path: &Path) -> Option<Step> {
         let current = LocalPathState::read(path).ok()?;
         if current != self.before { return None; }

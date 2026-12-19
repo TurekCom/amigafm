@@ -6,6 +6,7 @@ mod admin_launch;
 mod application_update;
 mod audio_clip;
 mod audio_conversion;
+mod audio_summary;
 mod archive_edit;
 mod archive_incoming;
 mod archive_move;
@@ -23,6 +24,7 @@ mod favorites;
 mod file_apps;
 mod file_creation;
 mod file_details;
+mod detail_order;
 mod file_results;
 mod file_undo;
 mod legacy_word_preview;
@@ -308,6 +310,10 @@ const IDM_REVEAL_IN_EXPLORER: u16 = 2128;
 const IDM_CLOUD_LINKS: u16 = 2129;
 const IDM_EXTEND_SELECTION_UP: u16 = 2130;
 const IDM_EXTEND_SELECTION_DOWN: u16 = 2131;
+const IDM_EXTEND_TO_FIRST: u16 = 2132;
+const IDM_EXTEND_TO_LAST: u16 = 2133;
+const IDM_PREVIOUS_MARKED: u16 = 2134;
+const IDM_NEXT_MARKED: u16 = 2135;
 const IDM_EXPORT_SETTINGS: u16 = 2191;
 const IDM_IMPORT_SETTINGS: u16 = 2192;
 
@@ -436,6 +442,8 @@ struct ViewOptions {
     announce_collection_folder: bool,
     announce_collection_details: bool,
     announce_folder_item_count: bool,
+    count_folder_text: bool,
+    reading: detail_order::Reading,
     confirm_numbered_choice_with_enter: bool,
     confirm_recycle: bool,
     confirm_permanent_delete: bool,
@@ -466,6 +474,8 @@ impl Default for ViewOptions {
             announce_collection_folder: false,
             announce_collection_details: false,
             announce_folder_item_count: false,
+            count_folder_text: true,
+            reading: detail_order::Reading::default(),
             confirm_numbered_choice_with_enter: false,
             confirm_recycle: true,
             confirm_permanent_delete: true,
@@ -2116,53 +2126,11 @@ impl PanelEntry {
     }
 
     fn spoken_details(&self, view_options: ViewOptions) -> Vec<String> {
-        let mut details = Vec::new();
-        if view_options.show_size && matches!(self.kind, EntryKind::File) {
-            if let Some(size) = self.size_bytes {
-                details.push(format!("rozmiar {}", format_bytes(size)));
-            }
-        }
-        if view_options.show_type && matches!(self.kind, EntryKind::File) {
-            if let Some(kind) = &self.type_label {
-                details.push(format!("typ {kind}"));
-            }
-        }
-        if view_options.show_created {
-            if let Some(created) = &self.created_label {
-                details.push(format!("data utworzenia {created}"));
-            }
-        }
-        if view_options.show_modified {
-            if let Some(modified) = &self.modified_label {
-                details.push(format!("data modyfikacji {modified}"));
-            }
-        }
-        details
+        view_options.detail_parts(detail_order::Scope::Row, |field| self.metadata_detail(field, false))
     }
 
     fn visual_details(&self, view_options: ViewOptions) -> Vec<String> {
-        let mut details = Vec::new();
-        if view_options.show_size {
-            if let Some(size) = self.size_bytes {
-                details.push(format!("rozmiar {}", format_bytes(size)));
-            }
-        }
-        if view_options.show_type {
-            if let Some(kind) = &self.type_label {
-                details.push(format!("typ {kind}"));
-            }
-        }
-        if view_options.show_created {
-            if let Some(created) = &self.created_label {
-                details.push(format!("utw. {created}"));
-            }
-        }
-        if view_options.show_modified {
-            if let Some(modified) = &self.modified_label {
-                details.push(format!("modyf. {modified}"));
-            }
-        }
-        details
+        view_options.detail_parts(detail_order::Scope::Row, |field| self.metadata_detail(field, true))
     }
 
     fn accessible_label(&self, marked: bool, view_options: ViewOptions, result_folder: Option<&Path>) -> String {
@@ -2513,6 +2481,16 @@ impl PanelModel {
         Some(pluralized_elements(visible))
     }
 
+    fn adjacent_marked(&self, forward: bool) -> Option<usize> {
+        let count = self.entries.len();
+        let row = self.filter.row_index(self.selected, count)?;
+        let next = range_selection::nearest_marked(row, self.filter.len(count), forward, |row| {
+            self.filter.entry_index(row, count).and_then(|i| self.entries[i].mark_key())
+                .is_some_and(|path| self.marked.contains(path))
+        })?;
+        self.filter.entry_index(next, count)
+    }
+
     fn file_with_same_extension(&self, forward: bool) -> Option<usize> {
         let current = self.selected_entry()?;
         if current.kind != EntryKind::File {
@@ -2642,6 +2620,7 @@ enum PanelAction {
     Up,
     ToggleMark,
     ExtendSelection(bool),
+    ExtendToEdge(bool),
     ClipboardCopy,
     ClipboardCut,
     ClipboardPaste,
@@ -2665,6 +2644,7 @@ enum PanelAction {
     ExtractArchive,
     PreviousSameExtension,
     NextSameExtension,
+    JumpMarked(bool),
     BackgroundAudio(u8),
     ConvertDocument,
     QuickFilters,
@@ -2821,6 +2801,8 @@ impl PanelAction {
             146..=147 => Some(Self::SelectPage(value == 147)),
             148 => Some(Self::CreateArchive),
             149 => Some(Self::ExtractArchive),
+            150..=151 => Some(Self::ExtendToEdge(value == 151)),
+            152..=153 => Some(Self::JumpMarked(value == 153)),
             _ => None,
         }
     }
@@ -2916,6 +2898,8 @@ impl PanelAction {
             Self::SelectPage(forward) => 146 + forward as WPARAM,
             Self::CreateArchive => 148,
             Self::ExtractArchive => 149,
+            Self::ExtendToEdge(last) => 150 + last as WPARAM,
+            Self::JumpMarked(forward) => 152 + forward as WPARAM,
         }
     }
 }
@@ -3324,13 +3308,20 @@ enum MediaPreviewEvent {
     BackgroundTransport { id: u64, feedback: media_window::ControlFeedback },
 }
 
+#[derive(PartialEq, Eq)]
+enum PreviewSignature {
+    Local(PathBuf),
+    Archive(PathBuf, PathBuf),
+    Remote(String, PathBuf),
+}
+
 struct MediaPreviewController {
     sender: Sender<MediaPreviewCommand>,
     event_sender: Sender<MediaPreviewEvent>,
     receiver: Receiver<MediaPreviewEvent>,
     current_id: Option<u64>,
     current_cancel: Option<Arc<AtomicBool>>,
-    current_signature: Option<String>,
+    current_signature: Option<PreviewSignature>,
     current_feedback: Option<media_window::Feedback>,
     follow_selection: bool,
     next_id: u64,
@@ -3385,6 +3376,8 @@ struct ProgressReporter {
     destination: Option<PathBuf>,
     numbered_copies: Vec<PathBuf>,
     remote_staging_paths: Vec<String>,
+    retained_versions: Vec<PathBuf>,
+    local_transfer_source: Option<PathBuf>,
     partial_move_destination: Option<PathBuf>,
     replacement_requires_bin: bool,
     conflict_response_receiver: Receiver<ConflictChoice>,
@@ -3395,7 +3388,9 @@ enum ProgressEvent {
     DownloadMark { destination: PathBuf, answer: Sender<bool> },
     Measured(Vec<String>, Option<u8>),
     Update(Vec<String>),
+    FileProblem { message: String, answer: Sender<bool> },
     Conflict {
+        details: Vec<String>,
         destination: PathBuf,
         can_keep_both: bool,
         backup: ConflictBackup,
@@ -3410,6 +3405,7 @@ enum ProgressEvent {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ConflictBackup {
     None,
+    Cloud,
     Recycled,
     Undoable,
 }
@@ -3418,6 +3414,7 @@ impl ConflictBackup {
     fn description(self) -> Option<&'static str> {
         match self {
             Self::None => None,
+            Self::Cloud => Some("Po zastąpieniu pliku Amiga spróbuje przenieść poprzednią wersję do Kosza. Jeśli się nie uda, zachowa ją obok pod inną nazwą."),
             Self::Recycled => Some("Po wybraniu Zastąp poprzednia wersja trafi do Kosza Windows."),
             Self::Undoable => Some("Po wybraniu Zastąp poprzednia wersja trafi do Kosza Windows. Ctrl+Z może ją przywrócić."),
         }
@@ -3479,12 +3476,12 @@ impl MediaPreviewSource {
         }
     }
 
-    fn signature(&self) -> String {
+    fn signature(&self) -> PreviewSignature {
         match self {
-            Self::Local { path, .. } => format!("local:{}", path.display()),
-            Self::Archive { archive, path, .. } => format!("archive:{}\0{}", archive.display(), path.display()),
+            Self::Local { path, .. } => PreviewSignature::Local(path.clone()),
+            Self::Archive { archive, path, .. } => PreviewSignature::Archive(archive.clone(), path.clone()),
             Self::Remote { remote, path, .. } => {
-                format!("remote:{}:{}", remote.resource.stable_key(), path.display())
+                PreviewSignature::Remote(remote.resource.stable_key(), path.clone())
             }
         }
     }
@@ -3541,6 +3538,21 @@ impl MediaPreviewController {
         self.enabled = false;
         self.follow_selection = false;
         self.stop_current();
+    }
+
+    fn uses_recycle_target(&self, paths: &[PathBuf]) -> bool {
+        let Some(PreviewSignature::Local(playing)) = &self.current_signature else {
+            return false;
+        };
+        // The F3 player can keep a paused file open independently of the cursor.
+        // Compare whole components, including the case of accented letters on Windows.
+        paths.iter().any(|target| playing.ancestors().any(|p| cloud_folders::same_path(p, target)))
+    }
+
+    fn stop_for_recycle(&mut self, paths: &[PathBuf]) {
+        if self.uses_recycle_target(paths) {
+            self.stop();
+        }
     }
 
     fn stop_current(&mut self) {
@@ -4273,6 +4285,7 @@ fn media_preview_worker(
                         runtime.shutdown();
                     }
                 }
+                audio_summary::shutdown();
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -4613,10 +4626,14 @@ impl AppState {
         append_panel_command(edit_menu, &panel_commands::CLEAR_PANEL_FILTER, shortcuts);
         append_panel_command(edit_menu, &panel_commands::PREVIOUS_SAME_EXTENSION, shortcuts);
         append_panel_command(edit_menu, &panel_commands::NEXT_SAME_EXTENSION, shortcuts);
+        append_panel_command(edit_menu, &panel_commands::PREVIOUS_MARKED, shortcuts);
+        append_panel_command(edit_menu, &panel_commands::NEXT_MARKED, shortcuts);
 
         append_panel_command(mark_menu, &panel_commands::MARK_ALL, shortcuts);
         append_panel_command(mark_menu, &panel_commands::EXTEND_SELECTION_UP, shortcuts);
         append_panel_command(mark_menu, &panel_commands::EXTEND_SELECTION_DOWN, shortcuts);
+        append_panel_command(mark_menu, &panel_commands::EXTEND_TO_FIRST, shortcuts);
+        append_panel_command(mark_menu, &panel_commands::EXTEND_TO_LAST, shortcuts);
         AppendMenuW(
             mark_menu,
             MF_STRING,
@@ -4808,7 +4825,7 @@ impl AppState {
         self.create_filter_controls(1)?;
         self.panels[1].label_hwnd = create_static(self.hwnd, IDC_RIGHT_LABEL)?;
         self.panels[1].list_hwnd = create_listbox(self.hwnd, IDC_RIGHT_LIST)?;
-        self.status_hwnd = create_static(self.hwnd, IDC_STATUS)?;
+        self.status_hwnd = create_status_bar(self.hwnd)?;
 
         for panel_index in 0..2 {
             SendMessageW(
@@ -4885,7 +4902,9 @@ impl AppState {
     fn update_status_control(&self) {
         if !self.status_hwnd.is_null() {
             unsafe {
-                SetWindowTextW(self.status_hwnd, wide(&self.status_line).as_ptr());
+                use windows_sys::Win32::UI::Controls::SB_SETTEXTW;
+                SendMessageW(self.status_hwnd, SB_SETTEXTW, 0, wide(&self.status_line).as_ptr() as LPARAM);
+                self.update_detail_title(false);
             }
         }
     }
@@ -4949,7 +4968,8 @@ impl AppState {
 
     fn announce_selection(&mut self) {
         let message = self.panels[self.active_panel].selection_announcement(self.view_options);
-        self.notify(message);
+        self.set_status(self.navigation_status(&message));
+        self.nvda.speak(&message);
         unsafe {
             self.update_media_preview_for_focus();
         }
@@ -4962,7 +4982,7 @@ impl AppState {
         if GetForegroundWindow() == self.hwnd && GetFocus() == panel.list_hwnd {
             // The focused Win32 list reports the new row through its own accessibility events.
             let message = panel.selection_announcement(self.view_options);
-            self.set_status(message);
+            self.set_status(self.navigation_status(&message));
             self.update_media_preview_for_focus();
         } else {
             self.announce_selection();
@@ -5426,6 +5446,7 @@ impl AppState {
     unsafe fn activate_panel(&mut self, panel_index: usize, announce: bool) {
         if self.active_panel != panel_index {
             self.active_panel = panel_index;
+            self.update_detail_title(false);
             if announce {
                 self.announce_panel_for(panel_index);
             }
@@ -5449,7 +5470,7 @@ impl AppState {
         if !matches!(action, PanelAction::FavoriteSlot(_))
             && let Some(reason) = self.unavailable_action_message(panel_index, action)
         {
-            if !matches!(action, PanelAction::ExtendSelection(_)) {
+            if !matches!(action, PanelAction::ExtendSelection(_) | PanelAction::ExtendToEdge(_)) {
                 self.notify(reason);
             }
             return;
@@ -5460,6 +5481,7 @@ impl AppState {
             PanelAction::Up => self.go_up(panel_index),
             PanelAction::ToggleMark => self.toggle_mark(panel_index),
             PanelAction::ExtendSelection(forward) => self.extend_panel_selection(panel_index, forward),
+            PanelAction::ExtendToEdge(last) => self.extend_panel_range(panel_index, last, true),
             PanelAction::ClipboardCopy => self.copy_selection_to_clipboard(panel_index, false),
             PanelAction::ClipboardCut => self.copy_selection_to_clipboard(panel_index, true),
             PanelAction::ClipboardPaste => self.paste_clipboard_into_panel(panel_index, false),
@@ -5488,6 +5510,17 @@ impl AppState {
                 self.select_visible_row(panel_index, panel.filter.len(panel.entries.len()).saturating_sub(1));
             }
             PanelAction::SelectPage(forward) => self.select_visible_page(panel_index, forward),
+            PanelAction::JumpMarked(forward) => {
+                if let Some(index) = self.panels[panel_index].adjacent_marked(forward) {
+                    self.select_index(panel_index, index, true);
+                } else {
+                    self.notify(if forward {
+                        "Dalej nie ma zaznaczonych pozycji."
+                    } else {
+                        "Wcześniej nie ma zaznaczonych pozycji."
+                    });
+                }
+            }
             PanelAction::PreviousSameExtension | PanelAction::NextSameExtension => {
                 let forward = action == PanelAction::NextSameExtension;
                 if let Some(index) = self.panels[panel_index].file_with_same_extension(forward) {
@@ -6071,7 +6104,7 @@ impl AppState {
         match source {
             Some(source) => {
                 let signature = source.signature();
-                if preview.current_signature.as_deref() == Some(signature.as_str()) {
+                if preview.current_signature.as_ref() == Some(&signature) {
                     return;
                 }
                 preview.play(source);
@@ -6350,6 +6383,10 @@ impl AppState {
     }
 
     unsafe fn extend_panel_selection(&mut self, panel_index: usize, forward: bool) {
+        self.extend_panel_range(panel_index, forward, false);
+    }
+
+    unsafe fn extend_panel_range(&mut self, panel_index: usize, forward: bool, edge: bool) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             LB_DELETESTRING, LB_GETTOPINDEX, LB_INSERTSTRING,
         };
@@ -6357,22 +6394,36 @@ impl AppState {
         let Some((row, next)) = panel.adjacent_selection_row(forward) else { return; };
         let entries = &panel.entries;
         let entry_at = |row| panel.filter.entry_index(row, entries.len()).and_then(|index| entries.get(index));
-        let changed = range_selection::extend(&mut panel.range_selection, &mut panel.marked, row, next, |row| {
+        let entry_count = entries.len();
+        let next = if !edge { next } else if forward { panel.filter.len(entry_count) - 1 } else { 0 };
+        let changed = range_selection::extend_to(&mut panel.range_selection, &mut panel.marked, row, next, |row| {
             entry_at(row).filter(|entry| entry.is_markable()).and_then(|entry| entry.mark_key().map(PathBuf::as_path))
         });
         let top = SendMessageW(panel.list_hwnd, LB_GETTOPINDEX, 0, 0);
-        for row in changed.into_iter().flatten() {
-            if let Some(entry) = entry_at(row) {
-                let marked = entry.mark_key().is_some_and(|path| panel.marked.contains(path));
-                let label = wide(&entry.visual_label(marked, self.view_options, panel.result_folder(entry, self.view_options)));
-                SendMessageW(panel.list_hwnd, LB_DELETESTRING, row, 0);
-                SendMessageW(panel.list_hwnd, LB_INSERTSTRING, row, label.as_ptr() as LPARAM);
+        if changed.len() > 32 {
+            SendMessageW(panel.list_hwnd, LB_RESETCONTENT, 0, 0);
+            self.append_entries_to_panel(panel_index, 0);
+        } else {
+            for row in changed {
+                if let Some(entry) = entry_at(row) {
+                    let marked = entry.mark_key().is_some_and(|path| panel.marked.contains(path));
+                    let label = wide(&entry.visual_label(marked, self.view_options, panel.result_folder(entry, self.view_options)));
+                    SendMessageW(panel.list_hwnd, LB_DELETESTRING, row, 0);
+                    SendMessageW(panel.list_hwnd, LB_INSERTSTRING, row, label.as_ptr() as LPARAM);
+                }
             }
         }
+        let panel = &mut self.panels[panel_index];
         SendMessageW(panel.list_hwnd, LB_SETTOPINDEX, top as usize, 0);
         SendMessageW(panel.list_hwnd, LB_SETCURSEL, next, 0);
-        panel.selected = panel.filter.entry_index(next, entries.len()).unwrap_or(panel.selected);
+        panel.selected = panel.filter.entry_index(next, entry_count).unwrap_or(panel.selected);
         self.announce_navigation_selection(panel_index);
+        if edge {
+            let count = self.panels[panel_index].visible_entries()
+                .filter(|entry| entry.mark_key().is_some_and(|key| self.panels[panel_index].marked.contains(key)))
+                .count();
+            self.notify_non_interrupting(format!("Zaznaczono. {}", pluralized_elements(count)));
+        }
     }
 
     unsafe fn mark_all(&mut self, panel_index: usize) {
@@ -6620,7 +6671,13 @@ impl AppState {
         if self.panels[panel].is_search_active() {
             let mut labels = paths.iter().take(3).map(|p| p.display().to_string()).collect::<Vec<_>>();
             if paths.len() > 3 { labels.push(format!("pozostałe: {}", paths.len() - 3)); }
-            labels.join("; ")
+            if paths.len() > 1 {
+                format!("{}, {}", pluralized_elements(paths.len()), labels.join(", "))
+            } else {
+                labels.join(", ")
+            }
+        } else if (2..=3).contains(&paths.len()) {
+            format!("{}, {}", pluralized_elements(paths.len()), confirmation_items(paths))
         } else {
             summarize_targets(paths)
         }
@@ -6673,6 +6730,7 @@ impl AppState {
 
         match clipboard_files::publish(self.hwnd, paths, system_operation, expected_sequence) {
             Ok(Some(sequence)) => {
+                let count = targets.len();
                 let (staging_dir, paths_for_clipboard) = match staging {
                     Some(staging) => {
                         let (directory, paths) = staging.keep();
@@ -6695,6 +6753,9 @@ impl AppState {
                 });
                 if remote_cut {
                     self.notify("Wycięto do schowka. Poza Amiga FM pliki zostaną wklejone jako kopie");
+                } else {
+                    let verb = if cut_mode { "Wycięto" } else { "Skopiowano" };
+                    self.notify_non_interrupting(format!("{verb} do schowka. {}", pluralized_elements(count)));
                 }
             }
             Ok(None) => {
@@ -6759,6 +6820,17 @@ impl AppState {
             moving,
             false,
         );
+        if !committed.is_empty() {
+            let done = committed.len();
+            let total = clipboard.entries.len();
+            let verb = if moving { "Przeniesiono" } else { "Wklejono" };
+            let count = if done == total {
+                pluralized_elements(done)
+            } else {
+                format!("{done} z {total}")
+            };
+            self.notify_non_interrupting(format!("{verb} {count}."));
+        }
         if !moving {
             return HashSet::new();
         }
@@ -7125,6 +7197,9 @@ impl AppState {
                         conflict_receiver,
                     );
                     progress.report_saved_counts = true;
+                    // Request real cloud attributes on this worker only. This
+                    // also keeps the origin, conflict and final snapshot consistent.
+                    let _cloud_metadata = transfer_io::cloud_move::visible_metadata();
 
                     for (target, summary, source_needs_fallback) in &progress_targets {
                         if progress.is_canceled() {
@@ -7162,6 +7237,8 @@ impl AppState {
                             progress_source_remote.as_ref()
                         };
                         progress.replacement_requires_bin = false;
+                        let local = source_remote.is_none() && destination_remote.is_none();
+                        progress.local_transfer_source = local.then(|| target.clone());
                         let previous_numbered_copies = progress.numbered_copies.len();
                         let result = (|| -> io::Result<OperationResult> {
                             let verification_remote = source_fallback.or(source_remote);
@@ -7259,6 +7336,14 @@ impl AppState {
                             }
                             Ok(result)
                         })();
+                        let result = if local {
+                            result.map_err(|error| {
+                                let reason = if transfer_io::cloud_move::is_busy(&error) {
+                                    "Plik jest używany. Zamknij jego podgląd lub poczekaj na zakończenie synchronizacji.".to_owned()
+                                } else { error.to_string() };
+                                io::Error::new(error.kind(), format!("{}. {reason}", display_name(target)))
+                            })
+                        } else { result };
                         if result.is_err() && progress.replacement_requires_bin {
                             progress_failed_replacement.store(true, Ordering::Relaxed);
                         }
@@ -7540,6 +7625,10 @@ impl AppState {
         }
         if finished {
             self.remember_transfer_directory(&destination_dir, destination_remote.as_ref());
+            if show_prompt && targets.len() > 1 && committed.len() == targets.len() {
+                let verb = if move_mode { "Przeniesiono" } else { "Skopiowano" };
+                self.notify_non_interrupting(format!("{verb}. {}", pluralized_elements(committed.len())));
+            }
         }
         committed
     }
@@ -9834,23 +9923,26 @@ impl AppState {
                 return;
             }
         };
-        let accepted = !self.view_options.confirm_recycle || show_operation_prompt(
-            self.hwnd,
-            "Przenieś do Kosza Windows",
-            vec![
+        if self.view_options.confirm_recycle {
+            let mut lines = vec![
                 "Operacja: przenoszenie do Kosza Windows".to_string(),
                 format!("Elementy: {}", self.operation_selection(panel_index, &paths)),
                 format!("Liczba pozycji: {}", paths.len()),
-            ],
-            Some(&self.nvda),
-        );
-        if !accepted {
-            self.notify("anulowano");
-            return;
+            ];
+            if self.media_preview.as_ref().is_some_and(|p| p.uses_recycle_target(&paths)) {
+                lines.push("Po potwierdzeniu podgląd wybranego nagrania zostanie zamknięty.".to_owned());
+            }
+            if !show_operation_prompt(self.hwnd, "Przenieś do Kosza Windows", lines, Some(&self.nvda)) {
+                self.notify("anulowano");
+                return;
+            }
         }
         if !recycle_bin::available(&paths) {
             self.notify("Kosz Windows jest niedostępny dla tego wyboru");
             return;
+        }
+        if let Some(preview) = &mut self.media_preview {
+            preview.stop_for_recycle(&paths);
         }
 
         let mut totals = ItemCounts::default();
@@ -9906,12 +9998,16 @@ impl AppState {
                         }
                         progress.update("Przenoszenie do Kosza Windows.", Some(&path), None);
                         let origin = file_undo::Origin::capture(&path, counts);
-                        let recycled_path = recycle.recycle_with_path(&path).map_err(|error| {
-                            io::Error::other(format!(
+                        let recycled_path = match recycle.recycle_selected(&path, origin.as_ref(), &progress.cancel_flag) {
+                            Ok(moved) => moved,
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted && progress.is_canceled() => {
+                                return Ok(OperationResult::Canceled);
+                            }
+                            Err(error) => return Err(io::Error::other(format!(
                                 "Nie udało się przenieść {} do Kosza Windows. {error}",
                                 display_name(&path)
-                            ))
-                        })?;
+                            ))),
+                        };
                         let undo = origin.and_then(|origin| origin.recycled(recycled_path?));
                         progress.add_counts(counts, "Pozycja w Koszu Windows.", Some(&path), None);
                         recycled
@@ -9955,6 +10051,9 @@ impl AppState {
             }
         }
         match outcome {
+            Ok(WorkerOutcome::Success) if completed_count > 1 => {
+                self.notify_non_interrupting(format!("Przeniesiono do Kosza Windows. {}", pluralized_elements(completed_count)));
+            }
             Ok(WorkerOutcome::Success) => self.notify_extra_action("Przeniesiono do Kosza Windows"),
             Ok(WorkerOutcome::Canceled) if completed_count > 0 => {
                 self.notify_non_interrupting("Anulowano. Część pozycji przeniesiono do Kosza Windows");
@@ -10090,6 +10189,8 @@ impl AppState {
             Some(Ok(true)) => {
                 if let Err(error) = targets.iter().try_for_each(|target| validate_path_removed(target)) {
                     self.report_error(error);
+                } else if targets.len() > 1 && deleted.removed.len() == targets.len() {
+                    self.notify_non_interrupting(format!("Usunięto trwale. {}", pluralized_elements(deleted.removed.len())));
                 } else {
                     self.notify_extra_action("Usunięto trwale");
                 }
@@ -10812,8 +10913,9 @@ unsafe fn handle_main_panel_shortcut(
         return true;
     }
     let repeatable = matches!(action, PanelAction::SelectFirst | PanelAction::SelectLast | PanelAction::SelectPage(_)
-        | PanelAction::ExtendSelection(_)
-        | PanelAction::PreviousSameExtension | PanelAction::NextSameExtension | PanelAction::SwitchPanel);
+        | PanelAction::ExtendSelection(_) | PanelAction::ExtendToEdge(_)
+        | PanelAction::PreviousSameExtension | PanelAction::NextSameExtension | PanelAction::JumpMarked(_)
+        | PanelAction::SwitchPanel);
     if repeatable || message.lParam & (1 << 30) == 0 {
         app.handle_panel_action(panel_index, action);
     }
@@ -13594,7 +13696,24 @@ unsafe extern "system" fn progress_dialog_proc(
                             SetFocus(state.action_hwnd);
                         }
                     }
-                    ProgressEvent::Conflict { destination, can_keep_both, backup } => {
+                    ProgressEvent::FileProblem { message, answer } => {
+                        let hidden = state.options.defer_open && IsWindowVisible(hwnd) == 0;
+                        if hidden { KillTimer(hwnd, PROGRESS_SHOW_TIMER); }
+                        let nvda = app_state_mut(state.owner).map(|app| &app.nvda);
+                        let skip = show_choice_prompt(hwnd, "Nie udało się przenieść pliku",
+                            vec![message, "Pominięty plik pozostanie w źródle. Możesz kontynuować z pozostałymi plikami.".into()],
+                            vec![
+                                DialogButton { id: ID_DIALOG_SKIP, label: "&Pomiń plik i kontynuuj", is_default: true },
+                                DialogButton { id: ID_DIALOG_CANCEL, label: "P&rzerwij operację", is_default: false },
+                            ], nvda) == ID_DIALOG_SKIP;
+                        let _ = answer.send(skip);
+                        if !hidden { SetFocus(state.action_hwnd); }
+                        else if skip && SetTimer(hwnd, PROGRESS_SHOW_TIMER, PROGRESS_OPEN_DELAY_MS, None) == 0 {
+                            ShowWindow(hwnd, SW_SHOW);
+                            SetFocus(state.action_hwnd);
+                        }
+                    }
+                    ProgressEvent::Conflict { destination, can_keep_both, backup, details } => {
                         if let Some(choice) = state.conflict_policy.and_then(|policy| policy.for_conflict(can_keep_both, backup)) {
                             let _ = state.conflict_response_sender.send(choice);
                             continue;
@@ -13604,7 +13723,7 @@ unsafe extern "system" fn progress_dialog_proc(
                             KillTimer(hwnd, PROGRESS_SHOW_TIMER);
                         }
                         let nvda = app_state_mut(state.owner).map(|app| &app.nvda);
-                        let (choice, apply_to_all) = choose_transfer_conflict(hwnd, &destination, can_keep_both, backup, nvda);
+                        let (choice, apply_to_all) = choose_transfer_conflict(hwnd, &destination, can_keep_both, backup, details, nvda);
                         if apply_to_all {
                             state.conflict_policy = Some(ConflictPolicy { choice, backup });
                         }
@@ -14992,6 +15111,8 @@ impl ConflictPolicy {
     fn for_conflict(self, can_keep_both: bool, backup: ConflictBackup) -> Option<ConflictChoice> {
         match self.choice {
             ConflictChoice::KeepBoth if can_keep_both => Some(self.choice),
+            ConflictChoice::Replace if backup != self.backup
+                && (backup == ConflictBackup::Cloud || self.backup == ConflictBackup::Cloud) => None,
             ConflictChoice::Replace if backup >= self.backup => Some(self.choice),
             ConflictChoice::Skip => Some(self.choice),
             _ => None,
@@ -15004,9 +15125,12 @@ unsafe fn choose_transfer_conflict(
     destination: &Path,
     can_keep_both: bool,
     backup: ConflictBackup,
+    details: Vec<String>,
     nvda: Option<&NvdaController>,
 ) -> (ConflictChoice, bool) {
-    let mut lines = vec!["Element docelowy już istnieje.".to_owned(), destination.display().to_string()];
+    let mut lines = vec![format!("Już istnieje plik lub folder {}.", display_name(destination))];
+    lines.extend(details);
+    lines.push(destination.display().to_string());
     if let Some(description) = backup.description() {
         lines.push(description.to_owned());
     }
@@ -15081,6 +15205,10 @@ mod conflict_policy_tests {
         let replace = ConflictPolicy { choice: ConflictChoice::Replace, backup: ConflictBackup::Recycled };
         assert!(replace.for_conflict(false, ConflictBackup::Undoable) == Some(ConflictChoice::Replace));
         assert!(replace.for_conflict(true, ConflictBackup::None).is_none());
+        assert!(replace.for_conflict(true, ConflictBackup::Cloud).is_none());
+        let cloud = ConflictPolicy { choice: ConflictChoice::Replace, backup: ConflictBackup::Cloud };
+        assert!(cloud.for_conflict(true, ConflictBackup::Undoable).is_none());
+        assert!(cloud.for_conflict(true, ConflictBackup::Cloud) == Some(ConflictChoice::Replace));
     }
 }
 
@@ -15143,6 +15271,8 @@ impl ProgressReporter {
             destination: None,
             numbered_copies: Vec::new(),
             remote_staging_paths: Vec::new(),
+            retained_versions: Vec::new(),
+            local_transfer_source: None,
             partial_move_destination: None,
             replacement_requires_bin: false,
             conflict_response_receiver,
@@ -15219,7 +15349,11 @@ impl ProgressReporter {
     }
 
     fn request_conflict(&mut self, destination: &Path, can_keep_both: bool, backup: ConflictBackup) -> io::Result<ConflictChoice> {
+        let details = if self.local_transfer_source.is_some() {
+            transfer_io::cloud_move::details(self.local_transfer_source.as_deref(), destination)
+        } else { Vec::new() };
         let _ = self.sender.send(ProgressEvent::Conflict {
+            details,
             destination: destination.to_path_buf(),
             can_keep_both,
             backup,
@@ -15284,6 +15418,11 @@ impl ProgressReporter {
             copies => announce(&format!("Liczba pozycji zapisanych pod nową nazwą: {}", copies.len())),
         }
         lines.extend(self.numbered_copies.iter().map(|path| format!("Zapisano jako: {}", display_name(path))));
+        for path in &self.retained_versions {
+            let warning = format!("Poprzednia wersja pozostała w pliku {}", path.display());
+            announce(&warning);
+            lines.push(warning);
+        }
         if !self.remote_staging_paths.is_empty() {
             announce("Wynik zawiera ścieżki robocze, które mogą nadal istnieć na serwerze");
             lines.extend(self.remote_staging_paths.iter().map(|path| format!("Możliwa pozostałość na serwerze: {path}")));
@@ -15625,6 +15764,16 @@ where
             }
         },
     )
+}
+
+unsafe fn create_status_bar(parent: HWND) -> Result<HWND,String> {
+    use windows_sys::Win32::UI::Controls::{InitCommonControlsEx, INITCOMMONCONTROLSEX, ICC_BAR_CLASSES, CCS_NORESIZE, CCS_NOPARENTALIGN};
+    let controls=INITCOMMONCONTROLSEX{dwSize:std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,dwICC:ICC_BAR_CLASSES};
+    if InitCommonControlsEx(&controls)==0 { return Err(last_error_message("Nie można przygotować paska stanu")); }
+    let bar=CreateWindowExW(0, wide("msctls_statusbar32").as_ptr(), null(),
+        WS_CHILD | WS_VISIBLE | CCS_NORESIZE as u32 | CCS_NOPARENTALIGN as u32, 0,0,0,0,parent,
+        IDC_STATUS as HMENU, GetModuleHandleW(null()), null_mut());
+    if bar.is_null(){Err(last_error_message("Nie można utworzyć paska stanu"))}else{Ok(bar)}
 }
 
 unsafe fn create_static(parent: HWND, id: i32) -> Result<HWND, String> {
@@ -21722,6 +21871,18 @@ fn walk_filesystem_entries(
     recursive: bool,
     show_hidden: bool,
     cancel: &AtomicBool,
+    entry: impl FnMut(PathBuf, fs::Metadata) -> bool,
+    skipped: impl FnMut(&Path, &io::Error),
+) -> io::Result<()> {
+    walk_entries_skipping(root, recursive, show_hidden, cancel, 0, entry, skipped)
+}
+
+fn walk_entries_skipping(
+    root: &Path,
+    recursive: bool,
+    show_hidden: bool,
+    cancel: &AtomicBool,
+    exclude_dir_attributes: u32,
     mut entry: impl FnMut(PathBuf, fs::Metadata) -> bool,
     mut skipped: impl FnMut(&Path, &io::Error),
 ) -> io::Result<()> {
@@ -21764,7 +21925,7 @@ fn walk_filesystem_entries(
             }
             let path = item.path();
             if recursive && metadata.is_dir() {
-                if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                if attributes & (FILE_ATTRIBUTE_REPARSE_POINT | exclude_dir_attributes) == 0 {
                     pending.push_back(path.clone());
                 } else {
                     skipped(&path, &io::Error::new(io::ErrorKind::Unsupported, "powiązany folder"));
@@ -22001,6 +22162,13 @@ unsafe fn move_item(
                 Some(destination),
             );
         return Ok(OperationResult::Done);
+    }
+    match transfer_io::cloud_move::move_if_cloud(source, destination, summary, progress) {
+        Ok(Some(done)) => return Ok(done),
+        Ok(None) => {}
+        Err(e) if progress.is_canceled() && e.kind() == io::ErrorKind::Interrupted =>
+            return Ok(OperationResult::Canceled),
+        Err(e) => return Err(e),
     }
     progress.update("Sprawdzanie stanu źródła przed przeniesieniem.", Some(source), Some(destination));
     let before = transfer_io::MoveSourceSnapshot::capture(None, source)?;

@@ -105,6 +105,7 @@ pub(super) fn editable(action: PanelAction) -> bool {
             | PanelAction::SwitchPanel
             | PanelAction::ToggleMark
             | PanelAction::ExtendSelection(_)
+            | PanelAction::ExtendToEdge(_)
             | PanelAction::SelectFirst
             | PanelAction::SelectLast
             | PanelAction::SelectPage(_)

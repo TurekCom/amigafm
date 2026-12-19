@@ -25,6 +25,8 @@ use file_apps::ExtensionGroups;
 use indexed_recent::ExcludedFolders;
 use progress_io::ProgressSpeech;
 use shortcut_bindings::{Bindings, KeyChord};
+#[path = "reading_page.rs"]
+mod reading_page;
 
 const CLASS: &str = "AmigaFmPreferences";
 const SEARCH: u16 = 3801;
@@ -46,16 +48,17 @@ const ACCESSIBILITY_PAGE: u8 = 3;
 const AUDIO_PAGE: u8 = 4;
 const FILE_OPERATIONS_PAGE: u8 = 5;
 const HISTORY_PAGE: u8 = 6;
-const PAGES: [&str; 7] = ["Ogólne", "Skróty klawiszowe", "Aplikacje według rozszerzenia", "Dostępność", "Audio", "Operacje plikowe", "Historia plików"];
+const READING_PAGE: u8 = 7;
+const PAGES: [&str; 8] = ["Ogólne", "Skróty klawiszowe", "Aplikacje według rozszerzenia", "Dostępność", "Audio", "Operacje plikowe", "Historia plików", "Odczyt"];
 const EXTENSIONS_LABEL: &str = "Rozszerzenia we wspólnych listach";
 const EXTENSIONS_HINT: &str = "Wpisz jedną grupę w każdym wierszu, np. .md, .markdown, .txt. Pierwsze rozszerzenie wskazuje listę aplikacji i przypisania dla całej grupy. Puste pole pozostawia osobną listę dla każdego rozszerzenia.";
 const EXCLUSIONS_LABEL: &str = "Wykluczone foldery";
 const EXCLUSIONS_HINT: &str = "Wpisz jedną pełną ścieżkę w każdym wierszu. Foldery i ich podfoldery będą pomijane w nowych i zmienionych plikach z indeksu Windows i chmur.";
 
 const GENERAL_OPTION_COUNT: usize = 11;
-const AUDIO_OPTIONS_START: usize = 20;
-const FILE_OPTIONS_START: usize = 24;
-const CHECK_OPTIONS: [&str; 27] = [
+const AUDIO_OPTIONS_START: usize = 21;
+const FILE_OPTIONS_START: usize = 25;
+const CHECK_OPTIONS: [&str; 28] = [
     "Podawaj rozmiar pliku",
     "Podawaj typ pliku",
     "Podawaj datę utworzenia",
@@ -75,6 +78,7 @@ const CHECK_OPTIONS: [&str; 27] = [
     "Odczytuj ścieżkę folderu w historii plików i wynikach wyszukiwania",
     "Odczytuj parametry pliku w historii i wynikach wyszukiwania",
     "Odczytuj liczbę elementów po wejściu do folderu lub odświeżeniu listy",
+    "Licz znaki i wyrazy w dokumentach przy odczycie szczegółów folderu",
     "Otwieraj tekst PDF automatycznie po naciśnięciu F3",
     "Rozpoczynaj odtwarzanie po naciśnięciu F3",
     "Zapamiętuj miejsce odtwarzania lokalnych plików",
@@ -130,6 +134,7 @@ impl Draft {
             self.view.announce_collection_folder,
             self.view.announce_collection_details,
             self.view.announce_folder_item_count,
+            self.view.count_folder_text,
             self.view.open_pdf_text_in_preview,
             self.view.audio_autoplay,
             self.view.audio_resume,
@@ -162,6 +167,7 @@ impl Draft {
             announce_collection_folder,
             announce_collection_details,
             announce_folder_item_count,
+            count_folder_text,
             open_pdf_text_in_preview,
             audio_autoplay,
             audio_resume,
@@ -190,6 +196,7 @@ impl Draft {
         self.view.announce_collection_folder = announce_collection_folder;
         self.view.announce_collection_details = announce_collection_details;
         self.view.announce_folder_item_count = announce_folder_item_count;
+        self.view.count_folder_text = count_folder_text;
         self.view.open_pdf_text_in_preview = open_pdf_text_in_preview;
         self.view.audio_autoplay = audio_autoplay;
         self.view.audio_resume = audio_resume;
@@ -219,6 +226,7 @@ struct Dialog<'a> {
     tabs: HWND,
     page: u8,
     checks: [HWND; CHECK_OPTIONS.len()],
+    reading: reading_page::ReadingPage,
     progress_label: HWND,
     progress_combo: HWND,
     progress_before_drop: Option<usize>,
@@ -324,6 +332,7 @@ impl AppState {
                 announce_extra_actions: draft.view.announce_extra_actions,
                 announce_collection_details: draft.view.announce_collection_details,
                 announce_folder_item_count: draft.view.announce_folder_item_count,
+                count_folder_text: draft.view.count_folder_text,
                 open_pdf_text_in_preview: draft.view.open_pdf_text_in_preview,
                 audio_autoplay: draft.view.audio_autoplay,
                 audio_resume: draft.view.audio_resume,
@@ -342,6 +351,7 @@ impl AppState {
             self.settings.excluded_recent_folders = draft.excluded_recent_folders.clone();
             match self.save_settings() {
                 Ok(()) => {
+                    self.update_detail_title(true);
                     if changed_view {
                         if let Err(error) = self.refresh_view_options(reload_local) {
                             self.report_error(error);
@@ -378,6 +388,7 @@ unsafe fn show(
         page,
         tabs: null_mut(),
         checks: [null_mut(); CHECK_OPTIONS.len()],
+        reading: reading_page::ReadingPage::default(),
         progress_label: null_mut(),
         progress_combo: null_mut(),
         progress_before_drop: None,
@@ -427,6 +438,7 @@ unsafe fn show(
     let accessibility: Option<IAccPropServices> =
         CoCreateInstance(&CLSID_AccPropServices, None, CLSCTX_INPROC_SERVER).ok();
     let named_controls = [
+        (windows::Win32::Foundation::HWND(dialog.reading.group), reading_page::GROUP_LABEL),
         (
             windows::Win32::Foundation::HWND(dialog.progress_combo),
             PROGRESS_LABEL,
@@ -453,6 +465,8 @@ unsafe fn show(
     }
     ShowWindow(hwnd, SW_SHOW);
     SetFocus(if page == HISTORY_PAGE { dialog.exclusions } else { dialog.tabs });
+    #[cfg(test)]
+    tests::send_native_step(hwnd);
 
     let mut message: MSG = std::mem::zeroed();
     let saved = loop {
@@ -463,6 +477,11 @@ unsafe fn show(
                 break false;
             }
             _ => {}
+        }
+        #[cfg(test)]
+        if message.hwnd==hwnd && message.message==tests::NATIVE_STEP {
+            tests::native_step(hwnd,&dialog);
+            continue;
         }
         let consumed_key = matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
             && (message.hwnd == hwnd || IsChild(hwnd, message.hwnd) != 0)
@@ -514,7 +533,7 @@ unsafe fn show(
 
 impl Dialog<'_> {
     unsafe fn read_edit_settings(&mut self) -> bool {
-        self.draft.update_checks(self.checks.map(|hwnd| SendMessageW(hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED as isize));
+        self.read_checks();
         let groups = match ExtensionGroups::from_text(&read_window_text(self.extension_groups)) {
             Ok(groups) => groups,
             Err(error) => {
@@ -597,6 +616,11 @@ impl Dialog<'_> {
             self.set_status(&format!("{label}. Enter zatwierdza, Escape anuluje."));
             return true;
         }
+        let mut reading_modifiers = modifiers;
+        if message.message == WM_SYSKEYDOWN && message.lParam & (1 << 29) != 0 {
+            reading_modifiers.alt = true;
+        }
+        if self.reading_key(focused,key,reading_modifiers) { return true; }
         if focused == self.progress_combo
             && modifiers == Modifiers::NONE
             && matches!(key, VK_ESCAPE | VK_RETURN)
@@ -645,6 +669,7 @@ impl Dialog<'_> {
                     AUDIO_PAGE => order.extend_from_slice(&self.checks[AUDIO_OPTIONS_START..FILE_OPTIONS_START]),
                     FILE_OPERATIONS_PAGE => order.extend_from_slice(&self.checks[FILE_OPTIONS_START..]),
                     HISTORY_PAGE => order.push(self.exclusions),
+                    READING_PAGE => self.reading.tab_order(&mut order),
                     _ => {}
                 }
                 order.extend([self.save, self.cancel]);
@@ -659,6 +684,7 @@ impl Dialog<'_> {
                 SetFocus(self.list);
             }
             VK_RETURN if focused == self.extension_groups || focused == self.exclusions => return false,
+            VK_RETURN if focused == self.reading.group => return false,
             VK_RETURN if focused != self.tabs && focused != self.search && focused != self.list => {
                 SendMessageW(focused, BM_CLICK, 0, 0);
             }
@@ -825,7 +851,9 @@ impl Dialog<'_> {
         self.nvda.speak_non_interrupting(PAGES[usize::from(self.page)]);
     }
 
-    unsafe fn show_page(&self) {
+    unsafe fn show_page(&mut self) {
+        self.read_checks();
+        self.reading.render(self.draft.view,self.page==READING_PAGE);
         let visibility = |page| if self.page == page { SW_SHOW } else { SW_HIDE };
         for &control in self.checks[..GENERAL_OPTION_COUNT].iter().chain([&self.progress_label, &self.progress_combo]) {
             ShowWindow(control, visibility(GENERAL_PAGE));
@@ -900,6 +928,10 @@ unsafe extern "system" fn window_proc(
                 dialog.event = CANCEL;
                 return 0;
             }
+            reading_page::RESTORE_GROUP => {
+                dialog.restore_reading_group(wparam);
+                return 0;
+            }
             WM_RESTORE_PROGRESS_SELECTION => {
                 SendMessageW(dialog.progress_combo, CB_SETCURSEL, wparam, 0);
                 return 0;
@@ -917,6 +949,7 @@ unsafe extern "system" fn window_proc(
             WM_COMMAND => {
                 let id = loword(wparam as u32);
                 let code = hiword(wparam as u32);
+                if dialog.reading_event(hwnd,id,code){return 0;}
                 match (id, code) {
                     (PROGRESS, code) if code == CBN_DROPDOWN as u16 => {
                         let selected = SendMessageW(dialog.progress_combo, CB_GETCURSEL, 0, 0);
@@ -1022,6 +1055,7 @@ unsafe fn create_controls(hwnd: HWND, dialog: &mut Dialog<'_>) -> bool {
         }
     }
     SendMessageW(dialog.tabs, TCM_SETCURSEL, usize::from(dialog.page), 0);
+    if !dialog.reading.create(&control){return false;}
     for (index, label) in CHECK_OPTIONS.iter().enumerate() {
         let row = match index {
             FILE_OPTIONS_START.. => index - FILE_OPTIONS_START,
@@ -1181,6 +1215,247 @@ unsafe fn create_controls(hwnd: HWND, dialog: &mut Dialog<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static STEPS: std::cell::Cell<Option<(usize,bool,bool)>> = const {std::cell::Cell::new(None)};
+    }
+
+    pub(super) const NATIVE_STEP:u32=WM_APP+88;
+    pub(super) unsafe fn send_native_step(window: HWND) {
+        if STEPS.get().is_some() { PostMessageW(window,NATIVE_STEP,0,0); }
+    }
+
+    pub(super) unsafe fn native_step(window:HWND, dialog: &Dialog<'_>) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYUP;
+        let Some((step,save,initial))=STEPS.get() else { return; };
+        let group = dialog.reading.group;
+        let selected = || SendMessageW(group, CB_GETCURSEL, 0, 0);
+        let focus=GetFocus();
+        let press = |key:u16| {
+            assert_ne!(IsChild(window,focus),0);
+            PostMessageW(focus, WM_KEYDOWN, key as usize, 0);
+            PostMessageW(focus, WM_KEYUP, key as usize, 0);
+        };
+        let checked = || SendMessageW(focus, BM_GETCHECK, 0, 0)==BST_CHECKED as isize;
+        eprintln!("Krok {step}, zapis {save}, fokus {}",read_window_text(focus));
+        match step {
+            0 => {
+                assert_eq!(focus, dialog.tabs);
+                assert_eq!(SendMessageW(focus, TCM_GETCURSEL, 0, 0),READING_PAGE as isize);
+                press(VK_TAB);
+            }
+            1 => {
+                assert_eq!(focus,group);
+                assert_eq!(selected(),0);
+                assert_eq!(read_window_text(group),"Szczegóły pliku na żądanie");
+                press(VK_RETURN);
+            }
+            2 => {
+                assert_ne!(SendMessageW(group,CB_GETDROPPEDSTATE,0,0),0);
+                press(VK_DOWN);
+            }
+            3 => press(VK_ESCAPE),
+            4 => {
+                assert_eq!(SendMessageW(group,CB_GETDROPPEDSTATE,0,0),0);
+                assert_eq!(selected(),0);
+                press(VK_DOWN);
+            }
+            5 => {
+                assert_eq!(selected(),1);
+                assert_eq!(read_window_text(group),"Szczegóły folderu na żądanie");
+                press(VK_TAB);
+            }
+            6..=9 => {
+                assert!(read_window_text(focus).ends_with(&format!("{} z 8",step-5)));
+                press(VK_TAB);
+            }
+            10 => {
+                assert_eq!(read_window_text(focus),"Liczba dokumentów z policzonym tekstem, 5 z 8");
+                press(VK_TAB);
+            }
+            11 => {
+                assert_eq!(read_window_text(focus),"Liczba znaków ze spacjami, 6 z 8");
+                PostMessageW(focus, WM_SYSKEYDOWN, 38, 1<<29);
+            }
+            12 => {
+                assert_eq!(read_window_text(focus),"Liczba znaków ze spacjami, 5 z 8");
+                PostMessageW(focus, WM_SYSKEYDOWN, VK_DOWN as usize, 1<<29);
+            }
+            13 => {
+                assert_eq!(read_window_text(focus),"Liczba znaków ze spacjami, 6 z 8");
+                press(VK_TAB);
+            }
+            14 => {
+                assert_eq!(read_window_text(focus),"Liczba wyrazów, 7 z 8");
+                assert_eq!(checked(),initial);
+                press(32);
+            }
+            15 => {
+                assert_ne!(checked(),initial);
+                SetFocus(group);
+            }
+            16 => { assert_eq!(focus,group); press(38); }
+            17 => { assert_eq!(selected(),0); press(VK_TAB); }
+            18 => {
+                assert_eq!(read_window_text(focus),if initial {"Czas trwania nagrania, 1 z 10"} else {"Bitrate w kbps, 1 z 10"});
+                if initial {PostMessageW(focus, WM_SYSKEYDOWN, VK_DOWN as usize, 1<<29);}
+                else {press(VK_TAB);}
+            }
+            19 => {
+                assert_eq!(read_window_text(focus),"Czas trwania nagrania, 2 z 10");
+                assert_eq!(checked(),initial);
+                press(32);
+            }
+            20 => { assert_ne!(checked(),initial); }
+            21 => { assert_eq!(checked(), dialog.draft.view.reads(crate::detail_order::Scope::File, crate::detail_order::Field::Duration)); }
+            22 => press(if save {VK_RETURN} else {VK_ESCAPE}),
+            _ => panic!("Okno nie zareagowało na zapis lub anulowanie"),
+        }
+        STEPS.set(Some((step+1, save, initial)));
+        send_native_step(window);
+    }
+
+    #[test]
+    #[ignore = "Otwiera trzy razy okno ustawień na pulpicie testowym, bez zapisu profilu użytkownika"]
+    fn native_reading_page_cancel_save_and_reopen() {
+        let mut draft = Draft {
+            view: ViewOptions::default(), open_favorites: false, auto_update: false,
+            progress_speech: ProgressSpeech::ResultOnly, shortcuts: Bindings::default(),
+            extension_groups: ExtensionGroups::default(), excluded_recent_folders: ExcludedFolders::default(),
+        };
+        unsafe {
+            register().unwrap();
+            let owner = CreateWindowExW(0, wide("STATIC").as_ptr(), wide("Test opcji").as_ptr(),
+                WS_OVERLAPPEDWINDOW, 0, 0, 400, 200, null_mut(), null_mut(), GetModuleHandleW(null()), null_mut());
+            assert!(!owner.is_null());
+            let panel = create_listbox(owner, 101).unwrap();
+            let status = create_status_bar(owner).unwrap();
+            {
+                use windows_sys::Win32::UI::Controls::{SB_SETTEXTW, SB_GETTEXTW};
+                let mut out = [0u16; 64];
+                SendMessageW(status, SB_SETTEXTW, 0, wide("Nagranie, 3:56").as_ptr() as LPARAM);
+                let length = SendMessageW(status, SB_GETTEXTW, 0, out.as_mut_ptr() as LPARAM) as usize & 65535;
+                assert_eq!(String::from_utf16_lossy(&out[..length]), "Nagranie, 3:56");
+            }
+            ShowWindow(owner, SW_SHOW);
+            SetFocus(panel);
+            for (save, expected) in [(false, true), (true, true), (false, false)] {
+                STEPS.set(Some((0, save, expected)));
+                let result = show(owner, &[], &NvdaController::silent(), draft.clone(), READING_PAGE).unwrap();
+                assert_eq!(STEPS.take(), Some((23,save,expected)));
+                assert_eq!(GetFocus(), panel);
+                assert_eq!(result.is_some(), save);
+                if let Some((new, page)) = result {
+                    assert_eq!(page, READING_PAGE);
+                    draft = new;
+                }
+            }
+            assert!(!draft.view.reads(crate::detail_order::Scope::File, crate::detail_order::Field::Duration));
+            assert!(!draft.view.reads(crate::detail_order::Scope::Directory, crate::detail_order::Field::Words));
+            assert!(draft.view.reads(crate::detail_order::Scope::Directory, crate::detail_order::Field::Text));
+            DestroyWindow(owner);
+        }
+    }
+
+
+    #[test]
+    fn folder_text_is_a_persistent_accessibility_option() {
+        let mut draft = Draft {
+            view: serde_json::from_str("{}").unwrap(),
+            open_favorites: false, auto_update: false, progress_speech: ProgressSpeech::ResultOnly,
+            shortcuts: Bindings::default(), extension_groups: ExtensionGroups::default(),
+            excluded_recent_folders: ExcludedFolders::default(),
+        };
+        let at = CHECK_OPTIONS.iter().position(|label| label.starts_with("Licz znaki i wyrazy")).unwrap();
+        assert!((GENERAL_OPTION_COUNT..AUDIO_OPTIONS_START).contains(&at));
+        let mut values = draft.checks();
+        assert!(values[at]);
+        values[at] = false;
+        draft.update_checks(values);
+        assert_eq!(draft.checks(), values);
+        let saved: ViewOptions = serde_json::from_str(&serde_json::to_string(&draft.view).unwrap()).unwrap();
+        assert!(!saved.count_folder_text);
+        assert!(saved == ViewOptions { count_folder_text: false, ..Default::default() });
+    }
+
+    #[test]
+    #[ignore = "Otwiera trzy razy okno ustawień na pulpicie testowym, bez zapisu profilu użytkownika"]
+    fn native_folder_counts_cancel_save_and_reopen() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GUITHREADINFO, GetGUIThreadInfo, GetLastActivePopup, GetWindowThreadProcessId,
+            IsWindowVisible, WM_KEYUP,
+        };
+        use std::{thread, time::Duration};
+        let at = CHECK_OPTIONS.iter().position(|label| label.starts_with("Licz znaki i wyrazy")).unwrap();
+        let mut draft = Draft {
+            view: ViewOptions::default(), open_favorites: false, auto_update: false,
+            progress_speech: ProgressSpeech::ResultOnly, shortcuts: Bindings::default(),
+            extension_groups: ExtensionGroups::default(), excluded_recent_folders: ExcludedFolders::default(),
+        };
+        unsafe {
+            register().unwrap();
+            let owner = CreateWindowExW(0, wide("STATIC").as_ptr(), wide("Test opcji").as_ptr(),
+                WS_OVERLAPPEDWINDOW, 0, 0, 400, 200, null_mut(), null_mut(), GetModuleHandleW(null()), null_mut());
+            assert!(!owner.is_null());
+            let panel = create_listbox(owner, 101).unwrap();
+            ShowWindow(owner, SW_SHOW);
+            SetFocus(panel);
+            for (save, expected) in [(false, true), (true, true), (false, false)] {
+                let root = owner as usize;
+                let keys = thread::spawn(move || {
+                    let wait = || thread::sleep(Duration::from_millis(45));
+                    for _ in 0..100 {
+                        wait();
+                        let h = GetLastActivePopup(root as HWND);
+                        if h.is_null() || h == root as HWND || IsWindowVisible(h) == 0 { continue; }
+                        let focus = || {
+                            let mut info: GUITHREADINFO = std::mem::zeroed();
+                            info.cbSize = std::mem::size_of_val(&info) as u32;
+                            GetGUIThreadInfo(GetWindowThreadProcessId(h, null_mut()), &mut info);
+                            info.hwndFocus
+                        };
+                        let key = |vk: u16| {
+                            let target = focus();
+                            if IsChild(h, target) != 0 {
+                                PostMessageW(target, WM_KEYDOWN, vk as usize, 0);
+                                PostMessageW(target, WM_KEYUP, vk as usize, 0);
+                                wait();
+                            }
+                        };
+                        wait();
+                        let tabs = focus();
+                        let mut valid = !tabs.is_null()
+                            && SendMessageW(tabs, TCM_GETCURSEL, 0, 0) == ACCESSIBILITY_PAGE as isize;
+                        for _ in GENERAL_OPTION_COUNT..=at { key(VK_TAB); }
+                        let checkbox = focus();
+                        valid &= read_window_text(checkbox) == CHECK_OPTIONS[at];
+                        let checked = || SendMessageW(checkbox, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                        valid &= checked() == expected;
+                        key(32);
+                        valid &= checked() != expected;
+                        if save {
+                            for _ in at..AUDIO_OPTIONS_START { key(VK_TAB); }
+                            valid &= read_window_text(focus()) == "&Zapisz";
+                            if valid { key(VK_RETURN); }
+                        }
+                        if IsWindow(h) != 0 { PostMessageW(h, WM_KEYDOWN, VK_ESCAPE as usize, 0); }
+                        return valid;
+                    }
+                    false
+                });
+                let result = show(owner, &[], &NvdaController::silent(), draft.clone(), ACCESSIBILITY_PAGE).unwrap();
+                assert!(keys.join().unwrap());
+                assert_eq!(GetFocus(), panel);
+                assert_eq!(result.is_some(), save);
+                if let Some((new, page)) = result {
+                    assert_eq!(page, ACCESSIBILITY_PAGE);
+                    draft = new;
+                }
+            }
+            assert!(!draft.view.count_folder_text);
+            DestroyWindow(owner);
+        }
+    }
 
     #[test]
     fn shortcut_rows_use_intentional_names_and_status() {

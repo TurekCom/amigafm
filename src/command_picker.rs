@@ -1295,8 +1295,9 @@ impl Picker<'_> {
         let worker_cancel = Arc::clone(&cancelled);
         let (sender, result) = mpsc::channel();
         let handle = hwnd as usize;
+        let options = self.files.as_ref().map(|files| files.options).unwrap_or_default();
         if std::thread::Builder::new().spawn(move || {
-            let details = super::file_details::inspect_list_path(worker_path, Arc::clone(&worker_cancel), manual);
+            let details = super::file_details::inspect_list_path(worker_path, Arc::clone(&worker_cancel), manual, options);
             if !worker_cancel.load(Ordering::Acquire) && sender.send(details).is_ok() {
                 unsafe { PostMessageW(handle as HWND, FILE_DETAILS_READY, 0, 0) };
             }
@@ -1323,7 +1324,7 @@ impl Picker<'_> {
         let key = message.wParam as u16;
         let mods = panel_key_modifiers();
         let command = files.bindings.action_for_key(key, mods);
-        if focus == self.list && key == VK_LEFT && mods == Modifiers::NONE {
+        if focus == self.list && command == Some(PanelAction::FileDetails) {
             self.start_details(hwnd, true);
             return true;
         }
@@ -1372,8 +1373,29 @@ impl Picker<'_> {
         let Some(command) = ResultCommand::ALL.into_iter()
             .find(|command| command.applies_in(self.mode) && Some(command.action()) == action)
         else { return false; };
-        if let ResultCommand::ExtendSelection(forward) = command && !self.result_help {
-            self.extend_result_selection(hwnd, forward);
+        if let ResultCommand::JumpMarked(forward) = command && !self.result_help {
+            let row = SendMessageW(self.list, LB_GETCURSEL, 0, 0) as usize;
+            let next = super::range_selection::nearest_marked(row, self.visible.len(), forward, |i| {
+                self.entries[self.visible[i]].target.file_index()
+                    .and_then(|index| self.result_file_path(index))
+                    .is_some_and(|path| view.marked.contains(path))
+            });
+            if let Some(next) = next {
+                self.range_selection = None;
+                SendMessageW(self.list, LB_SETCURSEL, next, 0);
+                self.update_secondary_button();
+                self.schedule_details(hwnd);
+            } else {
+                self.nvda.speak_non_interrupting(if forward {
+                    "Dalej nie ma zaznaczonych pozycji."
+                } else {
+                    "Wcześniej nie ma zaznaczonych pozycji."
+                });
+            }
+            return true;
+        }
+        if let ResultCommand::ExtendSelection(forward) | ResultCommand::ExtendToEdge(forward) = command && !self.result_help {
+            self.extend_result_selection(hwnd, forward, matches!(command, ResultCommand::ExtendToEdge(_)));
             return true;
         }
         if message.lParam & (1 << 30) != 0 {
@@ -1423,8 +1445,8 @@ impl Picker<'_> {
         SendMessageW(self.list, LB_INSERTSTRING, row, label.as_ptr() as LPARAM);
     }
 
-    unsafe fn extend_result_selection(&mut self, hwnd: HWND, forward: bool) {
-        use super::range_selection::{adjacent_row, extend};
+    unsafe fn extend_result_selection(&mut self, hwnd: HWND, forward: bool, edge: bool) {
+        use super::range_selection::{adjacent_row, extend_to};
 
         let row = SendMessageW(self.list, LB_GETCURSEL, 0, 0) as usize;
         let index_at = |row: usize| self.visible.get(row)
@@ -1432,23 +1454,36 @@ impl Picker<'_> {
         if index_at(row).and_then(|index| self.result_file_path(index)).is_none() {
             return;
         }
-        let next = std::iter::successors(adjacent_row(row, self.visible.len(), forward), |&row| {
+        let mut candidates = std::iter::successors(adjacent_row(row, self.visible.len(), forward), |&row| {
             adjacent_row(row, self.visible.len(), forward)
-        }).find(|&row| index_at(row).and_then(|index| self.result_file_path(index)).is_some());
+        }).filter(|&row| index_at(row).and_then(|index| self.result_file_path(index)).is_some());
+        let next = if edge { candidates.last() } else { candidates.next() };
         let Some(next) = next else { return; };
 
         let changed = if let Some(index) = &mut self.index {
             index.snapshot.extend_selection(&mut self.range_selection, row, next, index_at)
         } else if let (Some(watched), Some(files)) = (&mut self.watched, &self.files) {
-            extend(&mut self.range_selection, &mut watched.view.marked, row, next, |row| {
+            extend_to(&mut self.range_selection, &mut watched.view.marked, row, next, |row| {
                 index_at(row).and_then(|index| files.file(index))
             })
         } else {
             return;
         };
         let top = SendMessageW(self.list, LB_GETTOPINDEX, 0, 0);
-        for row in changed.into_iter().flatten() {
-            self.replace_result_row(row);
+        if changed.len() > 32 {
+            use windows_sys::Win32::UI::WindowsAndMessaging::WM_SETREDRAW;
+            SendMessageW(self.list, WM_SETREDRAW, 0, 0);
+            SendMessageW(self.list, LB_RESETCONTENT, 0, 0);
+            for &index in &self.visible {
+                let label = wide(&self.label(index));
+                SendMessageW(self.list, LB_ADDSTRING, 0, label.as_ptr() as LPARAM);
+            }
+            SendMessageW(self.list, WM_SETREDRAW, 1, 0);
+            windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.list, std::ptr::null(), 1);
+        } else {
+            for row in changed {
+                self.replace_result_row(row);
+            }
         }
         SendMessageW(self.list, LB_SETTOPINDEX, top as usize, 0);
         SendMessageW(self.list, LB_SETCURSEL, next, 0);
@@ -1551,9 +1586,13 @@ impl Picker<'_> {
                         }
                     }
                     if let Some((_, path)) = self.selected_file() && let Some(files) = &self.files {
-                        help.push_str(" Strzałka w lewo odczytuje parametry.");
-                        if super::exe_details::is_executable(path) {
-                            help.push_str(" Dla lokalnego pliku EXE odczytuje także metadane firmy i podpis.");
+                        let details=files.bindings.labels(PanelAction::FileDetails);
+                        if !details.is_empty() {
+                            help.push_str(&format!(" {details} odczytuje szczegóły w kolejności z karty Odczyt."));
+                            if super::exe_details::is_executable(path) && files.options.reads(
+                                super::detail_order::Scope::File, super::detail_order::Field::Signature) {
+                                help.push_str(" Dla lokalnego pliku EXE odczytuje także metadane firmy i podpis.");
+                            }
                         }
                         let folder = files.bindings.labels(PanelAction::ReadContainingFolder);
                         if !folder.is_empty() {
