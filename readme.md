@@ -202,6 +202,7 @@ Systemowe „Otwórz za pomocą” i udostępnianie korzystają z pulpitu, któr
 - `Alt+Shift+0` – wyczyść filtr aktywnego panelu. Escape na liście plików pozostawia filtr.
 - `Ctrl+D` – otwórz listę ulubionych plików i folderów.
 - `Ctrl+Shift+D` – dodaj wskazany plik lub folder do ulubionych. Na pozycji już zapisanej usuń jej wpis i zwolnij przypisaną cyfrę. Na liście `Ctrl+D` ten sam skrót usuwa wpis, podobnie jak `Delete`. Pliki i foldery pozostają na dysku.
+- Ctrl+Shift+0 – otwórz ulubione przypisane do zera w górnym rzędzie klawiatury. Na liście plików skrót działa także wtedy, gdy Windows pomija zwykłe zdarzenie zera. Przytrzymanie klawisza nie powtarza polecenia. W pomocy klawiatury usłyszysz opis.
 - `Ctrl+Shift+1` do `Ctrl+Shift+0`, `Ctrl+Shift+minus` i `Ctrl+Shift+równa się` – przejdź do ulubionego przypisanego do jednego z 12 klawiszy w górnym rzędzie. Przy folderze Amiga podaje jego nazwę i wybiera pierwszą właściwą pozycję. W pustym folderze wybiera „Pusty folder”.
 - `Ctrl+Shift+lewy Alt+cyfra` – przypisz wskazany plik lub folder do cyfry od 0 do 9.
 
@@ -535,3 +536,10 @@ Obsługa archiwów korzysta z zewnętrznego programu 7-Zip dostępnego w systemi
 Wbudowana obsługa partycji korzysta z bibliotek [inodex](https://docs.rs/inodex/0.1.5/inodex/), [ext4-view](https://docs.rs/ext4-view/1.0.0/ext4_view/) i [rust-fs-ext4](https://docs.rs/rust-fs-ext4/0.8.0/fs_ext4/). Informacje licencyjne: `LICENSE-inodex.txt`.
 
 Podgląd multimediów korzysta z biblioteki BASS ładowanej dynamicznie w czasie działania programu. Dla formatów video niedostępnych w BASS może zostać użyty zewnętrzny `ffplay` albo `mpv`.
+
+## Edycja tagów w podglądzie F3
+
+Na zwykłym lokalnym pliku MP3 lub FLAC naciśnij F3, a następnie Ctrl+E. Możesz też wybrać przycisk „Edytuj tagi…” albo tę samą pozycję z palety odtwarzacza. F1 opisuje polecenie, a Ctrl+F1 włącza pomoc skrótów. Przy własnym przypisaniu Ctrl+E do palety lub konwersji użyj przycisku.
+Po otwarciu zaznaczony jest tytuł. Tab przechodzi przez pola Wykonawca i Album oraz przyciski. Delete usuwa zaznaczony tekst. Enter w polu zapisuje, Escape anuluje. Po zapisie usłyszysz „Zapisano tagi.”. Fokus wraca do podglądu F3.
+Przycisk „Usuń wszystkie tagi…” usuwa także pozostałe opisy i okładkę po potwierdzeniu. Domyślna odpowiedź to Nie. Zmiany są trwałe. Program sprawdza zakodowany dźwięk przed zastąpieniem pliku i nie pozostawia kopii zapasowej.
+Jeśli odtwarzacz blokuje zapis, zatrzymaj odtwarzanie przed ponowną edycją. Przy pliku z chmury, archiwum lub udziału sieciowego użyj zwykłej kopii lokalnej. Edycja zmienia plik, z którego mogą też korzystać inne programy. Nazwa pliku pozostaje bez zmian.
