@@ -21731,7 +21731,7 @@ fn walk_filesystem_entries(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let listing = match fs::read_dir(&dir) {
+        let mut listing = match fs::read_dir(&dir) {
             Ok(listing) => listing,
             Err(error) if dir == root => return Err(error),
             Err(error) => {
@@ -21739,10 +21739,11 @@ fn walk_filesystem_entries(
                 continue;
             }
         };
-        for item in listing {
+        loop {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
+            let Some(item) = listing.next() else { break };
             let item = match item {
                 Ok(item) => item,
                 Err(error) => {
@@ -21750,11 +21751,10 @@ fn walk_filesystem_entries(
                     continue;
                 }
             };
-            let path = item.path();
             let metadata = match item.metadata() {
                 Ok(metadata) => metadata,
                 Err(error) => {
-                    skipped(&path, &error);
+                    skipped(&item.path(), &error);
                     continue;
                 }
             };
@@ -21762,6 +21762,7 @@ fn walk_filesystem_entries(
             if !show_hidden && attributes & FILE_ATTRIBUTE_HIDDEN != 0 {
                 continue;
             }
+            let path = item.path();
             if recursive && metadata.is_dir() {
                 if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
                     pending.push_back(path.clone());
@@ -21799,8 +21800,20 @@ fn summarize_path_with_cancel(path: &Path, canceled: &AtomicBool) -> io::Result<
             bytes: 0,
         };
         for child in fs::read_dir(path)? {
-            counts.add(summarize_path_with_cancel(&child?.path(), canceled)?);
+            check_summary_canceled(canceled)?;
+            let child = child?;
+            // Windows supplies size and attributes in the directory listing.
+            // Recheck directories and reparse points before deciding to descend.
+            let info = child.metadata()?;
+            if info.is_file()
+                && info.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT == 0
+            {
+                counts.add(ItemCounts { files: 1, directories: 0, bytes: info.len() });
+            } else {
+                counts.add(summarize_path_with_cancel(&child.path(), canceled)?);
+            }
         }
+        check_summary_canceled(canceled)?;
         return Ok(counts);
     }
     Ok(ItemCounts::default())

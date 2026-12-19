@@ -148,4 +148,79 @@ mod tests {
         assert!(summary.summaries.is_empty());
         assert_eq!(summary.error.unwrap().kind(), io::ErrorKind::Interrupted);
     }
+
+    #[test]
+    fn listing_summary_nested_empty_unicode_and_cancel() {
+        let root = unique_temp_file_path("AmigaFmTests", "listing-summary").unwrap();
+        fs::create_dir(&root).unwrap();
+        let sub = root.join("żółć");
+        fs::create_dir(&sub).unwrap();
+        fs::create_dir(sub.join("empty")).unwrap();
+        fs::write(root.join("zero"), []).unwrap();
+        fs::write(sub.join("a"), b"abc").unwrap();
+        fs::hard_link(sub.join("a"), root.join("second")).unwrap();
+        let counts = summarize_path(&root).unwrap();
+        assert_eq!((counts.files, counts.directories, counts.bytes), (3, 3, 6));
+        let flag = AtomicBool::new(false);
+        let mut seen = 0;
+        walk_filesystem_entries(&root, true, true, &flag, |_, _| {
+            seen += 1;
+            flag.store(true, Ordering::Relaxed);
+            true
+        }, |_, e| panic!("{e}")).unwrap();
+        assert_eq!(seen, 1);
+        assert!(read_filesystem_entries(&root, true, &flag).unwrap().is_empty());
+        assert_eq!(summarize_path(&root.join("missing")).err().unwrap().kind(), io::ErrorKind::NotFound);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "manual timing on a temporary directory"]
+    fn listing_summary_timing() {
+        fn baseline(path: &Path, canceled: &AtomicBool) -> io::Result<ItemCounts> {
+            check_summary_canceled(canceled)?;
+            let metadata = fs::symlink_metadata(path)?;
+            if metadata.file_type().is_symlink() || metadata.is_file() {
+                return Ok(ItemCounts {
+                    files: 1,
+                    directories: 0,
+                    bytes: metadata.len(),
+                });
+            }
+            if metadata.is_dir() {
+                check_summary_canceled(canceled)?;
+                let mut counts = ItemCounts {
+                    files: 0,
+                    directories: 1,
+                    bytes: 0,
+                };
+                for child in fs::read_dir(path)? {
+                    counts.add(baseline(&child?.path(), canceled)?);
+                }
+                return Ok(counts);
+            }
+            Ok(ItemCounts::default())
+        }
+
+
+        let root = unique_temp_file_path("AmigaFmTests", "listing-timing").unwrap();
+        fs::create_dir(&root).unwrap();
+        for n in 0..3000 {
+            fs::write(root.join(format!("plik-{n}.txt")), b"abc").unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..10 {
+            for i in [round % 2, 1 - round % 2] {
+                let start = std::time::Instant::now();
+                let c = if i == 0 { baseline(&root, &cancel) } else { summarize_path(&root) }.unwrap();
+                let elapsed = start.elapsed().as_micros();
+                assert_eq!((c.files, c.directories, c.bytes), (3000, 1, 9000));
+                if round > 0 { samples[i].push(elapsed); }
+            }
+        }
+        for times in &mut samples { times.sort_unstable(); }
+        println!("microseconds, old then new {samples:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
 }
