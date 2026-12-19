@@ -318,7 +318,7 @@ impl AppState {
             PanelAction::HistoryBack => "Wróć do poprzedniego miejsca w aktywnym panelu",
             PanelAction::HistoryForward => "Przejdź dalej w historii aktywnego panelu",
             PanelAction::RecentFiles => "Pokaż ostatnio otwierane w Amiga FM pliki dostępne dla Windows. Enter otwiera plik, Ctrl+Enter przechodzi do folderu, a Delete usuwa wpis z historii",
-            PanelAction::ChangedFiles => "Pokaż ostatnie pliki z indeksu Windows lub zapisane wyniki obserwowanych folderów. F5 odświeża listę w tle. Obie listy obsługują filtry, zaznaczenia i operacje na plikach. F1 podaje dostępne skróty. Ctrl+Enter przechodzi do folderu. W obserwowanych folderach Delete ukrywa wpis historii",
+            PanelAction::ChangedFiles => "Pokaż ostatnie pliki z indeksu Windows i chmur lub zapisane wyniki obserwowanych folderów. F5 odświeża listę w tle. Obie listy obsługują filtry, zaznaczenia i operacje na plikach. F1 podaje dostępne skróty. Ctrl+Enter przechodzi do folderu. W obserwowanych folderach Delete ukrywa wpis historii",
             PanelAction::Properties => "Pokaż właściwości pliku lub folderu",
             PanelAction::FileDetails if self.panels[panel_index].selected_entry().is_some_and(|entry| {
                 file_details::can_inspect_folder(entry, &self.panels[panel_index].location)

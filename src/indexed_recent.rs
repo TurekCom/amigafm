@@ -1,3 +1,5 @@
+#[path="indexed_cloud.rs"]
+mod cloud;
 use super::command_picker::{self, Entry, Mode, Target};
 use super::file_results::{ResultCommand, ResultMutation, ResultPosition, ResultView};
 use super::panel_navigation::windows_folder;
@@ -7,11 +9,11 @@ use super::*;
 use std::{path::{Component, Prefix}, sync::atomic::AtomicUsize};
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
 
-pub(super) const TITLE: &str = "Ostatnie pliki z indeksu Windows";
+pub(super) const TITLE: &str = "Ostatnie pliki z indeksu Windows i chmur";
 pub(super) const RESULTS_READY: u32 = WM_APP + 14;
 pub(super) const LOADING: &str = "Wczytywanie ostatnich plików…";
 const LIMIT: usize = 200;
-const TIMEOUT: Duration = Duration::from_secs(6);
+const TIMEOUT: Duration = Duration::from_secs(14);
 const MAX_INDEX_OUTPUT: u64 = 4 * 1024 * 1024;
 const MAX_INDEX_WHERE_UNITS: usize = 32_767;
 const EXCLUSIONS_COMMAND: &str = "Wykluczone foldery…";
@@ -30,12 +32,49 @@ try {
     $connection.Open()
     $command = $connection.CreateCommand()
     $command.CommandTimeout = 2
+    $scope = $env:AMIGAFM_INDEX_WHERE
+    $omitWork = $env:AMIGAFM_OMIT_WORK -eq '1'
+    $technical = '(?i)^(.+?/(?:Codex/\d{4}-\d\d-\d\d/[^/]+/work|__pycache__|\.venv|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.git/objects|target/(?:debug|release)/\.fingerprint))/'
+    # Exclude dense runs of build files before taking the most recent rows.
+    # Only use indexed paths. Do not walk disks or cloud folders.
+    $ignored = @{}
+    if ($omitWork) {
+        foreach ($sort in 'System.DateCreated', 'System.DateModified') {
+            for ($pass = 0; $pass -lt 5; $pass++) {
+                $command.CommandText = "SELECT TOP 4096 System.ItemUrl FROM SYSTEMINDEX WHERE $scope ORDER BY $sort DESC"
+                $reader = $command.ExecuteReader()
+                $previous = $ignored.Count
+                $ordinary = 0
+                try {
+                    while ($reader.Read() -and $ordinary -lt 200 -and $ignored.Count -lt 128) {
+                        $url = ([string]$reader[0]).Replace('\', '/')
+                        if ($url -notmatch $technical) { $ordinary++; continue }
+                        $folder = $Matches[1]
+                        if ($ignored.ContainsKey($folder) -or $folder -notmatch '^file:[A-Za-z]:/') { continue }
+                        $extra = " AND NOT SCOPE='" + $folder.Replace("'", "''") + "'"
+                        if ($scope.Length + $extra.Length -gt 32767) { break }
+                        $scope += $extra
+                        $ignored[$folder] = $true
+                    }
+                } finally { $reader.Dispose() }
+                if ($ordinary -ge 200 -or $ignored.Count -eq $previous) { break }
+            }
+        }
+    }
     foreach ($date in 'System.DateCreated', 'System.DateModified') {
-        $command.CommandText = "SELECT TOP 200 System.ItemUrl, System.DateCreated, System.DateModified, System.FileAttributes FROM SYSTEMINDEX WHERE $env:AMIGAFM_INDEX_WHERE ORDER BY $date DESC"
+        # Filter before the per-date limit. Avoid expensive LIKE scans across the index.
+        $batch = if ($omitWork) { 4096 } else { 200 }
+        $accepted = 0
+        $command.CommandText = "SELECT TOP $batch System.ItemUrl, System.DateCreated, System.DateModified, System.FileAttributes FROM SYSTEMINDEX WHERE $scope ORDER BY $date DESC"
         $reader = $command.ExecuteReader()
         try {
-            while ($reader.Read()) {
+            while ($accepted -lt 200 -and $reader.Read()) {
                 if ($reader[0] -isnot [string]) { continue }
+                if ($omitWork) {
+                    $url = ([string]$reader[0]).Replace('\', '/')
+                    if ($url -match $technical) { continue }
+                }
+                $accepted++
                 $attributes = if ($reader[3] -is [DBNull]) { 0 } else { [uint32]$reader[3] }
                 [Console]::WriteLine((
                     [ordered]@{
@@ -112,6 +151,8 @@ impl IndexedFile {
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Scope {
     show_hidden: bool,
+    omit_work_files: bool,
+    cloud_roots: Vec<PathBuf>,
     excluded_folders: Vec<PathBuf>,
 }
 
@@ -204,7 +245,7 @@ impl Scope {
         let mut seen = HashSet::new();
         excluded_folders = excluded_folders.iter().filter_map(|path| exclusion_path(path))
             .filter(|path| seen.insert(folder_key(path))).collect();
-        Self { show_hidden: options.show_hidden, excluded_folders }
+        Self { show_hidden: options.show_hidden, omit_work_files: options.omit_application_folders_from_recent, cloud_roots: Vec::new(), excluded_folders }
     }
 
     fn where_clause(&self) -> String {
@@ -411,7 +452,7 @@ impl Snapshot {
         let scope = self.scope.clone();
         let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         thread::Builder::new().spawn(move || {
-            let result = query_index(&scope, &worker_cancel);
+            let result = cloud::query(&scope, &worker_cancel);
             if !worker_cancel.load(Ordering::Relaxed) && sender.send(result).is_ok() {
                 unsafe { PostMessageW(window as HWND, RESULTS_READY, id, 0) };
             }
@@ -476,6 +517,7 @@ fn query_index(scope: &Scope, canceled: &AtomicBool) -> io::Result<Vec<IndexedFi
     let exe = PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let mut process = Command::new(exe)
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", QUERY])
+        .env("AMIGAFM_OMIT_WORK", if scope.omit_work_files { "1" } else { "0" })
         .env("AMIGAFM_INDEX_WHERE", scope.checked_where_clause().map_err(io::Error::other)?)
         .creation_flags(CREATE_NO_WINDOW_FLAG)
         .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
@@ -511,8 +553,23 @@ fn query_index(scope: &Scope, canceled: &AtomicBool) -> io::Result<Vec<IndexedFi
 }
 
 impl AppState {
+    fn recent_scope(&self, panel: usize) -> Scope {
+        let mut scope = Scope::for_options(self.view_options, &self.settings.excluded_recent_folders);
+        let mut roots = self.cloud_folders.recent_roots();
+        if let Some(current) = self.panels[panel].current_dir_owned() {
+            let path = folder_key(&current);
+            if roots.iter().any(|root| path.starts_with(&(folder_key(root) + "/"))) {
+                roots.insert(0, current);
+            }
+        }
+        let mut seen = HashSet::new();
+        roots.retain(|root| seen.insert(folder_key(root)));
+        scope.cloud_roots = roots;
+        scope
+    }
+
     pub(super) unsafe fn show_changed_files(&mut self, panel: usize) {
-        self.indexed_recent.set_scope(Scope::for_options(self.view_options, &self.settings.excluded_recent_folders));
+        self.indexed_recent.set_scope(self.recent_scope(panel));
         self.indexed_recent.view = ResultView::default();
         self.indexed_recent.mutations.clear();
         let mut refresh = true;
@@ -574,7 +631,7 @@ impl AppState {
                 }
                 Some(Target::IndexedExclusions) => {
                     self.show_recent_file_preferences();
-                    let scope = Scope::for_options(self.view_options, &self.settings.excluded_recent_folders);
+                    let scope = self.recent_scope(panel);
                     let changed = self.indexed_recent.set_scope(scope);
                     refresh |= changed;
                     preferred = Some(position.focused.filter(|_| !changed)
@@ -582,7 +639,7 @@ impl AppState {
                 }
                 Some(Target::IndexedScope) => {
                     show_info_prompt(self.hwnd, "Zakres indeksu Windows", vec![
-                        "Lista obejmuje pliki z miejsc indeksowanych przez Windows.".to_owned(),
+                        "Lista łączy wyniki indeksu Windows i dostępnych folderów chmur. W dużej chmurze otwórz wybrany folder w panelu i ponownie naciśnij Ctrl+Shift+H.".to_owned(),
                         "Kolejność wynika z dat utworzenia i modyfikacji plików.".to_owned(),
                         if self.view_options.omit_application_folders_from_recent {
                             "Foldery systemu i aplikacji są pomijane. Zmienisz to w Ustawieniach na karcie Ogólne."
@@ -817,9 +874,21 @@ mod tests {
     }
 
     #[test]
+    fn application_filter_controls_technical_directories() {
+        let options = ViewOptions::default();
+        let folders = ExcludedFolders::default();
+        assert!(Scope::for_options(options, &folders).omit_work_files);
+        assert!(!Scope::for_options(ViewOptions {
+            omit_application_folders_from_recent: false, ..options
+        }, &folders).omit_work_files);
+    }
+
+    #[test]
     fn application_folders_are_excluded_before_the_result_limit() {
         let scope = Scope {
             show_hidden: true,
+            omit_work_files: true,
+            cloud_roots: Vec::new(),
             excluded_folders: vec![PathBuf::from(r"D:\Dane O'Brien\AppData")],
         };
         assert_eq!(scope.where_clause(), "SCOPE='file:' AND System.Kind <> 'folder' AND NOT SCOPE='file:D:/Dane O''Brien/AppData'");

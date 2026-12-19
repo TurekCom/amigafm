@@ -50,7 +50,7 @@ const PAGES: [&str; 7] = ["Ogólne", "Skróty klawiszowe", "Aplikacje według ro
 const EXTENSIONS_LABEL: &str = "Rozszerzenia we wspólnych listach";
 const EXTENSIONS_HINT: &str = "Wpisz jedną grupę w każdym wierszu, np. .md, .markdown, .txt. Pierwsze rozszerzenie wskazuje listę aplikacji i przypisania dla całej grupy. Puste pole pozostawia osobną listę dla każdego rozszerzenia.";
 const EXCLUSIONS_LABEL: &str = "Wykluczone foldery";
-const EXCLUSIONS_HINT: &str = "Wpisz jedną pełną ścieżkę w każdym wierszu. Foldery i ich podfoldery będą pomijane w nowych i zmienionych plikach z indeksu Windows.";
+const EXCLUSIONS_HINT: &str = "Wpisz jedną pełną ścieżkę w każdym wierszu. Foldery i ich podfoldery będą pomijane w nowych i zmienionych plikach z indeksu Windows i chmur.";
 
 const GENERAL_OPTION_COUNT: usize = 11;
 const AUDIO_OPTIONS_START: usize = 20;

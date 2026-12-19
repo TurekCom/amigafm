@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Ctrl+Shift+H uzupełnia wyniki Windows o dostępne foldery Google Drive, iCloud Drive, OneDrive i Dropbox, także spoza indeksu.
+
+- Ctrl+Shift+H domyślnie pomija także katalogi robocze Codexa, .venv i pamięci podręczne narzędzi programistycznych.
+
 - Ctrl+Shift+0 – otwórz ulubione przypisane do zera w górnym rzędzie klawiatury. Na liście plików skrót działa także wtedy, gdy Windows pomija zwykłe zdarzenie zera. Przytrzymanie klawisza nie powtarza polecenia. W pomocy klawiatury usłyszysz opis.
 
 - W F3 na lokalnych MP3 i FLAC działa edytor tagów pod Ctrl+E, z przyciskiem, pomocą i paletą. Tytuł, wykonawca i album, osobne usuwanie wszystkich tagów po potwierdzeniu, sprawdzanie zgodności zakodowanego dźwięku bez pozostawiania kopii.
