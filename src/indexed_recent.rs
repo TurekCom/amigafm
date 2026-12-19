@@ -569,6 +569,7 @@ impl AppState {
     }
 
     pub(super) unsafe fn show_changed_files(&mut self, panel: usize) {
+        self.refresh_cloud_folders();
         self.indexed_recent.set_scope(self.recent_scope(panel));
         self.indexed_recent.view = ResultView::default();
         self.indexed_recent.mutations.clear();
