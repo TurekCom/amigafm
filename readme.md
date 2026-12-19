@@ -6,6 +6,7 @@ Amiga FM to lekki, natywny menedżer plików dla Windows napisany w Rust. Interf
 
 - Dwa panele plików z obsługą klawiatury.
 - W menu Widok można sortować rosnąco lub malejąco według nazwy, daty utworzenia, daty modyfikacji, typu albo rozmiaru. Opcja „Wyświetlaj katalogi na początku listy plików” działa niezależnie od kierunku. Program zapamiętuje te ustawienia. Brakujące daty i rozmiary trafiają na koniec swojej grupy.
+- Gdy Windows chwilowo blokuje usunięcie pustego folderu roboczego `.amigafm-transfer-…tmp`, Amiga FM ponawia próbę w tle do 20 razy. Po zakończeniu operacji nie usuwaj ręcznie takich folderów bez sprawdzenia zawartości. Mogą zawierać dane potrzebne do odzyskania.
 - Kopiowanie, przenoszenie i wklejanie kończą się bez automatycznych procentów ani raportu. Przy dłuższym transferze strzałki w oknie operacji odczytują szczegóły, a `Escape` anuluje operację.
 - Przy kopiowaniu lub przenoszeniu (F5, F6, także do ulubionego folderu) na dysk bez obsługi dodatkowych danych Windows program pyta osobno o każdy plik z oznaczeniem pobrania z Internetu. Domyślne „Anuluj” oraz Esc zachowują źródło. „Kontynuuj bez oznaczenia” pozwala zapisać treść po sprawdzeniu kopii. Windows może wtedy nie ostrzec przed otwarciem. Takiego przeniesienia nie można cofnąć przez Ctrl+Z. Inne dodatkowe dane nadal blokują operację.
 - Przy przygotowaniu kopiowania i przenoszenia folderów Amiga FM pobiera rozmiary zwykłych plików z listy katalogu. Po zmianie folderu sprawdza przerwanie poprzedniego odczytu przed pobraniem kolejnej pozycji.
