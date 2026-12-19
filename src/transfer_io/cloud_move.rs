@@ -475,7 +475,9 @@ mod tests {
         .unwrap();
         assert!(retained.is_none());
         assert!(!f.source.exists());
-        assert!(source == LocalPathState::read(&f.dest).unwrap());
+        // NTFS can reuse the previous destination's creation time on rename.
+        assert!(source.same_renamed_version(&LocalPathState::read(&f.dest).unwrap()));
+        assert!(old.same_renamed_version(&LocalPathState::read(&bin).unwrap()));
         assert_eq!(fs::read(&f.dest).unwrap(), b"new");
         assert_eq!(fs::read(bin).unwrap(), b"old");
         assert_eq!(fs::read(occupied).unwrap(), b"other");
