@@ -7,7 +7,7 @@ use super::{
     IDM_REFRESH, IDM_RENAME, IDM_RIGHT_DRIVES, IDM_SEARCH, IDM_SHORTCUT_LIST, PanelAction,
 };
 use super::{
-    IDM_CHECK_UPDATE, IDM_EDIT_FILE, IDM_FILE_APPS, IDM_NEW_TEXT_FILE, IDM_QUICK_FILE_APP,
+    IDM_CHECK_UPDATE, IDM_MEDIA_UPDATE, IDM_EDIT_FILE, IDM_FILE_APPS, IDM_NEW_TEXT_FILE, IDM_QUICK_FILE_APP,
     IDM_OPEN_SELECTED, IDM_WINDOWS_OPEN_WITH,
 };
 use super::{IDM_CLOUD_LINKS, IDM_COPY_PATH, IDM_OPTIONS, IDM_REVEAL_IN_EXPLORER, IDM_SYSTEM_CONTEXT, IDM_WINDOWS_SHARE};
@@ -196,6 +196,14 @@ pub(super) const WINDOWS_OPEN_WITH: PanelCommand = PanelCommand {
     key: VK_RETURN,
     modifiers: Modifiers::CONTROL_SHIFT,
     shortcut: "Ctrl+Shift+Enter",
+};
+pub(super) const MEDIA_UPDATE: PanelCommand = PanelCommand {
+    menu_id: IDM_MEDIA_UPDATE,
+    action: PanelAction::MediaUpdate,
+    name: "Aktualizuj narzędzia multimedialne",
+    key: VK_F11,
+    modifiers: Modifiers::CONTROL,
+    shortcut: "Ctrl+F11",
 };
 pub(super) const CHECK_UPDATE: PanelCommand = PanelCommand {
     menu_id: IDM_CHECK_UPDATE,
@@ -725,6 +733,7 @@ const MENU_COMMANDS: &[PanelCommand] = &[
     QUICK_FILE_APP,
     WINDOWS_OPEN_WITH,
     CHECK_UPDATE,
+    MEDIA_UPDATE,
     PREFERENCES,
     SYSTEM_CONTEXT,
     REVEAL_IN_EXPLORER,

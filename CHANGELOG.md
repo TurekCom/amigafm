@@ -46,6 +46,10 @@ Skoki działają też na listach plików w historii, wynikach wyszukiwania, obse
 - Delete – przed przeniesieniem nagrania do Kosza Amiga zwalnia swój podgląd tego nagrania również przy pauzie i ponawia próbę przy krótkiej blokadzie. Anulowanie pytania zachowuje podgląd.
 - F8 – działa tak samo jak Delete.
 
+- Ctrl+F11 – zaktualizuj w tle podpisane biblioteki BASS i parę FFmpeg z FFprobe. Polecenie znajduje się też w menu Pomoc oraz w palecie poleceń.
+- Na karcie Audio w ustawieniach można wyłączyć domyślne sprawdzanie i pobieranie przy starcie. Program zachowuje działające wersje oraz ustawienia odtwarzacza.
+- Po chwilowej blokadzie program ponawia w tle usuwanie pustego folderu tymczasowego transferu.
+
 ## 0.5.0 - 2026-12-14
 
 - Lokalne foldery odświeżają się po zmianach z innych programów, bez komunikatu o przeładowaniu. Opcję można wyłączyć na karcie „Operacje plikowe”.

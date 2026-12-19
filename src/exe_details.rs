@@ -324,7 +324,7 @@ fn lookup_catalogs(
     Ok(failed)
 }
 
-fn company_name(path: &[u16]) -> Option<String> {
+fn version_info(path: &[u16]) -> Option<Vec<u32>> {
     let bytes = unsafe { GetFileVersionInfoSizeW(path.as_ptr(), null_mut()) };
     if bytes == 0 || bytes > 1024 * 1024 {
         return None;
@@ -333,8 +333,38 @@ fn company_name(path: &[u16]) -> Option<String> {
     if unsafe { GetFileVersionInfoW(path.as_ptr(), 0, bytes, storage.as_mut_ptr().cast()) } == 0 {
         return None;
     }
+    Some(storage)
+}
+
+pub(super) fn verified_bass_version(path: &Path, file: &File, name: &str) -> Option<u64> {
+    let path = path_wide(path);
+    let mut embedded = WINTRUST_FILE_INFO {
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: path.as_ptr(),
+        hFile: file.as_raw_handle(),
+        pgKnownSubject: null_mut(),
+    };
+    let result = verify(WTD_CHOICE_FILE, WINTRUST_DATA_0 { pFile: &mut embedded });
+    if result.status != 0 || result.signer.as_deref() != Some("Un4seen Developments Ltd") {
+        return None;
+    }
+    let storage = version_info(&path)?;
+    if !version_string(&storage, "FileDescription")?.eq_ignore_ascii_case(name) {
+        return None;
+    }
+    // VS_FIXEDFILEINFO stores the version as two DWORDs, high word first.
+    let fields = version_words(&storage, r"\", true)?;
+    let [0x04bd, 0xfeef, _, _, 4, 2, build, patch, ..] = fields else { return None };
+    Some((2u64 << 48) | (4u64 << 32) | (u64::from(*patch) << 16) | u64::from(*build))
+}
+
+fn company_name(path: &[u16]) -> Option<String> {
+    version_string(&version_info(path)?, "CompanyName")
+}
+
+fn version_string(storage: &[u32], field: &str) -> Option<String> {
     let locale = unsafe { GetUserDefaultUILanguage() };
-    let mut translations: Vec<_> = version_words(&storage, r"\VarFileInfo\Translation", true)
+    let mut translations: Vec<_> = version_words(storage, r"\VarFileInfo\Translation", true)
         .unwrap_or_default()
         .chunks_exact(2)
         .map(|pair| (pair[0], pair[1]))
@@ -344,8 +374,8 @@ fn company_name(path: &[u16]) -> Option<String> {
         .into_iter()
         .chain([(0x0409, 0x04b0), (0x0409, 0x04e4)])
         .find_map(|(lang, page)| {
-            let key = format!(r"\StringFileInfo\{lang:04X}{page:04X}\CompanyName");
-            readable_name(version_words(&storage, &key, false)?)
+            let key = format!(r"\StringFileInfo\{lang:04X}{page:04X}\{field}");
+            readable_name(version_words(storage, &key, false)?)
         })
 }
 

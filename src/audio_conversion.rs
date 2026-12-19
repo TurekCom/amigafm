@@ -82,6 +82,9 @@ pub(super) struct AudioInfo {
 
 impl Engine {
     pub(super) fn discover() -> Option<Self> {
+        if let Some(path) = super::media_update::ffmpeg_directory() {
+            return Some(Self { ffmpeg: path.join("ffmpeg.exe"), ffprobe: path.join("ffprobe.exe") });
+        }
         static ENGINE: OnceLock<Option<Engine>> = OnceLock::new();
         ENGINE.get_or_init(|| {
             let search = std::env::var_os("PATH").unwrap_or_default();

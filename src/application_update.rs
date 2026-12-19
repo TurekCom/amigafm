@@ -145,7 +145,7 @@ fn run_request<T>(request: impl Future<Output = Result<T, Error>>) -> Result<T, 
     result
 }
 
-fn permitted_download_host(url: &Url) -> bool {
+pub(super) fn permitted_download_host(url: &Url) -> bool {
     url.scheme() == "https"
         && url.port().is_none()
         && url.username().is_empty()
