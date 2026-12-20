@@ -138,6 +138,7 @@ fn shortcut_help(state: &Snapshot) -> Vec<String> {
     if let Some(label) = ANNOUNCEMENTS_CHORD.label() {
         lines.push(format!("{label} – włącz lub wyłącz komunikaty odtwarzacza."));
     }
+    lines.push("NVDA+End – odczytaj pasek stanu. Najpierw dostępny bitrate, potem czas i stan odtwarzania.".to_owned());
     lines.push("Escape – zamknij pomoc i wróć do odtwarzacza.".to_owned());
     lines
 }
@@ -242,21 +243,30 @@ impl Snapshot {
         Some(ControlFeedback::Action(label))
     }
 
+    fn time_label(&self) -> Option<String> {
+        match (self.position, self.duration) {
+            (Some(p), Some(d)) => Some(format!("{} z {}", time(p), time(d))),
+            (Some(p), None) => Some(time(p)),
+            (None, Some(d)) => Some(format!("Czas trwania {}", time(d))),
+            _ => None,
+        }
+    }
+
     fn text(&self) -> String {
-        let mut text = self.status.label().to_owned();
-        if let Some(position) = self.position {
-            text.push_str(&format!(", {}", time(position)));
-        }
-        if let Some(duration) = self.duration {
-            text.push_str(&format!(" z {}", time(duration)));
-        }
-        if let Some(kbps) = self.bitrate {
-            text.push_str(&format!(", {kbps} kb/s"));
-        }
-        if let Some(rate) = self.rate {
-            text.push_str(&format!(", {}", rate_label(rate)));
-        }
-        text
+        let mut parts = vec![self.status.label().to_owned()];
+        parts.extend(self.time_label());
+        parts.extend(self.bitrate.map(|n| format!("{n} kb/s")));
+        parts.extend(self.rate.map(rate_label));
+        parts.join(", ")
+    }
+
+    fn bar_text(&self) -> String {
+        let mut parts = Vec::new();
+        parts.extend(self.bitrate.filter(|n| *n > 0).map(|n| format!("{n} kbps")));
+        parts.extend(self.time_label());
+        parts.push(self.status.label().to_owned());
+        parts.extend(self.rate.map(rate_label));
+        parts.join(", ")
     }
 }
 
@@ -1771,7 +1781,7 @@ unsafe fn update_audio(view: &mut View<'_>) {
     if let Some(feedback) = state.control_feedback.as_ref().and_then(|feedback| feedback.spoken(view.announce_audio)) {
         view.nvda.speak(feedback);
     }
-    let text = state.text();
+    let text = state.bar_text();
     if view.previous_text == text {
         return;
     }
@@ -1962,6 +1972,24 @@ mod tests {
         state.position = Some(65);
         state.duration = Some(3677);
         assert_eq!(state.text(), "Wstrzymano, 1:05 z 1:01:17");
+    }
+
+    #[test]
+    fn audio_bar_bitrate_first_even_with_announcements_off() {
+        let mut state = Snapshot::new(PlaybackStatus::Playing);
+        assert_eq!(state.bar_text(), "Odtwarzanie");
+        state.position = Some(65);
+        state.duration = Some(180);
+        state.bitrate = Some(128);
+        assert_eq!(state.bar_text(), "128 kbps, 1:05 z 3:00, Odtwarzanie");
+        assert!(shortcut_help(&state).iter().any(|line| line.starts_with("NVDA+End")));
+        assert!(state.transport_feedback(Transport::Seek(5), true).unwrap().spoken(false).is_none());
+        state.status = PlaybackStatus::Paused;
+        state.bitrate = Some(0);
+        state.rate = Some(100);
+        assert_eq!(state.bar_text(), "1:05 z 3:00, Wstrzymano, 1,00×, normalna prędkość");
+        state.position = None;
+        assert!(state.bar_text().starts_with("Czas trwania 3:00, Wstrzymano"));
     }
 
     #[test]
