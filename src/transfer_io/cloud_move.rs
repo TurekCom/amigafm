@@ -56,7 +56,7 @@ fn cloud_tag(tag: u32) -> bool {
     tag & !0xf000 == IO_REPARSE_TAG_CLOUD
 }
 
-pub(super) fn cloud_handle(file: &fs::File) -> io::Result<bool> {
+fn attribute_tag(file: &fs::File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
     let mut tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
     if unsafe {
         GetFileInformationByHandleEx(
@@ -69,7 +69,11 @@ pub(super) fn cloud_handle(file: &fs::File) -> io::Result<bool> {
     {
         return Err(io::Error::last_os_error());
     }
-    Ok(cloud_tag(tag.ReparseTag))
+    Ok(tag)
+}
+
+pub(super) fn cloud_handle(file: &fs::File) -> io::Result<bool> {
+    Ok(cloud_tag(attribute_tag(file)?.ReparseTag))
 }
 
 pub(super) fn cloud_file(path: &Path, state: &LocalPathState) -> io::Result<bool> {
@@ -138,15 +142,162 @@ fn lock_file(path: &Path, expected: &LocalPathState) -> io::Result<fs::File> {
     Ok(file)
 }
 
+pub(crate) fn reason(error: &io::Error) -> String {
+    use windows_sys::Win32::Foundation::*;
+    match error.raw_os_error().map(|n| n as u32) {
+        Some(ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING | ERROR_CLOUD_FILE_PROVIDER_TERMINATED |
+            ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT) =>
+            "Folder chmury jest odłączony. Włącz synchronizację i sprawdź folder w aplikacji dostawcy.".into(),
+        Some(ERROR_CLOUD_FILE_AUTHENTICATION_FAILED) =>
+            "Chmura wymaga zalogowania. Sprawdź konto w aplikacji dostawcy.".into(),
+        Some(ERROR_CLOUD_FILE_NETWORK_UNAVAILABLE | ERROR_CLOUD_FILE_REQUEST_TIMEOUT | ERROR_FILE_OFFLINE) =>
+            "Plik w chmurze jest niedostępny. Sprawdź połączenie lub pobierz plik na komputer.".into(),
+        Some(ERROR_CLOUD_FILE_NOT_IN_SYNC) =>
+            "Chmura nie potwierdziła synchronizacji. Sprawdź stan pliku w aplikacji dostawcy.".into(),
+        Some(ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL) =>
+            "Brak miejsca na dysku. Sprawdź dyski źródła, celu i pamięci podręcznej chmury.".into(),
+        _ if is_busy(error) =>
+            "Plik jest używany. Zamknij jego podgląd lub poczekaj na zakończenie synchronizacji.".into(),
+        _ => error.to_string(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Route { Ordinary, Within, Across }
+
+fn check_status(status: u32) -> io::Result<()> {
+    use windows_sys::Win32::Storage::CloudFilters::*;
+    use windows_sys::Win32::Foundation::{ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING, ERROR_CLOUD_FILE_NETWORK_UNAVAILABLE};
+    match status {
+        CF_PROVIDER_STATUS_DISCONNECTED | CF_PROVIDER_STATUS_TERMINATED | CF_PROVIDER_STATUS_ERROR =>
+            Err(io::Error::from_raw_os_error(ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING as i32)),
+        s if s & CF_PROVIDER_STATUS_CONNECTIVITY_LOST != 0 => Err(io::Error::from_raw_os_error(ERROR_CLOUD_FILE_NETWORK_UNAVAILABLE as i32)),
+        _ => Ok(()),
+    }
+}
+
+// Read metadata without opening the data stream. A stale placeholder must
+// never silently turn a failed rename into a download followed by deletion.
+fn live_root(path: &Path) -> io::Result<Option<(u32,i64)>> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::CloudFilters::*;
+    if fs::symlink_metadata(path)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(None);
+    }
+    let file = LocalPathState::open_metadata(path)?;
+    if !cloud_handle(&file)? { return Ok(None); }
+    let mut buffer = [0u64; 2048];
+    let mut returned = 0u32;
+    let hr = unsafe { CfGetSyncRootInfoByHandle(file.as_raw_handle(), CF_SYNC_ROOT_INFO_STANDARD,
+        buffer.as_mut_ptr().cast(), std::mem::size_of_val(&buffer) as u32, &mut returned) };
+    if hr < 0 {
+        return Err(if (hr as u32) >> 16 == 0x8007 {
+            io::Error::from_raw_os_error(hr & 0xffff)
+        } else { io::Error::other("Nie można sprawdzić stanu połączenia z chmurą.") });
+    }
+    if returned < std::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, ProviderName) as u32 {
+        return Err(io::Error::other("Brak pełnych informacji o stanie chmury."));
+    }
+    let info = unsafe { &*buffer.as_ptr().cast::<CF_SYNC_ROOT_STANDARD_INFO>() };
+    check_status(info.ProviderStatus)?;
+    Ok(Some((LocalPathState::read_handle(&file)?.volume,info.SyncRootFileId)))
+}
+
+pub(crate) fn check_destination(path: &Path) -> io::Result<()> {
+    live_root(path.parent().ok_or_else(changed)?).map(|_| ())
+}
+
+pub(crate) fn route(roots: &cloud_folders::Snapshot, source: &Path, destination: &Path) -> io::Result<Route> {
+    let dst = destination.parent().ok_or_else(changed)?;
+    let left = roots.transfer_root(source);
+    let right = roots.transfer_root(dst);
+    let from = match live_root(source)? {
+        None => source.parent().map(live_root).transpose()?.flatten(),
+        root => root,
+    };
+    let to = live_root(dst)?;
+    if left != right { return Ok(Route::Across); }
+    match (from,to) {
+        (Some(a),Some(b)) if a == b => Ok(Route::Within),
+        (None,None) if left.is_none() => Ok(Route::Ordinary),
+        (None,None) => Ok(Route::Within),
+        _ => Ok(Route::Across),
+    }
+}
+
+pub(crate) fn rename_vacant(source: &Path, target: &Path, cancel: &AtomicBool) -> io::Result<()> {
+    let initial = LocalPathState::read(source)?;
+    let parent = target.parent().ok_or_else(changed)?;
+    let folder = LocalPathState::read(parent)?;
+    retry_busy(cancel, || {
+        if initial != LocalPathState::read(source)? || !folder.same_object(&LocalPathState::read(parent)?) {
+            return Err(changed());
+        }
+        rename_new(source, target)
+    })
+}
+
+pub(crate) fn verify_copy(
+    before: &MoveSourceSnapshot, source: &Path, saved: &Path, cancel: &AtomicBool,
+) -> io::Result<()> {
+    // Check the final names, including the Keep Both suffix. Do not follow links
+    // introduced after the snapshot. Sync acknowledgements can arrive later.
+    let MoveSourceState::Local(items) = &before.0 else { return Err(changed()); };
+    let mut left = vec![0u8; 256*1024];
+    let mut right = vec![0u8; left.len()];
+    let mut checked = Vec::new();
+    for (relative, version) in items {
+        if cancel.load(Ordering::Acquire) { return Err(io::ErrorKind::Interrupted.into()); }
+        let (src,dst) = if relative.as_os_str().is_empty() {
+            (source.to_path_buf(),saved.to_path_buf())
+        } else { (source.join(relative), saved.join(relative)) };
+        let open = |p: &Path| -> io::Result<_> {
+            let file = LocalPathState::open_metadata(p)?;
+            let info = attribute_tag(&file)?;
+            if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && !cloud_tag(info.ReparseTag) {
+                return Err(io::Error::other("Nie można bezpiecznie porównać łącza w przenoszonym folderze."));
+            }
+            Ok((LocalPathState::read_handle(&file)?, file))
+        };
+        let (original, _guard) = open(&src)?;
+        let (copy, _copy_guard) = open(&dst)?;
+        if original != version.state || original.is_directory() != copy.is_directory() {
+            return Err(changed());
+        }
+        if !copy.is_directory() {
+            let read = |p: &Path| retry_busy(cancel, || fs::OpenOptions::new().read(true)
+                .share_mode(FILE_SHARE_READ).open(p));
+            let (mut a,mut b) = (read(&src)?,read(&dst)?);
+            if LocalPathState::read_handle(&a)? != original || LocalPathState::read_handle(&b)? != copy
+                || a.metadata()?.len()!=b.metadata()?.len() { return Err(changed()); }
+            loop {
+                if cancel.load(Ordering::Acquire) { return Err(io::ErrorKind::Interrupted.into()); }
+                let n = a.read(&mut left)?;
+                if n==0 { break; }
+                b.read_exact(&mut right[..n])?;
+                if left[..n] != right[..n] {
+                    return Err(io::Error::other("Treść kopii różni się od oryginału."));
+                }
+            }
+        }
+        checked.push((dst,copy));
+    }
+    for (path,state) in checked {
+        if cancel.load(Ordering::Acquire) { return Err(io::ErrorKind::Interrupted.into()); }
+        if LocalPathState::read(&path)? != state { return Err(changed()); }
+    }
+    Ok(())
+}
+
 pub(crate) fn is_busy(e: &io::Error) -> bool {
-    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+    use windows_sys::Win32::Foundation::{ERROR_CLOUD_FILE_IN_USE, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
     matches!(
         e.raw_os_error().map(|n| n as u32),
-        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_CLOUD_FILE_IN_USE)
     )
 }
 
-fn retry_busy<T>(cancel: &AtomicBool, mut work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn retry_busy<T>(cancel: &AtomicBool, mut work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     for delay in [40, 80, 160, 240, 320, 0] {
         if cancel.load(Ordering::Acquire) {
             return Err(io::ErrorKind::Interrupted.into());
@@ -306,11 +457,7 @@ pub(crate) fn move_if_cloud(
             None => path_exists(destination).is_ok_and(|exists| !exists),
         }
     {
-        let reason = if is_busy(error) {
-            "Plik jest używany. Poczekaj na zakończenie synchronizacji.".to_owned()
-        } else {
-            error.to_string()
-        };
+        let reason = reason(error);
         let message = format!("{}. {reason}", display_name(source));
         let (answer, replies) = mpsc::channel();
         if progress
@@ -652,6 +799,53 @@ mod tests {
                 assert!(!next.exists());
             }
         }
+    }
+
+    #[test]
+    #[ignore = "Tylko metadane odłączonego i aktywnego folderu wskazanego do próby"]
+    fn read_only_provider_status() {
+        let _visible = visible_metadata();
+        let disconnected = PathBuf::from(std::env::var_os("AMIGA_DETACHED_ROOT").unwrap());
+        let connected = PathBuf::from(std::env::var_os("AMIGA_ACTIVE_ROOT").unwrap());
+        assert!(live_root(&connected).unwrap().is_some());
+        let err=check_destination(&disconnected.join("test")).unwrap_err();
+        assert!(reason(&err).contains("odłączony"), "{}", reason(&err));
+        let snapshot=cloud_folders::Snapshot::default();
+        assert!(route(&snapshot,&disconnected,&connected.join("test")).is_err());
+    }
+
+    #[test]
+    fn cloud_status_and_bounded_retry() {
+        for code in [362, 386, 388, 390, 391, 404, 426, 4350, 112] {
+            let msg = reason(&io::Error::from_raw_os_error(code));
+            assert!(!msg.contains("os error") && !msg.contains("0x"));
+        }
+        assert!(check_status(0).is_err());
+        assert!(check_status(64).is_err());
+        assert!(check_status(1).is_ok());
+        let cancel=AtomicBool::new(false);
+        let mut calls=0;
+        let result=retry_busy(&cancel, || {
+            calls+=1;
+            cancel.store(true,Ordering::Release);
+            Err::<(),_>(io::Error::from_raw_os_error(391))
+        });
+        assert_eq!(result.unwrap_err().kind(),io::ErrorKind::Interrupted);
+        assert_eq!(calls,1);
+    }
+
+    #[test]
+    fn cloud_copy_byte_comparison_rejects_equal_size_different_bytes_and_cancellation() {
+        let f = Files::new();
+        let before = MoveSourceSnapshot::capture(None,&f.source).unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(verify_copy(&before,&f.source,&f.dest,&cancel).is_err());
+        f.unchanged();
+        fs::write(&f.dest,b"new").unwrap();
+        verify_copy(&before,&f.source,&f.dest,&cancel).unwrap();
+        cancel.store(true, Ordering::Release);
+        assert!(verify_copy(&before,&f.source,&f.dest,&cancel).is_err());
+        assert!(f.source.exists());
     }
 
     #[test]

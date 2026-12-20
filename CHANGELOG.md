@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Przy kopiowaniu folderu do chmury Amiga FM przygotowuje nowy folder poza synchronizacją, jeśli na tym samym woluminie jest dostępny lokalny katalog tymczasowy. Program ponawia zmianę nazwy po krótkiej blokadzie. Przy przenoszeniu między kontami sprawdza treść lokalnej kopii przed usunięciem źródła.
+- Po powrocie do okna pytania fokus wraca do przycisku. Kolejna próba zamknięcia nie nakłada drugiego pytania na trwającą operację. Aktualizator sprawdza pobrany instalator w wątku roboczym.
+
 ## 0.6.1 - 2026-12-20
 
 - Aktualizacja po jednej zgodzie w programie. Instalator czeka na zakończenie Amiga FM, pomija opcjonalny sterownik, nie zamyka innych aplikacji i chroni przed uruchomieniem drugiej instalacji. Pozostają zgoda Windows, ostrzeżenia WebDAV i obsługa błędów.

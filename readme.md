@@ -717,3 +717,14 @@ Jeśli odtwarzacz blokuje zapis, zatrzymaj odtwarzanie przed ponowną edycją. P
 - Ustawienia, Dostępność, Odczytuj dodatkowe komunikaty o wykonanych operacjach – dodaje nazwy do wartości czasu. Domyślnie wystarczy sama wartość, np. „1:30”.
 - Ustawienia, Audio – dwa niezależne przełączniki pamięci miejsca. Oba są domyślnie wyłączone. Pierwszy dotyczy lokalnych nagrań. Drugi dotyczy lokalnych tekstów i książek. Po zamknięciu podglądu zapisywana jest pozycja kursora tekstu albo wysokość przewinięcia dokumentu. Zmiana układu strony może zmienić widoczny fragment. Nie jest zapisywany wirtualny kursor NVDA.
 - EPUB – nawigacja czytnikiem po artykułach i nagłówkach. Gdy w części książki brakuje nagłówka, podgląd dodaje nazwę „Rozdział” i numer. Enter na odsyłaczu wewnętrznym nadal prowadzi do celu.
+
+
+### Blokady i foldery chmur
+
+F6 – przenieś zaznaczenie do drugiego panelu.
+F5 – utwórz kopię, zachowując oryginał.
+Escape – przerwij operację. Sprawdź podsumowanie zapisanych pozycji.
+
+Gdy lokalny katalog tymczasowy znajduje się na tym samym woluminie co folder chmury, program może przygotować poza synchronizacją całą zawartość nowego folderu. W pozostałych przypadkach korzysta z miejsca przy celu. Przy chwilowej blokadzie ponawia nadanie końcowej nazwy. Jeżeli Windows nadal odmawia zmiany nazwy w chmurze, sprawdź stan synchronizacji i uprawnienia. Amiga FM nie proponuje wtedy drugiej kopii z uprawnieniami administratora.
+
+Przy krótkiej blokadzie pliku Amiga FM ponawia próbę. Gdy plik jest nadal zajęty, zamknij podgląd lub poczekaj na synchronizację. Program nie próbuje obchodzić blokady przez kopiowanie i usunięcie źródła. Przy przenoszeniu między rozpoznanymi lokalnymi folderami różnych chmur lub kont pliki są kopiowane i porównywane nawet na tym samym dysku. W razie niezgodności lub przerwania weryfikacji źródło pozostaje na miejscu. Widoczna kopia lokalna wymaga jeszcze synchronizacji przez dostawcę. Jeżeli potrzebujesz potwierdzenia na drugim urządzeniu przed usunięciem oryginału, wybierz kopiowanie.

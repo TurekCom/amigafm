@@ -40,7 +40,14 @@ impl LocalStage {
             return;
         };
         match LocalPathState::read(&self.directory) {
-            Ok(actual) if !expected.same_object(&actual) => return,
+            Ok(actual) if !expected.same_object(&actual) => {
+                // A sync provider can add a Cloud Files tag between mkdir and
+                // publication. Never recurse here: ask Windows to remove only
+                // the same empty directory under an identity-checked handle.
+                if !super::directory_publish::still_same(expected, &actual) {
+                    return;
+                }
+            }
             Ok(_) if remove().is_ok() => return,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return,
             _ => {}
@@ -100,9 +107,10 @@ impl Retry {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&self.path)?;
-        if !self
-            .expected
-            .same_object(&LocalPathState::read_handle(&handle)?)
+        let now = LocalPathState::read_handle(&handle)?;
+        if !self.expected.same_object(&now)
+            && !(super::directory_publish::still_same(&self.expected, &now)
+                && super::cloud_move::cloud_handle(&handle)?)
         {
             return Ok(());
         }

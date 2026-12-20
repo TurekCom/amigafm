@@ -1,5 +1,7 @@
 pub(super) mod cloud_move;
 mod stage_cleanup;
+mod directory_publish;
+mod cloud_staging;
 
 use std::sync::atomic::AtomicU64;
 
@@ -278,7 +280,9 @@ fn numbered_copy(
     destination: &Path,
     canceled: impl Fn() -> bool,
 ) -> io::Result<Option<PathBuf>> {
-    numbered_copy_with(staged, destination, canceled, |path| rename_new(staged, path))
+    numbered_copy_with(staged, destination, &canceled, |path| {
+        directory_publish::publish(staged, path, &canceled)
+    })
 }
 
 fn numbered_copy_with(
@@ -703,6 +707,16 @@ pub(super) unsafe fn stage_local_item_with_mode(
     mode: LocalCopyMode,
     copy: impl FnOnce(&Path, &mut ProgressReporter) -> io::Result<OperationResult>,
 ) -> io::Result<(OperationResult, Option<LocalPublication>)> {
+    stage_from_source(None, destination, progress, mode, copy)
+}
+
+pub(super) unsafe fn stage_from_source(
+    source: Option<&Path>,
+    destination: &Path,
+    progress: &mut ProgressReporter,
+    mode: LocalCopyMode,
+    copy: impl FnOnce(&Path, &mut ProgressReporter) -> io::Result<OperationResult>,
+) -> io::Result<(OperationResult, Option<LocalPublication>)> {
     if progress.is_canceled() {
         return Ok((OperationResult::Canceled, None));
     }
@@ -736,7 +750,7 @@ pub(super) unsafe fn stage_local_item_with_mode(
             ConflictChoice::Replace => {
                 previous = backup;
                 cloud_replace = cloud;
-                progress.replacement_requires_bin = cloud || previous.is_some();
+                progress.replacement_requires_bin |= cloud || previous.is_some();
                 Some(current?)
             }
             ConflictChoice::KeepBoth => {
@@ -749,7 +763,20 @@ pub(super) unsafe fn stage_local_item_with_mode(
     } else {
         None
     };
-    let mut stage = LocalStage::new(destination)?;
+    let parent = destination.parent().ok_or_else(|| io::Error::other("Brak folderu docelowego"))?;
+    let cloud = source.is_some() && replace.is_none()
+        && cloud_staging::cloud_parent(&progress.transfer_roots, parent);
+    let anchor = if cloud { Some(LocalPathState::read(parent)?) } else { None };
+    // Do not change staging for replacements, undo, archive extraction or
+    // remote sources. For an incoming cloud tree only expose the finished copy.
+    let outside = source.zip(anchor.as_ref()).and_then(|(src, dir)| {
+        if !fs::symlink_metadata(src).ok()?.is_dir() { return None; }
+        cloud_staging::prepare(src, destination, &progress.transfer_roots, dir)
+    });
+    let mut stage = match outside {
+        Some(stage) => stage,
+        None => LocalStage::new(destination)?,
+    };
     let mut publication = None;
     let result = progress.publish_copy(|progress| {
         let result = copy(&stage.payload(), progress)?;
@@ -781,8 +808,13 @@ pub(super) unsafe fn stage_local_item_with_mode(
             return Err(io::Error::other("Nie można sprawdzić przygotowanej kopii w miejscu docelowym"));
         }
         let mut recycled = None;
+        if let Some(expected) = &anchor {
+            cloud_staging::check_parent(parent, expected)?;
+            cloud_move::check_destination(destination)?;
+        }
         let saved = if keep_both {
-            let Some(alternative) = numbered_copy(&stage.payload(), destination, || progress.is_canceled())? else {
+            let Some(alternative) = numbered_copy(&stage.payload(), destination, || progress.is_canceled())
+                .map_err(|e| cloud_staging::publication_error(e, cloud))? else {
                 return Ok(OperationResult::Canceled);
             };
             progress.record_numbered_copy(&alternative);
@@ -803,7 +835,12 @@ pub(super) unsafe fn stage_local_item_with_mode(
             cloud_move::replace(&staged, destination, &incoming, old, progress)?;
             return Ok(OperationResult::Done);
         } else {
-            stage.commit(destination, replace)?;
+            if replace.is_none() {
+                directory_publish::publish(&stage.payload(), destination, || progress.is_canceled())
+                    .map_err(|e| cloud_staging::publication_error(e, cloud))?;
+            } else {
+                stage.commit(destination, replace)?;
+            }
             destination.to_path_buf()
         };
         // The filesystem can update the metadata on rename. Read it on the same
@@ -1644,6 +1681,122 @@ mod tests {
             answers,
         );
         (progress, receiver)
+    }
+
+    #[test]
+    fn cloud_tree_waits_outside_provider_until_ready() {
+        for provider in cloud_folders::Provider::ALL {
+            check_cloud_tree(provider);
+        }
+    }
+
+    fn check_cloud_tree(provider: cloud_folders::Provider) {
+        let home = tempfile::tempdir().unwrap();
+        let hidden = home.path().join("input");
+        let synced = home.path().join("sync");
+        let dest = synced.join("folder");
+        fs::create_dir(&hidden).unwrap();
+        fs::create_dir(&synced).unwrap();
+        let (mut progress, _events) = keep_both_progress();
+        progress.transfer_roots = cloud_folders::Snapshot::registered_fixture(
+            provider, synced.clone());
+        let result = unsafe {
+            stage_from_source(Some(&hidden), &dest, &mut progress, LocalCopyMode::Ask, |staged, _| {
+                assert!(!staged.starts_with(&synced));
+                fs::create_dir(staged)?;
+                for n in 1..=7 {
+                    fs::write(staged.join(format!("{n}.mp3")), [n; 32])?;
+                    assert_eq!(fs::read_dir(&synced)?.count(), 0);
+                }
+                Ok(OperationResult::Done)
+            })
+        }.unwrap();
+        assert!(result.0 == OperationResult::Done);
+        assert!(hidden.exists());
+        assert_eq!(fs::read_dir(&synced).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 7);
+        for n in 1..=7 {
+            assert_eq!(fs::read(dest.join(format!("{n}.mp3"))).unwrap(), [n; 32]);
+        }
+    }
+
+    #[test]
+    fn cloud_tree_never_overwrites_a_late_target_or_publishes_a_canceled_copy() {
+        let home = tempfile::tempdir().unwrap();
+        let source = home.path().join("input");
+        let synced = home.path().join("sync");
+        let dest = synced.join("folder");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&synced).unwrap();
+        let (mut progress, _events) = keep_both_progress();
+        progress.transfer_roots = cloud_folders::Snapshot::registered_fixture(
+            cloud_folders::Provider::Dropbox, synced.clone());
+        for race in [false, true] {
+            let mut temporary = PathBuf::new();
+            let result = unsafe {
+                stage_from_source(Some(&source), &dest, &mut progress, LocalCopyMode::Ask, |p, _| {
+                    temporary = p.to_owned();
+                    assert!(!temporary.starts_with(&synced));
+                    fs::create_dir(p)?;
+                    fs::write(p.join("new"), b"new")?;
+                    if !race { return Ok(OperationResult::Canceled); }
+                    fs::create_dir(&dest)?;
+                    fs::write(dest.join("other"), b"other")?;
+                    Ok(OperationResult::Done)
+                })
+            };
+            assert!(!temporary.parent().unwrap().exists());
+            if race {
+                assert!(result.is_err());
+                assert_eq!(fs::read(dest.join("other")).unwrap(), b"other");
+                assert!(!dest.join("new").exists());
+            } else {
+                assert!(result.unwrap().0 == OperationResult::Canceled);
+                assert!(!dest.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn between_cloud_roots_on_one_disk_copies_and_compares_a_tree() {
+        let root = folder("cloud-roots");
+        let from = root.join("first");
+        let to = root.join("second");
+        let source = from.join("folder");
+        let target = to.join("folder");
+        fs::create_dir_all(source.join("podfolder")).unwrap();
+        fs::create_dir(&to).unwrap();
+        fs::write(source.join("podfolder").join("Łódź.txt"), b"abra").unwrap();
+        let initial=LocalPathState::read(&source).unwrap();
+        let (mut progress,_receiver) = keep_both_progress();
+        progress.transfer_roots = cloud_folders::Snapshot::registered_fixture(cloud_folders::Provider::ICloudDrive,from);
+        progress.transfer_roots.register_test_root(cloud_folders::Provider::Dropbox,to);
+        let route = cloud_move::route(&progress.transfer_roots,&source,&target).unwrap();
+        assert_eq!(route, cloud_move::Route::Across);
+        let counts = summarize_path(&source).unwrap();
+        assert!(unsafe {move_item(&source,&target,counts,&mut progress,None)}.unwrap() == OperationResult::Done);
+        assert!(!source.exists());
+        assert!(!initial.same_object(&LocalPathState::read(&target).unwrap()));
+        assert_eq!(fs::read(target.join("podfolder").join("Łódź.txt")).unwrap(), b"abra");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn locked_rename_does_not_fall_back_to_copy_and_delete() {
+        let root = folder("cloud-locked-rename");
+        let from=root.join("a");
+        let to=root.join("b");
+        fs::write(&from,b"old").unwrap();
+        let lock=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&from).unwrap();
+        let (mut progress,_receiver)=keep_both_progress();
+        let counts=summarize_path(&from).unwrap();
+        let result=unsafe {move_item(&from,&to,counts,&mut progress,None)};
+        assert!(result.as_ref().is_err_and(cloud_move::is_busy));
+        assert!(progress.replacement_requires_bin);
+        assert!(!to.exists());
+        drop(lock);
+        assert_eq!(fs::read(&from).unwrap(),b"old");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

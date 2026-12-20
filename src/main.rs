@@ -3197,6 +3197,7 @@ struct OperationPromptState {
     info_hwnd: HWND,
     button_hwnds: Vec<HWND>,
     chosen_number: Option<usize>,
+    return_focus: HWND,
     require_enter: bool,
 }
 
@@ -3386,6 +3387,7 @@ struct ProgressReporter {
     remote_staging_paths: Vec<String>,
     retained_versions: Vec<PathBuf>,
     local_transfer_source: Option<PathBuf>,
+    transfer_roots: cloud_folders::Snapshot,
     partial_move_destination: Option<PathBuf>,
     replacement_requires_bin: bool,
     conflict_response_receiver: Receiver<ConflictChoice>,
@@ -7201,6 +7203,7 @@ impl AppState {
             let progress_local_moves = local_moves.clone();
             let progress_partial_destination = partial_destination.clone();
             let progress_failed_replacement = failed_reversible_replacement.clone();
+            let assigned = self.settings.assigned_cloud_folders.clone();
             let outcome = match run_progress_dialog(
                 self.hwnd,
                 if move_mode {
@@ -7228,6 +7231,9 @@ impl AppState {
                     // Request real cloud attributes on this worker only. This
                     // also keeps the origin, conflict and final snapshot consistent.
                     let _cloud_metadata = transfer_io::cloud_move::visible_metadata();
+                    if progress_source_remote.is_none() && progress_destination_remote.is_none() {
+                        progress.transfer_roots = cloud_folders::Snapshot::discover(&assigned);
+                    }
 
                     for (target, summary, source_needs_fallback) in &progress_targets {
                         if progress.is_canceled() {
@@ -7366,9 +7372,7 @@ impl AppState {
                         })();
                         let result = if local {
                             result.map_err(|error| {
-                                let reason = if transfer_io::cloud_move::is_busy(&error) {
-                                    "Plik jest używany. Zamknij jego podgląd lub poczekaj na zakończenie synchronizacji.".to_owned()
-                                } else { error.to_string() };
+                                let reason = transfer_io::cloud_move::reason(&error);
                                 io::Error::new(error.kind(), format!("{}. {reason}", display_name(target)))
                             })
                         } else { result };
@@ -10639,7 +10643,6 @@ impl AppState {
                 }
             }
             IDM_QUIT => {
-                self.notify("czy chcesz wyjść z Amiga FM?");
                 if confirm_exit(self.hwnd) {
                     DestroyWindow(self.hwnd);
                 }
@@ -11135,9 +11138,6 @@ unsafe extern "system" fn main_window_proc(
             0
         }
         WM_CLOSE => {
-            if let Some(app) = app_state_mut(hwnd) {
-                app.notify("czy zamknąć program");
-            }
             if confirm_exit(hwnd) {
                 DestroyWindow(hwnd);
             }
@@ -13851,6 +13851,25 @@ unsafe extern "system" fn progress_dialog_proc(
     }
 }
 
+fn prompt_focus_target(buttons: &[HWND], info: HWND, remembered: HWND, initial: HWND) -> HWND {
+    if !remembered.is_null() && (buttons.contains(&remembered) || remembered == info) {
+        remembered
+    } else {
+        initial
+    }
+}
+
+#[test]
+fn prompt_focus_returns_to_selected_action_after_reactivation() {
+    let a = 1usize as HWND;
+    let b = 2usize as HWND;
+    let info = 3usize as HWND;
+    assert_eq!(prompt_focus_target(&[a, b], null_mut(), b, a), b);
+    assert_eq!(prompt_focus_target(&[a, b], null_mut(), info, a), a);
+    assert_eq!(prompt_focus_target(&[a, b], info, null_mut(), info), info);
+    assert_eq!(prompt_focus_target(&[a, b], info, info, a), info);
+}
+
 unsafe extern "system" fn operation_prompt_dialog_proc(
     hwnd: HWND,
     msg: u32,
@@ -13946,6 +13965,30 @@ unsafe extern "system" fn operation_prompt_dialog_proc(
                 button_left += button_width + 12;
             }
             state.button_hwnds = button_hwnds;
+            0
+        }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_ACTIVATE => {
+            if loword(wparam as u32) == 0 {
+                if let Some(state) = operation_prompt_state_mut(hwnd) {
+                    let current = GetFocus();
+                    if state.button_hwnds.contains(&current) || current == state.info_hwnd && !current.is_null() {
+                        state.return_focus = current;
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SETFOCUS => {
+            if let Some(state) = operation_prompt_state_mut(hwnd)
+                && state.ready && !state.done
+            {
+                let initial = if state.details { state.info_hwnd } else {
+                    let i = state.buttons.iter().position(|b| b.is_default).unwrap_or(0);
+                    state.button_hwnds.get(i).copied().unwrap_or(null_mut())
+                };
+                let focus = prompt_focus_target(&state.button_hwnds, state.info_hwnd, state.return_focus, initial);
+                if !focus.is_null() { SetFocus(focus); }
+            }
             0
         }
         WM_DIALOG_NAVIGATE => {
@@ -14987,6 +15030,7 @@ unsafe fn show_prompt_window(
         info_hwnd: null_mut(),
         button_hwnds: Vec::new(),
         chosen_number: None,
+        return_focus: null_mut(),
         require_enter,
     });
 
@@ -15080,9 +15124,7 @@ unsafe fn show_prompt_window(
                     continue;
                 }
             }
-            if message.wParam as u32 == 0x1B
-                && (focused == state.info_hwnd || state.button_hwnds.contains(&focused))
-            {
+            if message.wParam as u32 == 0x1B {
                 SendMessageW(hwnd, WM_CLOSE, 0, 0);
                 continue;
             }
@@ -15310,6 +15352,7 @@ impl ProgressReporter {
             remote_staging_paths: Vec::new(),
             retained_versions: Vec::new(),
             local_transfer_source: None,
+            transfer_roots: cloud_folders::Snapshot::default(),
             partial_move_destination: None,
             replacement_requires_bin: false,
             conflict_response_receiver,
@@ -22116,9 +22159,11 @@ unsafe fn copy_item(
     counts: ItemCounts,
     progress: &mut ProgressReporter,
 ) -> io::Result<(OperationResult, Option<file_undo::UndoStep>)> {
+    transfer_io::cloud_move::check_destination(destination)
+        .inspect_err(|_| progress.replacement_requires_bin = true)?;
     let parent = file_undo::CopyStep::capture_parent(destination);
     let mode = if parent.is_some() { transfer_io::LocalCopyMode::TrackCopy } else { transfer_io::LocalCopyMode::Ask };
-    let (result, publication) = transfer_io::stage_local_item_with_mode(destination, progress, mode, |temporary, progress| {
+    let (result, publication) = transfer_io::stage_from_source(Some(source), destination, progress, mode, |temporary, progress| {
         copy_local_payload(source, temporary, destination, progress)
     })?;
     let undo = parent.zip(publication).and_then(|(parent, publication)| {
@@ -22190,25 +22235,38 @@ unsafe fn move_item(
     }
     progress.update("Przenoszenie elementu.", Some(source), Some(destination));
     let origin = undo.as_ref().and_then(|_| file_undo::Origin::capture(source, summary));
-    if !transfer_io::path_exists(destination)? && transfer_io::rename_new(source, destination).is_ok() {
+    use transfer_io::cloud_move::{self, Route};
+    let route = cloud_move::route(&progress.transfer_roots, source, destination)
+        .inspect_err(|_| progress.replacement_requires_bin = true)?;
+    let renamed = if route != Route::Across && !transfer_io::path_exists(destination)? {
+        match cloud_move::rename_vacant(source, destination, &progress.cancel_flag) {
+            Ok(()) => true,
+            Err(_) if progress.is_canceled() => return Ok(OperationResult::Canceled),
+            Err(e) if route == Route::Ordinary &&
+                e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_NOT_SAME_DEVICE as i32) => false,
+            Err(e) => {
+                progress.replacement_requires_bin = route != Route::Ordinary || cloud_move::is_busy(&e);
+                return Err(e);
+            }
+        }
+    } else { false };
+    if renamed {
         if let Some(entry) = undo {
             *entry = origin.and_then(|origin| origin.renamed(destination)).map(file_undo::UndoStep::Relocate);
         }
-            progress.add_counts(
-                summary,
-                "Element przeniesiony.",
-                Some(source),
-                Some(destination),
-            );
+        progress.add_counts(summary, "Element przeniesiony.", Some(source), Some(destination));
         return Ok(OperationResult::Done);
     }
-    match transfer_io::cloud_move::move_if_cloud(source, destination, summary, progress) {
-        Ok(Some(done)) => return Ok(done),
-        Ok(None) => {}
-        Err(e) if progress.is_canceled() && e.kind() == io::ErrorKind::Interrupted =>
-            return Ok(OperationResult::Canceled),
-        Err(e) => return Err(e),
+    if route != Route::Across {
+        match cloud_move::move_if_cloud(source, destination, summary, progress) {
+            Ok(Some(done)) => return Ok(done),
+            Ok(None) => {}
+            Err(e) if progress.is_canceled() && e.kind() == io::ErrorKind::Interrupted =>
+                return Ok(OperationResult::Canceled),
+            Err(e) => return Err(e),
+        }
     }
+    if route != Route::Ordinary { progress.replacement_requires_bin = true; }
     progress.update("Sprawdzanie stanu źródła przed przeniesieniem.", Some(source), Some(destination));
     let before = transfer_io::MoveSourceSnapshot::capture(None, source)?;
     let previous_numbered_copies = progress.numbered_copies.len();
@@ -22216,7 +22274,7 @@ unsafe fn move_item(
         && !(before.has_streams() && destination.parent().is_some_and(transfer_io::lacks_streams))
         && destination.parent().is_some_and(file_undo::is_local_folder);
     let mode = if track_copy { transfer_io::LocalCopyMode::TrackNew } else { transfer_io::LocalCopyMode::Ask };
-    let (copied, publication) = transfer_io::stage_local_item_with_mode(destination, progress, mode, |temporary, progress| {
+    let (copied, publication) = transfer_io::stage_from_source(Some(source), destination, progress, mode, |temporary, progress| {
         if track_copy {
             file_undo::copy_with_metadata(source, temporary, destination, summary, progress)
         } else {
@@ -22225,6 +22283,20 @@ unsafe fn move_item(
     })?;
     if copied == OperationResult::Done {
         let saved = progress.copied_destination(destination, previous_numbered_copies);
+        if route != Route::Ordinary {
+            progress.update("Porównywanie kopii z oryginałem.", Some(source), Some(&saved));
+            cloud_move::verify_copy(&before, source, &saved, &progress.cancel_flag)
+                .and_then(|_| {
+                    if cloud_move::route(&progress.transfer_roots, source, &saved)? == route { Ok(()) }
+                    else { Err(io::Error::other("Zmienił się folder chmury.")) }
+                })
+                .map_err(|error| {
+                    progress.partial_move_destination = Some(saved.clone());
+                    let reason = if progress.is_canceled() { "Weryfikacja przerwana.".into() }
+                        else { cloud_move::reason(&error) };
+                    io::Error::other(format!("{reason} Nie usunięto źródła. Sprawdź kopię w folderze docelowym."))
+                })?;
+        }
         finish_local_move_from_copy(source, &saved, &before, progress)?;
         if let (Some(entry), Some(origin), Some(publication)) = (undo, origin, publication) {
             *entry = origin.moved_publication(publication);
@@ -22268,7 +22340,7 @@ unsafe fn copy_file_with_progress(
     destination: &Path,
     progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
-    let mut input = fs::File::open(source)?;
+    let mut input = transfer_io::cloud_move::retry_busy(&progress.cancel_flag, || fs::File::open(source))?;
     let source_before = input.metadata()?;
     let streams = ntfs_streams::Snapshot::capture(&input)?;
     let omit_mark = streams.requires_consent(streams.has_streams() && temporary.parent().is_some_and(transfer_io::lacks_streams))?;
@@ -23615,6 +23687,11 @@ fn choose_system_application(target: &str) -> io::Result<()> {
 
 fn confirm_exit(hwnd: HWND) -> bool {
     unsafe {
+        // A disabled owner already has a modal operation (possibly a copy).
+        // A second WM_CLOSE must not nest a prompt or re-enable that owner.
+        if windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd) == 0 {
+            return false;
+        }
         let nvda = app_state_mut(hwnd).map(|app| &app.nvda);
         show_choice_prompt(
             hwnd,

@@ -183,6 +183,11 @@ impl Snapshot {
         snapshot
     }
 
+    #[cfg(test)]
+    pub(super) fn register_test_root(&mut self, provider: Provider, path: PathBuf) {
+        self.add(provider, path, provider.name(), true, u32::MAX);
+    }
+
     pub(super) fn discover(assigned: &AssignedFolders) -> Self {
         let drives = unsafe { GetLogicalDrives() };
         let mut snapshot = Self::default();
@@ -287,6 +292,21 @@ impl Snapshot {
         !self.folders(provider).is_empty()
     }
 
+    // Distinguish two accounts of one provider and normalize Win32 path forms.
+    // Prefer a registered root over a user shortcut to a subdirectory.
+    pub(super) fn transfer_root(&self, path: &Path) -> Option<&Path> {
+        for registered in [true, false] {
+            for ancestor in path.ancestors() {
+                if let Some(folder) = self.0.values().flatten().find(|f|
+                    f.registered == registered && same_path(&f.path, ancestor)
+                ) {
+                    return Some(&folder.path);
+                }
+            }
+        }
+        None
+    }
+
     fn registered_provider(&self, path: &Path) -> Option<Provider> {
         for ancestor in path.ancestors() {
             let mut candidates = self.0.iter().filter(|(_, folders)| {
@@ -387,6 +407,18 @@ pub(super) fn same_path(left: &Path, right: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_roots_keep_accounts_separate_and_ignore_nested_shortcuts() {
+        let mut roots = Snapshot::registered_fixture(Provider::ICloudDrive,r"D:\Apple".into());
+        roots.add(Provider::ICloudDrive, r"D:\Apple\muzyka".into(),"skrót",false,u32::MAX);
+        roots.add(Provider::OneDrive, r"D:\Praca".into(),"praca",true,u32::MAX);
+        roots.add(Provider::OneDrive, r"D:\Dom".into(),"dom",true,u32::MAX);
+        let root = |p:&str| roots.transfer_root(Path::new(p));
+        assert_eq!(root(r"\\?\D:\APPLE\Muzyka\x"),root(r"D:\Apple\y"));
+        assert_ne!(root(r"D:\Dom\a"),root(r"D:\Praca\a"));
+        assert!(root(r"D:\Apple2\a").is_none());
+    }
 
     #[test]
     fn cloud_roots_preserve_distinct_accounts_and_ignore_unmounted_and_duplicate_paths() {

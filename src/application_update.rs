@@ -325,7 +325,7 @@ impl StagedInstaller {
         })
     }
 
-    fn verify_for_launch(&self, package: &Package) -> Result<fs::File, Error> {
+    fn verify_for_launch(&self, package: &Package, canceled: &AtomicBool) -> Result<fs::File, Error> {
         let mut file = fs::OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ)
@@ -335,7 +335,7 @@ impl StagedInstaller {
             &mut file,
             &mut io::sink(),
             package,
-            &AtomicBool::new(false),
+            canceled,
             |_| {},
         )?;
         Ok(file)
@@ -695,6 +695,12 @@ impl AppState {
                         None,
                         None,
                     );
+                }).and_then(|installer| {
+                    // Verify on this worker. Keep the read lock across retries and
+                    // the call to ShellExecute, closing it before temporary cleanup.
+                    let lock = installer.verify_for_launch(&worker_package, &canceled)?;
+                    check_canceled(&canceled)?;
+                    Ok((lock, installer))
                 });
                 match outcome {
                     Ok(installer) => {
@@ -738,13 +744,15 @@ impl AppState {
                 return;
             }
         }
-        let Some(mut installer) = prepared
+        let Some(verified) = prepared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         else {
             return;
         };
+        let mut installer = verified.1;
+        let file = verified.0;
         let mut message = format!("Sprawdzono pobrany instalator wersji {}.", update.version);
         let mut accept = "&Uruchom instalator";
         let mut retry = false;
@@ -780,23 +788,16 @@ impl AppState {
                     return;
                 }
             };
-            let file = match installer.verify_for_launch(&package) {
-                Ok(file) => file,
-                Err(error) => {
-                    self.report_error(error.to_string());
-                    return;
-                }
-            };
             if let Err(error) = self.save_settings().and_then(|_| backup_update_settings(&settings_file_path())) {
                 message = format!("Nie udało się zapisać ustawień lub ich kopii. {error}. Możesz ponowić próbę bez ponownego pobierania.");
                 accept = "Ponów &uruchomienie";
                 continue;
             }
             let result = launch_installer(self.hwnd, &installer.path);
-            drop(file);
             match result {
                 Ok(()) => {
                     installer.keep = true;
+                    drop(file);
                     self.remote_edits.stop();
                     DestroyWindow(self.hwnd);
                     return;
@@ -954,6 +955,22 @@ mod tests {
             stream_verified(&b"abc"[..], io::sink(), &package, &cancel, |_| {}),
             Err(Error::Canceled)
         ));
+    }
+
+    #[test]
+    fn installer_verification_holds_lock_until_launch_and_honors_cancel() {
+        let r = release();
+        let package = validate_package(&r, &parse_release_version(&r).unwrap(), &manifest()).unwrap();
+        let installer = StagedInstaller::new("test-installer.exe").unwrap();
+        fs::write(&installer.path, b"abc").unwrap();
+        let cancel = AtomicBool::new(false);
+        let lock = installer.verify_for_launch(&package, &cancel).unwrap();
+        assert!(fs::OpenOptions::new().write(true).open(&installer.path).is_err());
+        drop(lock);
+        fs::write(&installer.path, b"abx").unwrap();
+        assert!(matches!(installer.verify_for_launch(&package, &cancel), Err(Error::Integrity)));
+        cancel.store(true, Ordering::Release);
+        assert!(matches!(installer.verify_for_launch(&package, &cancel), Err(Error::Canceled)));
     }
 
     #[test]
