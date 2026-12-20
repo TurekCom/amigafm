@@ -358,6 +358,31 @@ fn backup_update_settings(path: &Path) -> io::Result<()> {
     settings_io::write_settings(&path.with_file_name(SETTINGS_BACKUP_FILENAME), &settings)
 }
 
+// No external task is implicitly installed. Keep real errors visible and
+// leave elevation to Windows. Never ask Restart Manager to close another app.
+const SETUP_MUTEX: &str = r"Local\AmigaFM.Setup.2B841B92-8F79-4D12-93FA-9D08F334D4D6";
+
+fn installer_args(pid: u32) -> String {
+    format!(r#"/SP- /VERYSILENT /NORESTART /NOCLOSEAPPLICATIONS /NORESTARTAPPLICATIONS /MERGETASKS="!ext4driver" /AMIGAPID={pid}"#)
+}
+
+fn setup_running() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
+    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    unsafe {
+        let handle = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide(SETUP_MUTEX).as_ptr());
+        if handle.is_null() {
+            return io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+        }
+        CloseHandle(handle);
+        true
+    }
+}
+
+fn needs_confirmation(retry: bool, webdav: bool) -> bool {
+    retry || webdav
+}
+
 unsafe fn launch_installer(owner: HWND, path: &Path) -> io::Result<()> {
     #[cfg(test)]
     let verb = test_fixture::installer_verb(path)?;
@@ -365,13 +390,18 @@ unsafe fn launch_installer(owner: HWND, path: &Path) -> io::Result<()> {
     let verb = "runas";
     let _com = ComApartment::new()?;
     let verb = wide(verb);
+    if setup_running() {
+        return Err(io::Error::other("Instalator Amiga FM już działa. Zakończ poprzednią instalację."));
+    }
     let file = path_wide(path);
+    let params = wide(&installer_args(std::process::id()));
     let mut execute_info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
         hwnd: owner,
         lpVerb: verb.as_ptr(),
         lpFile: file.as_ptr(),
+        lpParameters: params.as_ptr(),
         nShow: SW_SHOW,
         ..std::mem::zeroed()
     };
@@ -620,7 +650,12 @@ impl AppState {
         } else {
             lines.extend(update.notes);
         }
-        if !offer(self.hwnd, &self.nvda, lines, "&Pobierz aktualizację") {
+        if setup_running() {
+            self.report_error("Instalator Amiga FM już działa. Zakończ poprzednią instalację.");
+            return;
+        }
+        lines.push(format!("Po pobraniu Amiga FM sprawdzi instalator, zapisze kopię ustawień w {SETTINGS_BACKUP_FILENAME} i zamknie program. Aktualizacja w tle pominie opcjonalny sterownik. Windows może poprosić o zgodę. Po instalacji otwórz program ponownie."));
+        if !offer(self.hwnd, &self.nvda, lines, "&Pobierz i zainstaluj") {
             return;
         }
         let package = Arc::new(update.package);
@@ -712,19 +747,22 @@ impl AppState {
         };
         let mut message = format!("Sprawdzono pobrany instalator wersji {}.", update.version);
         let mut accept = "&Uruchom instalator";
+        let mut retry = false;
         loop {
             let mut lines = vec![
                 message,
                 format!("Przed instalacją Amiga FM zapisze {SETTINGS_BACKUP_FILENAME} w folderze ustawień."),
                 "Amiga FM zamknie się po uruchomieniu instalatora.".to_string(),
             ];
-            if self.remote_edits.has_open_copies() {
+            let webdav = self.remote_edits.has_open_copies();
+            if webdav {
                 lines.push("Są otwarte kopie robocze WebDAV. Zapisz i zamknij dokumenty w edytorach przed aktualizacją.".to_string());
                 lines.push("Zmiany zapisane lokalnie zostaną w kopiach roboczych. Po aktualizacji otwórz oryginał na serwerze, aby wznowić synchronizację.".to_string());
             }
-            if !offer(self.hwnd, &self.nvda, lines, accept) {
+            if needs_confirmation(retry, webdav) && !offer(self.hwnd, &self.nvda, lines, accept) {
                 return;
             }
+            retry = true;
             if IsWindowEnabled(self.hwnd) == 0 {
                 self.report_error("Zakończ trwającą operację przed uruchomieniem aktualizacji");
                 return;
@@ -806,6 +844,24 @@ unsafe fn offer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_update_is_opt_in_and_does_not_close_other_apps() {
+        let args = installer_args(42);
+        let switches: Vec<_> = args.split_whitespace().collect();
+        for arg in ["/SP-", "/VERYSILENT", "/NORESTART", "/NOCLOSEAPPLICATIONS",
+            "/NORESTARTAPPLICATIONS", r#"/MERGETASKS="!ext4driver""#, "/AMIGAPID=42"] {
+            assert!(switches.contains(&arg));
+        }
+        assert_eq!(switches.len(), 7);
+        let setup = include_str!("../installer/amigafm.iss");
+        assert!(setup.contains(&format!("SetupMutex={SETUP_MUTEX}")));
+        assert!(setup.contains("not WizardSilent"));
+        assert!(setup.contains("{param:AMIGAPID|0}"));
+        assert!(!needs_confirmation(false, false));
+        assert!(needs_confirmation(true, false));
+        assert!(needs_confirmation(false, true));
+    }
 
     #[test]
     fn update_backup_copies_exact_settings_and_preserves_previous_snapshot_on_failed_read() {

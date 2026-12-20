@@ -46,6 +46,9 @@ UninstallDisplayName={#ShortcutName}
 PrivilegesRequired=admin
 SetupLogging=yes
 UsePreviousTasks=no
+#ifndef TestExt4
+SetupMutex=Local\AmigaFM.Setup.2B841B92-8F79-4D12-93FA-9D08F334D4D6
+#endif
 
 [Languages]
 Name: "polish"; MessagesFile: "compiler:Languages\Polish.isl"
@@ -82,6 +85,36 @@ Filename: "{tmp}\{#Ext4Installer}"; Parameters: "/NORESTART"; Tasks: ext4driver;
 Filename: "{app}\{#MyAppExeName}"; Description: "Uruchom Amiga FM"; Flags: nowait postinstall skipifsilent
 
 [Code]
+function OpenUpdateProcess(Access: Cardinal; Inherit: Boolean; Pid: Cardinal): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForUpdateProcess(Handle: THandle; Milliseconds: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseUpdateHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Pid: Integer;
+  Handle: THandle;
+begin
+  Result := '';
+  Pid := StrToIntDef(ExpandConstant('{param:AMIGAPID|0}'), 0);
+  if (not WizardSilent) or (Pid <= 0) then Exit;
+  { Only wait for the caller. Never terminate it or other instances. }
+  Handle := OpenUpdateProcess($00100000, False, Pid);
+  if Handle = 0 then begin
+    if DLLGetLastError <> 87 then
+      Result := 'Nie można potwierdzić zamknięcia Amiga FM. Zamknij program i ponów aktualizację.';
+    Exit;
+  end;
+  try
+    if WaitForUpdateProcess(Handle, 15000) <> 0 then
+      Result := 'Amiga FM nadal działa. Zamknij program i ponów aktualizację.';
+  finally
+    CloseUpdateHandle(Handle);
+  end;
+end;
+
 function OfferExt4Driver: Boolean;
 begin
   Result := not WizardSilent and not IsArm64 and

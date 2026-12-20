@@ -654,16 +654,18 @@ Menu **Opcje** i paleta `Ctrl+Shift+K` zawierają polecenia **Zapisz kopię usta
 
 Przy zwykłym zapisie Amiga FM zachowuje ostatnią działającą kopię w `settings.last-good.json`. Po powrocie ze starszej wersji uzupełnia z niej ustawienia, których starszy program nie zapisał. Aktualne wartości i celowo usunięte przypisania pozostają zachowane.
 
-`F11` lub polecenie „Sprawdź aktualizację Amiga FM” w Pomocy rozpoczyna sprawdzanie w tle. Dla nowszej wersji okno pokazuje obie wersje i opis zmian. „Pobierz aktualizację” otwiera okno postępu z możliwością anulowania. Po zgodności rozmiaru i sumy SHA-256 wybierz „Uruchom instalator”. Przed uruchomieniem Amiga FM ponownie sprawdzi pakiet i zapisze kopię bieżących ustawień w `%APPDATA%\AmigaFmNative\settings.before-update.json`. Amiga FM zamknie swoje okno po uruchomieniu instalatora. Kreator na końcu oferuje ponowne otwarcie programu. W razie błędu zapisu kopii lub odmowy uruchomienia instalatora można ponowić próbę z pobranego pliku.
+F11 – sprawdź aktualizację Amiga FM w tle. Polecenie jest też w menu Pomoc.
+
+W oknie z opisem zmian wybierz „Pobierz i zainstaluj”. Amiga FM sprawdzi rozmiar i sumę SHA-256 pakietu, ponownie sprawdzi go przed uruchomieniem i zachowa kopię ustawień w %APPDATA%\AmigaFmNative\settings.before-update.json. Po uruchomieniu instalatora program zamknie się. Windows może poprosić o uprawnienia administratora. Instalacja przebiega w tle bez automatycznego restartu komputera. Po zakończeniu otwórz Amiga FM ponownie. Dodatkowy sterownik Ext4Windows można wybrać osobno przy ręcznej instalacji.
 
 Przy otwartych kopiach WebDAV okno przypomina o zapisaniu i zamknięciu dokumentów w edytorach. Podczas synchronizacji wybierz „Ponów uruchomienie” po jej zakończeniu. Amiga FM zachowa pobrany pakiet. Zmiany zapisane lokalnie zostają w kopii roboczej. Otwarcie oryginału na serwerze po aktualizacji wznawia synchronizację.
 
-- `Alt+P` – pobierz aktualizację z pierwszego okna.
+- `Alt+P` – pobierz i zainstaluj aktualizację z pierwszego okna.
 - `Escape` – anuluj pobieranie, również gdy serwer przestał odpowiadać. W oknie wyniku wybierz „Zamknij”, żeby wrócić do panelu. Program usuwa pobraną część pliku.
-- `Alt+U` – uruchom sprawdzony instalator lub ponów uruchomienie.
+- `Alt+U` – potwierdź uruchomienie przy otwartych kopiach WebDAV lub ponów próbę po błędzie.
 - `Alt+A` – anuluj decyzję w oknie „Aktualizacja Amiga FM”.
 
-Opcja „Sprawdzaj aktualizacje programu przy uruchomieniu” na karcie Ogólne jest domyślnie wyłączona. Po jej włączeniu Amiga FM może powiadomić o dostępnej wersji. Pobranie i uruchomienie instalatora wymagają osobnych potwierdzeń.
+Opcja „Sprawdzaj aktualizacje programu przy uruchomieniu” na karcie Ogólne jest domyślnie wyłączona. Po jej włączeniu Amiga FM może powiadomić o dostępnej wersji. Samo powiadomienie nie rozpoczyna instalacji. W razie błędu zapisu lub odmowy zgody Windows można ponowić próbę bez ponownego pobierania.
 
 ## Budowanie ze źródeł
 

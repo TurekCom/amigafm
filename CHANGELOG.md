@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Aktualizacja po jednej zgodzie w programie. Instalator czeka na zakończenie Amiga FM, pomija opcjonalny sterownik, nie zamyka innych aplikacji i chroni przed uruchomieniem drugiej instalacji. Pozostają zgoda Windows, ostrzeżenia WebDAV i obsługa błędów.
+
 ## 0.6.0 - 2026-12-19
 
 - Shift+Home i Shift+End zaznaczają zakres do początku lub końca listy. NVDA potwierdza liczbę elementów także przy operacjach grupowych.
