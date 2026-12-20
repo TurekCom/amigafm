@@ -2,6 +2,7 @@ pub(super) mod cloud_move;
 mod stage_cleanup;
 mod directory_publish;
 mod cloud_staging;
+mod cloud_tree;
 
 use std::sync::atomic::AtomicU64;
 
@@ -768,16 +769,23 @@ pub(super) unsafe fn stage_from_source(
         && cloud_staging::cloud_parent(&progress.transfer_roots, parent);
     let anchor = if cloud { Some(LocalPathState::read(parent)?) } else { None };
     // Do not change staging for replacements, undo, archive extraction or
-    // remote sources. For an incoming cloud tree only expose the finished copy.
-    let outside = source.zip(anchor.as_ref()).and_then(|(src, dir)| {
-        if !fs::symlink_metadata(src).ok()?.is_dir() { return None; }
-        cloud_staging::prepare(src, destination, &progress.transfer_roots, dir)
-    });
-    let mut stage = match outside {
-        Some(stage) => stage,
-        None => LocalStage::new(destination)?,
+    // remote sources. Never stage a new directory inside a sync root.
+    let tree = source.zip(anchor.as_ref()).filter(|(src, _)| fs::symlink_metadata(src).is_ok_and(|m| m.is_dir()));
+    let mut stage = if let Some((src, dir)) = tree {
+        let Some(stage) = cloud_staging::prepare(src, destination, &progress.transfer_roots, dir) else {
+            return cloud_tree::publish(src, destination, dir, keep_both, progress)
+                .inspect_err(|_| progress.replacement_requires_bin = true);
+        };
+        stage
+    } else {
+        LocalStage::new(destination)?
     };
+    let mut denied = false;
     let mut publication = None;
+    let mut publish_error = |error: io::Error| {
+        denied = tree.is_some() && (error.raw_os_error() == Some(5) || cloud_move::is_busy(&error));
+        cloud_staging::publication_error(error, cloud)
+    };
     let result = progress.publish_copy(|progress| {
         let result = copy(&stage.payload(), progress)?;
         if result != OperationResult::Done {
@@ -814,7 +822,7 @@ pub(super) unsafe fn stage_from_source(
         }
         let saved = if keep_both {
             let Some(alternative) = numbered_copy(&stage.payload(), destination, || progress.is_canceled())
-                .map_err(|e| cloud_staging::publication_error(e, cloud))? else {
+                .map_err(&mut publish_error)? else {
                 return Ok(OperationResult::Canceled);
             };
             progress.record_numbered_copy(&alternative);
@@ -837,7 +845,7 @@ pub(super) unsafe fn stage_from_source(
         } else {
             if replace.is_none() {
                 directory_publish::publish(&stage.payload(), destination, || progress.is_canceled())
-                    .map_err(|e| cloud_staging::publication_error(e, cloud))?;
+                    .map_err(&mut publish_error)?;
             } else {
                 stage.commit(destination, replace)?;
             }
@@ -851,8 +859,14 @@ pub(super) unsafe fn stage_from_source(
             Some(LocalPublication { path: saved, state, copy, previous: recycled })
         });
         Ok(OperationResult::Done)
-    })?;
-    Ok((result, publication))
+    });
+    if denied && let Some((_, dir)) = tree {
+        // Only a failed no-replace publication can enter this branch. Reuse
+        // the complete private copy, recheck the parent and reserve anew.
+        return cloud_tree::publish(&stage.payload(), destination, dir, keep_both, progress)
+            .inspect_err(|_| progress.replacement_requires_bin = true);
+    }
+    Ok((result?, publication))
 }
 
 pub(super) fn stage_elevated_replacement(
@@ -1004,6 +1018,10 @@ pub(super) fn lacks_streams(directory: &Path) -> bool {
 }
 
 pub(super) fn copy_staged_file(source: &Path, target: &Path, cancel: &AtomicBool) -> io::Result<()> {
+    copy_native_file(source, target, cancel, 0)
+}
+
+fn copy_native_file(source: &Path, target: &Path, cancel: &AtomicBool, flags: u32) -> io::Result<()> {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::HANDLE;
 
@@ -1037,7 +1055,7 @@ pub(super) fn copy_staged_file(source: &Path, target: &Path, cancel: &AtomicBool
             Some(copy_progress),
             (cancel as *const AtomicBool).cast(),
             null_mut(),
-            0,
+            flags,
         )
     };
     if cancel.load(Ordering::Relaxed) {
@@ -1668,7 +1686,7 @@ mod tests {
         path
     }
 
-    fn keep_both_progress() -> (ProgressReporter, Receiver<ProgressEvent>) {
+    pub(super) fn keep_both_progress() -> (ProgressReporter, Receiver<ProgressEvent>) {
         let (events, receiver) = mpsc::channel();
         let (answer, answers) = mpsc::channel();
         answer.send(ConflictChoice::KeepBoth).unwrap();
