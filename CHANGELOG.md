@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.1 - 2026-12-20
+
 - Aktualizacja po jednej zgodzie w programie. Instalator czeka na zakończenie Amiga FM, pomija opcjonalny sterownik, nie zamyka innych aplikacji i chroni przed uruchomieniem drugiej instalacji. Pozostają zgoda Windows, ostrzeżenia WebDAV i obsługa błędów.
 
 ## 0.6.0 - 2026-12-19
