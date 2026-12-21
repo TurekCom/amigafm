@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.3 - 2026-12-21
+
 - Okno wyboru celu kopiowania lub przenoszenia jest dostępne w przełączniku okien. Po powrocie zachowuje fokus. Na liście celów skróty schowka przypominają o wyjściu do panelu.
 - Przygotowanie transferu udostępnia szczegóły na żądanie. Można sprawdzić etap otwierania pliku, zanim ruszy licznik danych. Puste liczniki „0 z 0” są pomijane.
 
