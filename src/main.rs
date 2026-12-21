@@ -2942,6 +2942,7 @@ impl ItemCounts {
 
 struct InputDialogState {
     owner: HWND,
+    preserve_name: bool,
     prompt: String,
     prompt_lines: Vec<String>,
     accept_label: &'static str,
@@ -9619,9 +9620,7 @@ impl AppState {
     unsafe fn rename_path_with_dialog(
         &mut self, target: &Path, name: &str, expected: Option<&transfer_io::LocalPathState>,
     ) -> Option<PathBuf> {
-        let Some(new_name) = show_input_dialog_with_labels(
-            self.hwnd, RENAME_DIALOG, name, Some(&self.nvda),
-        ) else {
+        let Some(new_name) = show_rename_dialog(self.hwnd, name, Some(&self.nvda)) else {
             self.notify("anulowano");
             return None;
         };
@@ -9713,9 +9712,7 @@ impl AppState {
             return;
         };
 
-        let Some(new_name) = show_input_dialog_with_labels(
-            self.hwnd, RENAME_DIALOG, &entry.name, Some(&self.nvda),
-        ) else {
+        let Some(new_name) = show_rename_dialog(self.hwnd, &entry.name, Some(&self.nvda)) else {
             self.notify("anulowano");
             return;
         };
@@ -11309,7 +11306,15 @@ unsafe extern "system" fn input_dialog_proc(
             SendMessageW(edit_hwnd, 0x0030, font as WPARAM, 1);
             SendMessageW(ok_hwnd, 0x0030, font as WPARAM, 1);
             SendMessageW(cancel_hwnd, 0x0030, font as WPARAM, 1);
-            SetWindowSubclass(edit_hwnd, Some(edit_subclass_proc), 1, 0);
+            // F2 starts in insertion mode. Tab and reactivation must not select
+            // the edited name again. Other input dialogs retain select-all.
+            if state.preserve_name {
+                if read_window_text(edit_hwnd) != state.initial {
+                    SetWindowTextW(edit_hwnd, wide(&state.initial).as_ptr());
+                }
+                SendMessageW(edit_hwnd, EM_SETSEL, 0, 0);
+            }
+            SetWindowSubclass(edit_hwnd, Some(edit_subclass_proc), 1, usize::from(state.preserve_name));
             SetWindowSubclass(ok_hwnd, Some(dialog_button_subclass_proc), 4, 0);
             SetWindowSubclass(cancel_hwnd, Some(dialog_button_subclass_proc), 5, 0);
             SetWindowSubclass(
@@ -13125,9 +13130,9 @@ unsafe extern "system" fn edit_subclass_proc(
     wparam: WPARAM,
     lparam: LPARAM,
     subclass_id: usize,
-    _ref_data: usize,
+    preserve_name: usize,
 ) -> LRESULT {
-    if msg == WM_SETFOCUS {
+    if msg == WM_SETFOCUS && preserve_name == 0 {
         SendMessageW(hwnd, EM_SETSEL, 0, -1isize as LPARAM);
     }
     if msg == WM_KEYDOWN && wparam as u32 == 0x41 && ctrl_pressed() {
@@ -14076,7 +14081,7 @@ struct InputDialogLabels<'a> {
 const RENAME_DIALOG: InputDialogLabels<'static> = InputDialogLabels {
     title: "Zmiana nazwy",
     field: "Nowa nazwa",
-    instructions: None,
+    instructions: Some("Kursor jest na początku nazwy. Możesz dopisać tekst. Ctrl+A zaznacza całość wraz z rozszerzeniem."),
     accept: "&Zmień nazwę",
     cancel: "&Anuluj",
 };
@@ -14095,12 +14100,31 @@ unsafe fn show_input_dialog_with_labels(
     initial: &str,
     nvda: Option<&NvdaController>,
 ) -> Option<String> {
+    run_input_dialog(owner, labels, initial, nvda, false)
+}
+
+unsafe fn show_rename_dialog(
+    owner: HWND,
+    name: &str,
+    nvda: Option<&NvdaController>,
+) -> Option<String> {
+    run_input_dialog(owner, RENAME_DIALOG, name, nvda, true)
+}
+
+unsafe fn run_input_dialog(
+    owner: HWND,
+    labels: InputDialogLabels<'_>,
+    initial: &str,
+    nvda: Option<&NvdaController>,
+    preserve_name: bool,
+) -> Option<String> {
     let prompt_lines = match labels.instructions {
         Some(text) => dialog_lines(text),
         None => vec![format!("Uzupełnij pole {}.", labels.field.trim().trim_end_matches(':'))],
     };
     let mut state = Box::new(InputDialogState {
         owner,
+        preserve_name,
         prompt: labels.field.to_string(),
         prompt_lines,
         accept_label: labels.accept,
@@ -14117,7 +14141,8 @@ unsafe fn show_input_dialog_with_labels(
 
     let ptr = &mut *state as *mut InputDialogState;
     EnableWindow(owner, 0);
-    if let Some(nvda) = nvda {
+    // The edit itself exposes the full value on focus. Do not speak over it.
+    if let Some(nvda) = nvda.filter(|_| !preserve_name) {
         let guidance = labels.instructions.unwrap_or(labels.field);
         nvda.speak_non_interrupting(&format!("{}, {guidance}", labels.title));
     }
@@ -24482,5 +24507,98 @@ mod tests {
         let error = io::Error::other("chown: operacja nie dozwolona");
 
         assert!(is_sftp_retry_error(&error));
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Tworzy i zamyka okna wyłącznie na oddzielnym pulpicie testowym"]
+fn rename_edit_keeps_name_on_type_tab_escape_and_reopen() {
+    use std::{thread, time::Duration};
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CloseDesktop, CreateDesktopW, SetThreadDesktop, DESKTOP_CREATEMENU,
+        DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS,
+    };
+    use windows_sys::Win32::UI::Controls::EM_GETSEL;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GUITHREADINFO, GetGUIThreadInfo, GetLastActivePopup, GetWindowThreadProcessId,
+        GetDlgItem, IsWindow, IsWindowVisible,
+    };
+    unsafe {
+        let desktop = CreateDesktopW(
+            wide(&format!("AmigaRename{}", std::process::id())).as_ptr(),
+            null(), null(), 0, DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU
+                | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, null(),
+        );
+        assert!(!desktop.is_null());
+        let id = desktop as usize;
+        let result = thread::spawn(move || {
+            assert_ne!(SetThreadDesktop(id as _), 0);
+            register_class(INPUT_DIALOG_CLASS, Some(input_dialog_proc)).unwrap();
+            let owner = CreateWindowExW(
+                0, wide("STATIC").as_ptr(), wide("Test").as_ptr(), WS_OVERLAPPEDWINDOW,
+                0, 0, 400, 200, null_mut(), null_mut(), GetModuleHandleW(null()), null_mut(),
+            );
+            assert!(!owner.is_null());
+            ShowWindow(owner, SW_SHOW);
+            SetFocus(owner);
+            for (name, accept) in [
+                ("Łódź – próba.2026.mp3", false),
+                ("Łódź – próba.2026.mp3", true),
+                ("Folder z kropką.2026", true),
+                (".txt", true),
+            ] {
+                let root = owner as usize;
+                let keys = thread::spawn(move || {
+                    assert_ne!(SetThreadDesktop(id as _), 0);
+                    let wait = || thread::sleep(Duration::from_millis(40));
+                    for _ in 0..100 {
+                        wait();
+                        let h = GetLastActivePopup(root as HWND);
+                        if h.is_null() || h == root as HWND || IsWindowVisible(h) == 0 { continue; }
+                        let edit = GetDlgItem(h, ID_DIALOG_EDIT);
+                        let focus = || {
+                            let mut info: GUITHREADINFO = std::mem::zeroed();
+                            info.cbSize = std::mem::size_of_val(&info) as u32;
+                            GetGUIThreadInfo(GetWindowThreadProcessId(h, null_mut()), &mut info);
+                            info.hwndFocus
+                        };
+                        if edit.is_null() || focus() != edit { continue; }
+                        let original = read_window_text(edit);
+                        let selection = SendMessageW(edit, EM_GETSEL, 0, 0);
+                        SendMessageW(edit, WM_CHAR, '1' as usize, 0);
+                        let prefixed = read_window_text(edit);
+                        for _ in 0..4 {
+                            let target = focus();
+                            if target.is_null() { break; }
+                            PostMessageW(target, WM_KEYDOWN, 9, 0);
+                            wait();
+                        }
+                        let returned = focus() == edit;
+                        SendMessageW(edit, WM_CHAR, '2' as usize, 0);
+                        let edited = read_window_text(edit);
+                        PostMessageW(edit, WM_KEYDOWN, if accept { 13 } else { 27 }, 0);
+                        wait();
+                        if IsWindow(h) != 0 { PostMessageW(h, WM_CLOSE, 0, 0); }
+                        return (original, selection, prefixed, returned, edited);
+                    }
+                    let h = GetLastActivePopup(root as HWND);
+                    if !h.is_null() && h != root as HWND { PostMessageW(h, WM_CLOSE, 0, 0); }
+                    panic!("Pole zmiany nazwy nie uzyskało fokusu");
+                });
+                let answer = show_rename_dialog(owner, name, None);
+                let (original, selection, prefixed, returned, edited) = keys.join().unwrap();
+                assert_eq!(original, name);
+                assert_eq!(selection, 0);
+                assert_eq!(prefixed, format!("1{name}"));
+                assert!(returned);
+                assert_eq!(edited, format!("12{name}"));
+                assert_eq!(answer, accept.then(|| format!("12{name}")));
+                assert_eq!(GetFocus(), owner);
+            }
+            DestroyWindow(owner);
+        }).join();
+        assert_ne!(CloseDesktop(desktop), 0);
+        result.unwrap();
     }
 }

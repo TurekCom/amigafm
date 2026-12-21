@@ -242,7 +242,10 @@ Pobierz najnowszy plik `AmigaFM-Setup-*.exe` z sekcji Releases i uruchom instala
 - Ctrl+C – kopiuj widoczne zaznaczenie lub wskazaną pozycję.
 - Ctrl+X – wytnij widoczne zaznaczenie lub wskazaną pozycję.
 - Ctrl+V – wklej do folderu w aktywnym panelu.
-- `F2` – zmień nazwę pliku lub folderu. Fokus trafia do pola „Nowa nazwa”.
+- `F2` – zmień nazwę pliku lub folderu. Pole „Nowa nazwa” zawiera dotychczasową nazwę wraz z rozszerzeniem. Kursor jest na początku. Wpisz prefiks, aby dopisać go przed nazwą.
+- `Ctrl+A` – w polu zmiany nazwy zaznacz całość razem z rozszerzeniem, aby zastąpić cały tekst.
+- `Enter` – zatwierdź zmianę nazwy.
+- `Escape` – anuluj zmianę nazwy.
 - `F7` – utwórz folder. Fokus trafia do pola „Nazwa folderu”.
 - `F3` – otwórz podgląd dokumentu, tekstu lub odtwarzacz wskazanego pliku.
 - `Shift+F3` – włącz lub wyłącz odtwarzanie multimediów w tle.
@@ -350,6 +353,8 @@ Kopiowanie plików i folderów między lokalizacjami obsługiwanymi przez Window
 - `Ctrl+F5` – sortuj według daty modyfikacji.
 - `Ctrl+F6` – sortuj według rozmiaru.
 
+Rozszerzenie jest częścią pełnej nazwy pliku. Menu Widok pozwala dodatkowo włączyć „Pokaż typ elementu”, „Pokaż datę utworzenia” i „Pokaż datę modyfikacji”. Te ustawienia decydują o treści wierszy. Sortowanie ustala ich kolejność.
+
 Wybór innego kryterium zaczyna od kierunku rosnącego. Wybór bieżącego kryterium odwraca kierunek. Menu Widok pozwala wskazać kierunek wprost i sortować również według typu pliku lub daty utworzenia. Oba panele używają wspólnej kolejności z zachowaniem filtru, zaznaczeń i wskazanego pliku. Skróty można zmienić w Ustawieniach na karcie „Skróty klawiszowe”.
 
 Jeśli uruchomisz lub ponownie uruchomisz NVDA przy otwartej Amiga FM, czytnik zacznie odczytywać kolejne komunikaty programu.
@@ -426,7 +431,8 @@ Oba polecenia działają w wynikach wyszukiwania, w historii Ctrl+H, w nowych i 
 Na pliku audio `F3` otwiera odtwarzacz. Enter na przycisku „Odtwórz” uruchamia nagranie. Przycisk „Odczytaj pozycję” podaje czas, długość i prędkość, gdy te dane są dostępne.
 
 - `F1` – pokaż skróty dostępne dla bieżącego odtwarzania.
-- `Ctrl+Shift+M` – włącz lub wyłącz komunikaty odtwarzacza.
+- `Ctrl+Shift+M` – włącz lub wyłącz automatyczne komunikaty odtwarzacza. Pasek stanu pozostaje dostępny.
+- `NVDA+End` – odczytaj pasek stanu w odtwarzaczu audio. Najpierw usłyszysz bitrate, np. „128 kbps”, jeśli jest znany. Następnie czas, stan odtwarzania i dostępną informację o prędkości.
 - `Spacja` – odtwórz, wstrzymaj lub wznów z dowolnej pozycji w oknie odtwarzacza.
 - `0` do `9` – skocz do 0, 10, 20 procent i dalej do 90 procent nagrania.
 - `Home` – skocz na początek. `End` – skocz 30 sekund przed końcem.

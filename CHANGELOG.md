@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- F2 – pełna nazwa pozostaje w polu zmiany nazwy. Można dopisać prefiks bez zastępowania reszty tekstu. Powrót do pola zachowuje położenie kursora.
+- NVDA+End – w podglądzie audio pasek stanu zaczyna się od dostępnego bitrate w kbps, potem podaje czas i stan odtwarzania.
 
 - Przy kopiowaniu i przenoszeniu nowego folderu do chmury Amiga FM przygotowuje go poza synchronizacją, gdy jest to możliwe. Jeżeli katalog tymczasowy jest na innym dysku lub Windows blokuje zmianę nazwy, program zapisuje pliki bezpośrednio w nowym folderze. Po przerwaniu ostrzega o możliwej niepełnej kopii. Przy przenoszeniu między kontami sprawdza treść lokalnej kopii przed usunięciem źródła.
 - Po powrocie do okna pytania fokus wraca do przycisku. Kolejna próba zamknięcia nie nakłada drugiego pytania na trwającą operację. Aktualizator sprawdza pobrany instalator w wątku roboczym.

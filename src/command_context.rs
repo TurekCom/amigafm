@@ -163,10 +163,10 @@ impl AppState {
             PanelAction::InvertMarks => "Odwróć zaznaczenie",
             PanelAction::SwitchPanel => "Przełącz do drugiego panelu",
             PanelAction::ContextMenu => "Pokaż menu kontekstowe Amiga FM. Na końcu jest klasyczne menu kontekstowe Windows, jeśli jest dostępne",
-            PanelAction::Rename if archive => "Zmień nazwę pliku lub folderu w archiwum. Ctrl+Z przywraca poprzednią nazwę w tej sesji",
+            PanelAction::Rename if archive => "Zmień nazwę pliku lub folderu w archiwum. Kursor jest na początku dotychczasowej nazwy. Ctrl+Z przywraca poprzednią nazwę w tej sesji",
             PanelAction::Rename if remote.as_ref().is_some_and(|location| location.resource.protocol == NetworkProtocol::WebDav) =>
-                "Zmień nazwę na serwerze WebDAV. Ctrl+Z może przywrócić poprzednią nazwę pliku, gdy serwer potwierdzi jego wersję",
-            PanelAction::Rename => "Zmień nazwę wskazanego pliku lub folderu",
+                "Zmień nazwę na serwerze WebDAV. Kursor jest na początku dotychczasowej nazwy. Ctrl+Z może przywrócić poprzednią nazwę pliku, gdy serwer potwierdzi jego wersję",
+            PanelAction::Rename => "Zmień nazwę wskazanego pliku lub folderu. Kursor jest na początku dotychczasowej nazwy. Ctrl+A zaznacza całość",
             PanelAction::Copy if archive => {
                 "Wypakuj wskazane pozycje z archiwum do drugiego panelu. Fokus zostaje w panelu źródłowym"
             }
