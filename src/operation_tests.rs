@@ -1783,6 +1783,8 @@ fn transfer_status_starts_with_the_pending_step_and_reports_bytes_before_publica
     let (mut progress, _) = network_transfer_progress(None, 100);
     progress.report_saved_counts = true;
     let file = Path::new("Dokumenty").join("Łódź.mp3");
+    progress.update("Sprawdzam foldery źródłowe i docelowe.", None, None);
+    progress.last_sent = Instant::now();
     progress.update("Otwieram plik źródłowy.", Some(&file), None);
     assert_eq!(progress.last_lines[0], "Otwieram plik źródłowy.");
     assert!(progress.last_lines[1].contains("Łódź.mp3"));

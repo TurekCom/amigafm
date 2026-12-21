@@ -15572,15 +15572,17 @@ impl ProgressReporter {
     fn send_update_if_due(&mut self, force: bool) {
         let measured = self.measurements();
         let value = measured.percent;
+        // Opening a cloud file can block before the next progress tick.
+        let before_transfer = self.report_saved_counts && measured.transferred.bytes == 0
+            && measured.transferred.files == 0 && measured.transferred.directories == 0;
         if !force
+            && !before_transfer
             && value == self.last_percent
             && self.last_sent.elapsed() < Duration::from_millis(250)
         {
             return;
         }
-        let lines = if self.report_saved_counts && measured.transferred.bytes == 0
-            && measured.transferred.files == 0 && measured.transferred.directories == 0
-        {
+        let lines = if before_transfer {
             let mut lines = vec![self.status.clone()];
             if let Some(path) = self.current.as_deref() {
                 lines.push(format!("Bieżący element: {}", display_name(path)));
@@ -22244,7 +22246,6 @@ unsafe fn copy_local_payload(
     }
     let metadata = fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() || metadata.is_file() {
-        progress.update("Kopiowanie pliku.", Some(source), Some(destination));
         return copy_file_with_progress(source, temporary, destination, progress);
     }
 
