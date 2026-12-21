@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+
+## 0.6.2 - 2026-12-21
+
 - F2 – pełna nazwa pozostaje w polu zmiany nazwy. Można dopisać prefiks bez zastępowania reszty tekstu. Powrót do pola zachowuje położenie kursora.
 - NVDA+End – w podglądzie audio pasek stanu zaczyna się od dostępnego bitrate w kbps, potem podaje czas i stan odtwarzania.
 
