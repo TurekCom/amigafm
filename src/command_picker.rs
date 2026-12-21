@@ -368,6 +368,7 @@ struct Picker<'a> {
     nvda: &'a NvdaController,
     visible: Vec<usize>,
     name_jump: NameJump,
+    return_focus: HWND,
     query: HWND,
     list: HWND,
     accept: HWND,
@@ -625,6 +626,7 @@ unsafe fn show_dialog<'a>(
         nvda,
         visible: Vec::new(),
         name_jump: NameJump::default(),
+        return_focus: null_mut(),
         query: null_mut(),
         list: null_mut(),
         accept: null_mut(),
@@ -634,9 +636,10 @@ unsafe fn show_dialog<'a>(
         done: false,
         result: None,
     };
-    EnableWindow(owner, 0);
+    // Keep ownership for modality, but give the destination its own switcher entry.
+    let transfer = matches!(mode, Mode::TransferDestinations { .. });
     let hwnd = CreateWindowExW(
-        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT | if transfer { WS_EX_APPWINDOW } else { 0 },
         wide(CLASS).as_ptr(),
         wide(mode.title()).as_ptr(),
         WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
@@ -650,10 +653,9 @@ unsafe fn show_dialog<'a>(
         (&mut state as *mut Picker<'_>).cast(),
     );
     if hwnd.is_null() {
-        EnableWindow(owner, 1);
-        SetFocus(previous_focus);
         return Err(last_error_message("nie udało się otworzyć listy poleceń"));
     }
+    EnableWindow(owner, 0);
     if let Some(favorite_list) = &state.favorite_list {
         let query = wide(&favorite_list.position.query);
         let row = favorite_list.position.row;
@@ -796,6 +798,13 @@ unsafe fn show_dialog<'a>(
                 continue;
             }
             let focus = GetFocus();
+            if destination_clipboard_key(mode, focus == state.query, message.wParam, panel_key_modifiers()) {
+                // A panel key must neither accept the selection nor replace the clipboard.
+                if message.lParam & (1 << 30) == 0 {
+                    state.nvda.speak(destination_hint(mode));
+                }
+                continue;
+            }
             if mode.file_history() && state.handle_history_key(&message, focus) {
                 continue;
             }
@@ -803,7 +812,8 @@ unsafe fn show_dialog<'a>(
                 VK_ESCAPE => break,
                 VK_F1 if matches!(mode, Mode::TransferDestinations { .. }) => {
                     state.nvda.speak(&format!(
-                        "Strzałki wybierają folder, Enter zatwierdza. {} {}",
+                        "Strzałki wybierają folder, Enter zatwierdza. {} {} {}",
+                        destination_hint(mode),
                         numbered_choices::instruction(state.entries.len(), state.require_enter),
                         name_jump::PICKER_HELP,
                     ));
@@ -1902,6 +1912,21 @@ fn matching_pattern_entries(entries: &[Entry], pattern: &Pattern, mode: Mode) ->
     }).collect()
 }
 
+fn destination_hint(mode: Mode) -> &'static str {
+    match mode {
+        Mode::TransferDestinations { frequent: true, .. } =>
+            "Wybierz folder docelowy. Escape wraca do listy celów bez zmiany schowka.",
+        _ => "Wybierz folder docelowy. Escape wraca do panelu bez zmiany schowka.",
+    }
+}
+
+fn destination_clipboard_key(mode: Mode, editing: bool, key: WPARAM, modifiers: Modifiers) -> bool {
+    matches!(mode, Mode::TransferDestinations { .. })
+        && !editing
+        && matches!(modifiers, Modifiers::CONTROL | Modifiers::CONTROL_SHIFT)
+        && [b'C', b'X', b'V'].map(WPARAM::from).contains(&key)
+}
+
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -1922,6 +1947,31 @@ unsafe extern "system" fn window_proc(
     let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Picker<'_>;
     if let Some(state) = state.as_mut() {
         match message {
+            WM_ACTIVATE if matches!(state.mode, Mode::TransferDestinations { .. }) => {
+                if loword(wparam as u32) == 0 {
+                    let focus = GetFocus();
+                    if IsChild(hwnd, focus) != 0 {
+                        state.return_focus = focus;
+                    }
+                }
+                return DefWindowProcW(hwnd, message, wparam, lparam);
+            }
+            WM_SETFOCUS if matches!(state.mode, Mode::TransferDestinations { .. }) && !state.done => {
+                let previous = state.return_focus;
+                let focus = if !previous.is_null() && IsChild(hwnd, previous) != 0
+                    && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(previous) != 0
+                {
+                    previous
+                } else if state.visible.is_empty() {
+                    state.query
+                } else {
+                    state.list
+                };
+                if !focus.is_null() {
+                    SetFocus(focus);
+                }
+                return 0;
+            }
             WM_CONTEXTMENU if state.result_view().is_some() && wparam as HWND == state.list && lparam as u32 == u32::MAX => {
                 if state.result_help {
                     state.nvda.speak("Otwórz operacje na wynikach");
@@ -2152,7 +2202,7 @@ mod tests {
                     announce: false, edit: &mut edit }),
                 favorite_help: false, result_help: false, range_selection: None, require_enter: false, announce_history: false,
                 index: None, watched: None, watch_scan: None, files: None, details: None, nvda: &nvda,
-                visible: Vec::new(), name_jump: NameJump::default(), query: null_mut(), list,
+                visible: Vec::new(), name_jump: NameJump::default(), return_focus: null_mut(), query: null_mut(), list,
                 accept: null_mut(), manage: null_mut(), favorite_views: [null_mut(); FavoriteView::OPTIONS.len()],
                 close: null_mut(), done: false, result: None,
             };
@@ -2311,6 +2361,24 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_shortcuts_in_destination_lists_leave_the_search_edit_and_other_views_alone() {
+        for moving in [false, true] {
+            for frequent in [false, true] {
+                let mode = Mode::TransferDestinations { frequent, moving };
+                for key in [b'C', b'X', b'V'].map(WPARAM::from) {
+                    for modifiers in [Modifiers::CONTROL, Modifiers::CONTROL_SHIFT] {
+                        assert!(destination_clipboard_key(mode, false, key, modifiers));
+                        assert!(!destination_clipboard_key(mode, true, key, modifiers));
+                        assert!(!destination_clipboard_key(Mode::RecentFiles, false, key, modifiers));
+                    }
+                    assert!(!destination_clipboard_key(mode, false, key, Modifiers::NONE));
+                }
+                assert!(!destination_clipboard_key(mode, false, b'A' as usize, Modifiers::CONTROL));
+            }
+        }
+    }
+
+    #[test]
     fn both_transfer_views_match_unaccented_names_without_changing_labels_or_keys() {
         let entries = [
             Entry { search_name: Some(r"D:\Archiwum".into()), label: "Archiwum".into(), target: Target::Choice(0) },
@@ -2322,5 +2390,93 @@ mod tests {
             assert_eq!(matching_entries(&entries, "zazolc zlecenia", mode), vec![1]);
             assert_eq!(numbered_choices::label(1, &entries[1].label), "2. Zlecenia");
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Tworzy okna wyłącznie na oddzielnym pulpicie testowym"]
+fn transfer_picker_keyboard_reactivation_cancel_and_reopen() {
+    use std::{thread, time::Duration};
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CloseDesktop, CreateDesktopW, SetThreadDesktop, DESKTOP_CREATEMENU,
+        DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    unsafe {
+        let desktop = CreateDesktopW(
+            wide(&format!("AmigaTransfer{}", std::process::id())).as_ptr(),
+            null(), null(), 0, DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU
+                | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, null(),
+        );
+        assert!(!desktop.is_null());
+        let id = desktop as usize;
+        let result = thread::spawn(move || {
+            assert_ne!(SetThreadDesktop(id as _), 0);
+            register().unwrap();
+            let owner = CreateWindowExW(
+                0, wide("STATIC").as_ptr(), wide("Test").as_ptr(), WS_OVERLAPPEDWINDOW,
+                0, 0, 400, 200, null_mut(), null_mut(), GetModuleHandleW(null()), null_mut(),
+            );
+            assert!(!owner.is_null());
+            ShowWindow(owner, SW_SHOW);
+            SetFocus(owner);
+            let rows = ["Muzyka", "Dokumenty"].into_iter().enumerate()
+                .map(|(i, label)| Entry { label: label.to_owned(), search_name: None, target: Target::Choice(i) })
+                .collect::<Vec<_>>();
+            for moving in [false, true, false] {
+                let mode = Mode::TransferDestinations { moving, frequent: false };
+                let root = owner as usize;
+                let keys = thread::spawn(move || {
+                    assert_ne!(SetThreadDesktop(id as _), 0);
+                    let wait = || thread::sleep(Duration::from_millis(40));
+                    let owner = root as HWND;
+                    for _ in 0..100 {
+                        wait();
+                        let h = GetWindow(owner, GW_ENABLEDPOPUP);
+                        if h.is_null() || h == owner || IsWindowVisible(h) == 0 { continue; }
+                        let list = GetDlgItem(h, RESULT_ID as i32);
+                        let focus = || {
+                            let mut info: GUITHREADINFO = std::mem::zeroed();
+                            info.cbSize = std::mem::size_of_val(&info) as u32;
+                            GetGUIThreadInfo(GetWindowThreadProcessId(h, null_mut()), &mut info);
+                            info.hwndFocus
+                        };
+                        if list.is_null() || focus() != list { continue; }
+                        let caption = read_window_text(h);
+                        let owned = GetWindow(h, GW_OWNER) == owner && IsWindowEnabled(owner) == 0;
+                        let switchable = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_APPWINDOW != 0;
+                        PostMessageW(list, WM_KEYDOWN, VK_DOWN as usize, 0);
+                        wait();
+                        let row = SendMessageW(list, LB_GETCURSEL, 0, 0);
+                        PostMessageW(list, WM_KEYDOWN, VK_TAB as usize, 0);
+                        wait();
+                        let before = focus();
+                        // Replay the activation messages without switching the user's desktop.
+                        SendMessageW(h, WM_ACTIVATE, WA_INACTIVE as usize, 0);
+                        SendMessageW(h, WM_SETFOCUS, 0, 0);
+                        let restored = before != list && IsChild(h, before) != 0 && focus() == before;
+                        PostMessageW(h, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+                        for _ in 0..50 {
+                            wait();
+                            if IsWindow(h) == 0 { break; }
+                        }
+                        if IsWindow(h) != 0 { PostMessageW(h, WM_CLOSE, 0, 0); }
+                        return Some((caption, owned, switchable, row, restored));
+                    }
+                    let h = GetWindow(owner, GW_ENABLEDPOPUP);
+                    if !h.is_null() && h != owner { PostMessageW(h, WM_CLOSE, 0, 0); }
+                    None
+                });
+                let answer = show(owner, mode, &rows, &NvdaController::silent()).unwrap();
+                assert!(answer.is_none());
+                assert_eq!(keys.join().unwrap(), Some((mode.title().to_owned(), true, true, 1, true)));
+                assert_ne!(IsWindowEnabled(owner), 0);
+                assert_eq!(GetFocus(), owner);
+            }
+            DestroyWindow(owner);
+        }).join();
+        CloseDesktop(desktop);
+        result.unwrap();
     }
 }

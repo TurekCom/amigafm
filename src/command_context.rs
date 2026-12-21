@@ -279,13 +279,13 @@ impl AppState {
             PanelAction::CopyPath => "Skopiuj pełne ścieżki zaznaczonych pozycji jako tekst",
             PanelAction::WindowsShare => "Otwórz systemowy panel udostępniania dla wskazanego pliku",
             PanelAction::PasteToFolder => {
-                "Wybierz folder lokalny lub sieciowy dla plików ze schowka. Kopiuj do otwiera się dla skopiowanych plików, a Przenieś do dla wyciętych. Użyj strzałek, cyfry lub wyszukiwania. Po wycięciu możesz ponowić wklejenie pominiętych pozycji. Przy zgodnych nazwach sprawdź rozmiary i daty. Wybranie „Zachowaj obie wersje” dodaje numer do nazwy. W chmurze poprzednia wersja po zastąpieniu może pozostać obok pliku. Między folderami różnych chmur program porównuje lokalną kopię przed usunięciem źródła. Przy blokadzie ponawia próbę"
+                "Wybierz folder lokalny lub sieciowy dla plików ze schowka. Escape zamyka listę celów bez zmiany schowka. Alt+Tab pozwala do niej wrócić. Kopiuj do otwiera się dla skopiowanych plików, a Przenieś do dla wyciętych. Użyj strzałek, cyfry lub wyszukiwania. Po wycięciu możesz ponowić wklejenie pominiętych pozycji. Przy zgodnych nazwach sprawdź rozmiary i daty. Wybranie „Zachowaj obie wersje” dodaje numer do nazwy. W chmurze poprzednia wersja po zastąpieniu może pozostać obok pliku. Między folderami różnych chmur program porównuje lokalną kopię przed usunięciem źródła. Przy blokadzie ponawia próbę"
             }
             PanelAction::CopyToFolder => {
-                "Skopiuj zaznaczone pliki do wskazanego folderu lokalnego lub sieciowego. Szukaj bez polskich znaków albo wybierz cel cyfrą lub strzałkami. Po udanych transferach dostępne są najczęściej używane cele"
+                "Skopiuj zaznaczone pliki do wskazanego folderu lokalnego lub sieciowego. Escape zamyka listę celów bez zmiany schowka. Alt+Tab pozwala do niej wrócić. Szukaj bez polskich znaków albo wybierz cel cyfrą lub strzałkami. Po udanych transferach dostępne są najczęściej używane cele"
             }
             PanelAction::MoveToFolder => {
-                "Przenieś zaznaczone pliki do wskazanego folderu lokalnego lub sieciowego. Skrót w panelu wybiera te pliki, gdy schowek nie zawiera plików. Szukaj bez polskich znaków albo wybierz cel cyfrą lub strzałkami. Po udanych transferach dostępne są najczęściej używane cele. Jeśli przenoszenie wymaga kopii, wykrycie zmiany źródła wstrzymuje jego usunięcie. Przy zgodnych nazwach sprawdź rozmiary i daty. Wybranie „Zachowaj obie wersje” dodaje numer do nazwy. W chmurze poprzednia wersja po zastąpieniu może pozostać obok pliku. Między folderami różnych chmur program porównuje lokalną kopię przed usunięciem źródła. Przy blokadzie ponawia próbę"
+                "Przenieś zaznaczone pliki do wskazanego folderu lokalnego lub sieciowego. Escape zamyka listę celów bez zmiany schowka. Alt+Tab pozwala do niej wrócić. Skrót w panelu wybiera te pliki, gdy schowek nie zawiera plików. Szukaj bez polskich znaków albo wybierz cel cyfrą lub strzałkami. Po udanych transferach dostępne są najczęściej używane cele. Jeśli przenoszenie wymaga kopii, wykrycie zmiany źródła wstrzymuje jego usunięcie. Przy zgodnych nazwach sprawdź rozmiary i daty. Wybranie „Zachowaj obie wersje” dodaje numer do nazwy. W chmurze poprzednia wersja po zastąpieniu może pozostać obok pliku. Między folderami różnych chmur program porównuje lokalną kopię przed usunięciem źródła. Przy blokadzie ponawia próbę"
             }
             PanelAction::MediaPreview if archive => {
                 "Włącz lub wyłącz odtwarzanie w tle podczas poruszania się po nagraniach w archiwum"
@@ -2767,7 +2767,7 @@ mod tests {
                 Modifiers::CONTROL_SHIFT,
                 "Ctrl+Shift+C",
                 "Kopiuj do wybranego folderu…",
-                "Skopiuj zaznaczone pliki do wskazanego folderu lokalnego lub sieciowego. Szukaj bez polskich znaków albo wybierz cel cyfrą lub strzałkami. Po udanych transferach dostępne są najczęściej używane cele",
+                "Skopiuj zaznaczone pliki do wskazanego folderu lokalnego lub sieciowego. Escape zamyka listę celów bez zmiany schowka. Alt+Tab pozwala do niej wrócić. Szukaj bez polskich znaków albo wybierz cel cyfrą lub strzałkami. Po udanych transferach dostępne są najczęściej używane cele",
             ),
             (
                 &panel_commands::WINDOWS_SHARE,

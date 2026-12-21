@@ -3246,6 +3246,10 @@ impl ProgressDialogOptions {
         }
     }
 
+    fn preparation() -> Self {
+        Self { auto_close_on_retryable_error: false, ..Self::file_transfer() }
+    }
+
     fn closes_for_sftp_retry(self, outcome: &WorkerOutcome) -> bool {
         self.auto_close_on_retryable_error
             && matches!(outcome, WorkerOutcome::Error(message) if is_sftp_retry_message(message))
@@ -7177,19 +7181,11 @@ impl AppState {
         let local_moves = Arc::new(Mutex::new(Vec::new()));
         let partial_destination = Arc::new(Mutex::new(None::<PathBuf>));
         let failed_reversible_replacement = Arc::new(AtomicBool::new(false));
-        let initial_lines = build_progress_lines(
-            if move_mode {
-                "przenoszenie"
-            } else {
-                "kopiowanie"
-            },
-            "Przygotowanie operacji.",
-            None,
-            Some(&destination_dir),
-            ItemCounts::default(),
-            counts,
-            Duration::default(),
-        );
+        let initial_lines = vec![
+            "Sprawdzam foldery źródłowe i docelowe.".to_owned(),
+            format!("Do {}: {}", if move_mode { "przeniesienia" } else { "skopiowania" }, counts_description(counts)),
+            format!("Cel: {destination_label}"),
+        ];
         let progress_options = ProgressDialogOptions::file_transfer();
         let (outcome, result_shown) = loop {
             let progress_source_remote = source_remote.clone();
@@ -10006,6 +10002,7 @@ impl AppState {
             ProgressDialogOptions {
                 auto_close_on_success: true,
                 defer_open: !self.view_options.confirm_recycle,
+                details_on_request: true,
                 ..Default::default()
             },
             move |progress_hwnd, sender, cancel_flag, conflict_receiver| {
@@ -11006,7 +11003,17 @@ unsafe extern "system" fn main_window_proc(
             0
         }
         WM_SETFOCUS => {
-            if let Some(app) = app_state_mut(hwnd) {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SetActiveWindow};
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindow, GW_ENABLEDPOPUP};
+            if IsWindowEnabled(hwnd) == 0 {
+                // GetLastActivePopup can be the disabled main window after switching away.
+                let dialog = GetWindow(hwnd, GW_ENABLEDPOPUP);
+                if !dialog.is_null() && dialog != hwnd && IsWindowVisible(dialog) != 0
+                    && GetForegroundWindow() == hwnd
+                {
+                    SetActiveWindow(dialog);
+                }
+            } else if let Some(app) = app_state_mut(hwnd) {
                 SetFocus(app.panels[app.active_panel].list_hwnd);
             }
             0
@@ -11026,6 +11033,11 @@ unsafe extern "system" fn main_window_proc(
             0
         }
         WM_PANEL_ACTION => {
+            // Modal loops dispatch posted messages too. A second queued panel
+            // shortcut must not start another transfer behind the first dialog.
+            if windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd) == 0 {
+                return 0;
+            }
             if let Some(action) = PanelAction::from_wparam(wparam) {
                 if let Some(app) = app_state_mut(hwnd) {
                     app.handle_panel_action(lparam as usize, action);
@@ -13615,11 +13627,25 @@ unsafe extern "system" fn progress_dialog_proc(
             }
             0
         }
+        WM_SETFOCUS => {
+            if let Some(state) = progress_dialog_state_mut(hwnd)
+                && state.options.details_on_request && !state.action_hwnd.is_null() && !state.done
+                && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(state.action_hwnd) != 0
+            {
+                SetFocus(state.action_hwnd);
+            }
+            0
+        }
         windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam == PROGRESS_SHOW_TIMER => {
             KillTimer(hwnd, PROGRESS_SHOW_TIMER);
             if let Some(state) = progress_dialog_state_mut(hwnd) && state.running {
-                ShowWindow(hwnd, SW_SHOW);
-                SetFocus(state.action_hwnd);
+                // A slow device can finish checking after the user has left the application.
+                if GetForegroundWindow() == state.owner {
+                    ShowWindow(hwnd, SW_SHOW);
+                    SetFocus(state.action_hwnd);
+                } else {
+                    ShowWindow(hwnd, windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE);
+                }
             }
             0
         }
@@ -13800,6 +13826,7 @@ unsafe extern "system" fn progress_dialog_proc(
                         if should_auto_close || should_auto_close_retryable {
                             let owner = state.owner;
                             state.done = true;
+                            EnableWindow(owner, 1);
                             DestroyWindow(hwnd);
                             if !should_auto_close_retryable && !speech.is_empty() {
                                 if let Some(app) = numbered_choices::owner_app(owner) {
@@ -15551,7 +15578,18 @@ impl ProgressReporter {
         {
             return;
         }
-        let lines = self.current_lines(measured);
+        let lines = if self.report_saved_counts && measured.transferred.bytes == 0
+            && measured.transferred.files == 0 && measured.transferred.directories == 0
+        {
+            let mut lines = vec![self.status.clone()];
+            if let Some(path) = self.current.as_deref() {
+                lines.push(format!("Bieżący element: {}", display_name(path)));
+            }
+            lines.push(format!("Łącznie: {}", counts_description(self.total)));
+            lines
+        } else {
+            self.current_lines(measured)
+        };
         if !force && lines == self.last_lines {
             return;
         }
@@ -15639,7 +15677,9 @@ where
     }
     let dialog_visibility = if options.defer_open { 0 } else { WS_VISIBLE };
     let hwnd = CreateWindowExW(
-        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT | if options.details_on_request {
+            windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_APPWINDOW
+        } else { 0 },
         wide(PROGRESS_DIALOG_CLASS).as_ptr(),
         wide(title).as_ptr(),
         WS_CAPTION | WS_SYSMENU | dialog_visibility | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
@@ -15781,12 +15821,7 @@ unsafe fn run_read_only_worker<T: Send + 'static>(
         title,
         lines,
         Some(nvda),
-        ProgressDialogOptions {
-            auto_close_on_success: true,
-            auto_close_on_cancel: true,
-            defer_open: true,
-            ..ProgressDialogOptions::default()
-        },
+        ProgressDialogOptions::preparation(),
         move |hwnd, sender, stop_waiting, _| {
             let (outcome, speech) = match wait_for_read_only_work(receiver, &stop_waiting) {
                 Ok(Some(value)) => {
@@ -16963,12 +16998,13 @@ fn build_measured_progress_lines(
             eta.map(format_duration)
                 .unwrap_or_else(|| "nieznane".to_string())
         ),
-        format!("Pliki: {} z {}", measured.saved.files, total.files),
-        format!(
-            "Katalogi: {} z {}",
-            measured.saved.directories, total.directories
-        ),
     ];
+    if total.files != 0 || measured.saved.files != 0 {
+        lines.push(format!("Pliki: {} z {}", measured.saved.files, total.files));
+    }
+    if total.directories != 0 || measured.saved.directories != 0 {
+        lines.push(format!("Katalogi: {} z {}", measured.saved.directories, total.directories));
+    }
     if let Some(path) = current {
         lines.insert(2, format!("Bieżący element: {}", path.display()));
     }
@@ -22365,6 +22401,7 @@ unsafe fn copy_file_with_progress(
     destination: &Path,
     progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
+    progress.update("Otwieram plik źródłowy.", Some(source), Some(destination));
     let mut input = transfer_io::cloud_move::retry_busy(&progress.cancel_flag, || fs::File::open(source))?;
     let source_before = input.metadata()?;
     let streams = ntfs_streams::Snapshot::capture(&input)?;
@@ -22403,6 +22440,7 @@ unsafe fn copy_file_with_progress(
     {
         return Err(io::Error::other("Plik źródłowy zmienił się podczas kopiowania"));
     }
+    progress.update("Kończę zapis kopii.", Some(source), Some(destination));
     output.sync_all()?;
     if omit_mark {
         use std::io::Seek;

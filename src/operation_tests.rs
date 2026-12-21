@@ -1774,3 +1774,22 @@ fn item_based_progress_and_cancel_follow_the_same_contract() {
         io::ErrorKind::Other
     );
 }
+
+#[test]
+fn transfer_status_starts_with_the_pending_step_and_reports_bytes_before_publication() {
+    for options in [ProgressDialogOptions::file_transfer(), ProgressDialogOptions::preparation()] {
+        assert!(options.details_on_request && options.defer_open && options.auto_close_on_cancel);
+    }
+    let (mut progress, _) = network_transfer_progress(None, 100);
+    progress.report_saved_counts = true;
+    let file = Path::new("Dokumenty").join("Łódź.mp3");
+    progress.update("Otwieram plik źródłowy.", Some(&file), None);
+    assert_eq!(progress.last_lines[0], "Otwieram plik źródłowy.");
+    assert!(progress.last_lines[1].contains("Łódź.mp3"));
+    assert!(!progress.last_lines.iter().any(|line| line.contains("0 z ") || line.contains("Procent")));
+    progress.add_counts(ItemCounts { bytes: 42, ..Default::default() }, "Kopiuję.", Some(&file), None);
+    progress.force_update();
+    assert!(progress.last_lines.iter().any(|line| line.contains("42%")));
+    assert!(!progress.last_lines.iter().any(|line| line.contains("0 z 0")));
+    assert_eq!(progress.measurements().saved.files, 0);
+}

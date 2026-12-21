@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Okno wyboru celu kopiowania lub przenoszenia jest dostępne w przełączniku okien. Po powrocie zachowuje fokus. Na liście celów skróty schowka przypominają o wyjściu do panelu.
+- Przygotowanie transferu udostępnia szczegóły na żądanie. Można sprawdzić etap otwierania pliku, zanim ruszy licznik danych. Puste liczniki „0 z 0” są pomijane.
+
 ## 0.6.2 - 2026-12-21
 
 - F2 – pełna nazwa pozostaje w polu zmiany nazwy. Można dopisać prefiks bez zastępowania reszty tekstu. Powrót do pola zachowuje położenie kursora.

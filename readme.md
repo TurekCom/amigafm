@@ -474,6 +474,15 @@ Po `Shift+F4` wpisz w polu „Nazwa pliku” na przykład `Plan.md`. Enter lub `
 
 W menu Edycja, menu kontekstowym i palecie są także polecenia „Kopiuj do wybranego folderu…” i „Przenieś do wybranego folderu…”. Fokus od razu trafia na pierwszy cel, np. „1. Dane geograficzne”. Strzałki wybierają kolejny folder, a F1 wyjaśnia cyfry i wyszukiwanie. Lista obejmuje drugi panel, ulubione, ostatnie cele transferów i polecenie „Wpisz ścieżkę folderu…”. Pełna ścieżka rozróżnia cele o tej samej nazwie. Można jej użyć do wyszukania folderu. Potwierdzenie po wyborze pokazuje źródło i cel.
 
+Okno „Kopiuj do” lub „Przenieś do” czeka na wybór celu. W tym czasie panel jest niedostępny, a transfer jeszcze się nie rozpoczął. Po powrocie do okna można kontynuować wybór. Skróty schowka na liście celów przypominają, jak wrócić. W polu szukania działają na tekście.
+
+- Alt+Tab – znajdź okno wyboru folderu lub trwającej operacji.
+- Escape – zamknij listę celów bez zmiany schowka. Na liście najczęstszych celów wróć o jeden poziom.
+- Ctrl+C – w panelu skopiuj zaznaczone pozycje lub wskazany plik do schowka.
+- Ctrl+V – w panelu wklej do otwartego folderu.
+
+Przed skopiowaniem jednego pliku sprawdź, czy w panelu nie ma innych zaznaczonych pozycji. Po skopiowaniu do schowka usłyszysz liczbę elementów.
+
 - `1–9` lub strzałki – wybierz folder albo polecenie z listy.
 - `Alt+S` lub `Shift+Tab` – przejdź do pola wyszukiwania. W tym polu cyfry wpisują się normalnie.
 - `Enter` lub `Alt+W` – zatwierdź wybraną pozycję.
@@ -549,7 +558,7 @@ Na karcie „Aplikacje według rozszerzenia” wpisz jedną grupę w każdym wie
 
 Na karcie „Ogólne” przejdź klawiszem `Tab` do pola „Odczyt procentów pozostałych operacji”. `Enter` lub `F4` rozwija listę. Strzałki zmieniają pozycję, a `Enter` ją zatwierdza. `Escape` zwija rozwiniętą listę i zachowuje wcześniejszy wybór. Po wyborze przejdź klawiszem `Tab` do „Zapisz”.
 
-Domyślna wartość to „Bez odczytu postępu”. Dla pozostałych operacji, np. tworzenia archiwum, można włączyć odczyt co 1, 5, 10 lub 25 punktów procentowych, najwyżej raz na sekundę. Szybkie kopiowanie, przenoszenie i wklejanie kończy się po powrocie do panelu. Przy dłuższym transferze okno pozwala odczytać szczegóły strzałkami albo anulować operację klawiszem `Escape`. Konflikty, błędy i nazwy plików zapisanych po wybraniu „Zachowaj obie wersje” nadal są podawane.
+Domyślna wartość to „Bez odczytu postępu”. Dla pozostałych operacji, np. tworzenia archiwum, można włączyć odczyt co 1, 5, 10 lub 25 punktów procentowych, najwyżej raz na sekundę. Szybkie kopiowanie, przenoszenie i wklejanie kończy się po powrocie do panelu. Przy dłuższym sprawdzaniu lub transferze strzałki pozwalają odczytać szczegóły na żądanie. Strzałka w górę na początku listy odczytuje pierwszy wiersz. Podczas otwierania pliku w chmurze można sprawdzić nazwę i bieżący etap. Liczba zapisanych plików może się zmienić później niż liczba przesłanych bajtów. Escape anuluje oczekiwanie na sprawdzenie lub prosi o bezpieczne przerwanie trwającego transferu. Konflikty, błędy i nazwy plików zapisanych po wybraniu „Zachowaj obie wersje” nadal są podawane.
 
 - `Tab` – przejdź do pola wyszukiwania lub kolejnej kontrolki.
 - Strzałka w dół – przejdź z pola wyszukiwania do pasujących poleceń.
