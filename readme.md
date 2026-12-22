@@ -655,11 +655,11 @@ Wykaz przechowuje do 200 wpisów dla maksymalnie 8 folderów. Przy bardzo dużym
 - Alt+Z – zapisz zmianę.
 - Escape – zamknij ustawienia bez zapisywania.
 
-Automatyczne aktualizacje są domyślnie włączone. Po udanym sprawdzeniu Amiga odczeka co najmniej dobę do następnego automatycznego sprawdzenia przy starcie. Ręczne polecenie działa także przy wyłączonej automatyce. W czasie trwającej aktualizacji pozwala usłyszeć jej wynik bez ponownego pobierania. Ustawienie dotyczy kolejnych uruchomień.
+Automatyczne aktualizacje są domyślnie włączone. Po udanym sprawdzeniu Amiga odczeka co najmniej dobę do następnego automatycznego sprawdzenia przy starcie. Po nieudanej próbie Amiga odczeka co najmniej 15 minut przed następnym sprawdzeniem przy starcie. Ręczne polecenie działa także w czasie tej przerwy i przy wyłączonej automatyce. W czasie trwającej aktualizacji pozwala usłyszeć jej wynik bez ponownego pobierania. Ustawienie dotyczy kolejnych uruchomień.
 
 Amiga pobiera przez Internet podpisane biblioteki odtwarzania BASS z serwisu Un4seen oraz stabilny pakiet do konwersji i wycinania nagrań FFmpeg i FFprobe z repozytorium GyanD na GitHubie. Weryfikuje tożsamość bibliotek, wersję, podpis wydawcy oraz sumę SHA-256 pakietu FFmpeg. Niepodpisane dodatki AAC i FX pozostają przy programie. Pandoc do konwersji dokumentów nadal aktualizuje instalator programu.
 
-Nowe wersje trafiają do folderu `%LOCALAPPDATA%\AmigaFmNative\Multimedia`. Po pobraniu uruchom Amigę ponownie. Nie musisz przerywać odtwarzania ani konwersji. Brak sieci lub nieudana weryfikacja pozostawia poprzednie wersje. Gdy plik pobrany wcześniej okaże się uszkodzony, dostępne pozostają kopie instalatora. Przy uruchomieniu jako administrator Amiga korzysta z narzędzi instalatora i wyłącza aktualizacje multimediów w profilu.
+Nowe wersje trafiają do folderu `%LOCALAPPDATA%\AmigaFmNative\Multimedia`. Po pobraniu uruchom Amigę ponownie. Nie musisz przerywać odtwarzania ani konwersji. Brak sieci lub nieudana weryfikacja pozostawia poprzednie wersje. Gdy plik pobrany wcześniej okaże się uszkodzony, Amiga może ponownie pobrać tę samą wersję i zapisać sprawdzoną kopię w osobnym folderze. Do tego czasu dostępne pozostają składniki instalatora. Przy uruchomieniu jako administrator Amiga korzysta z narzędzi instalatora i wyłącza aktualizacje multimediów w profilu.
 
 ## Aktualizacja Amiga FM
 

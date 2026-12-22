@@ -26,6 +26,47 @@ const BASS: &[&str] = &[
 const API: &str = "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest";
 const MIB: u64 = 1024 * 1024;
 const DAY: Duration = Duration::from_secs(86400);
+const RETRY_DELAY: Duration = Duration::from_secs(15 * 60);
+
+// Generation zero retains the on-disk layout of 0.6.2. Never remove,
+// overwrite or follow a broken installation while trying to repair it.
+fn generation_dir(root: &Path, stem: &str, generation: u16) -> PathBuf {
+    if generation == 0 {
+        root.join(stem)
+    } else {
+        root.join(format!("{stem}-repair-{generation}"))
+    }
+}
+
+fn publish_verified(
+    root: &Path,
+    stem: &str,
+    stage: &Path,
+    verify: impl Fn(&Path) -> bool,
+) -> io::Result<u16> {
+    for generation in 0..=128 {
+        let dir = generation_dir(root, stem, generation);
+        match fs::symlink_metadata(&dir) {
+            Ok(m) => {
+                if m.is_dir()
+                    && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                    && verify(&dir)
+                {
+                    return Ok(generation);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::rename(stage, &dir)?;
+                if !verify(&dir) {
+                    return Err(invalid());
+                }
+                return Ok(generation);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(invalid())
+}
 
 pub(super) fn unavailable() -> Option<&'static str> {
     admin_launch::elevated()
@@ -169,13 +210,15 @@ fn verified_bass(path: &Path, name: &str) -> Option<(u64, File)> {
 }
 
 fn active_bass(root: &Path, name: &str, minimum: u64) -> Option<(PathBuf, File, u64)> {
-    let version = read_small(&root.join(format!("{name}.version")))?
-        .parse::<u64>()
-        .ok()?;
+    let marker = read_small(&root.join(format!("{name}.version")))?;
+    let (version, generation) = match marker.split_once('+') {
+        Some((version, n)) => (version.parse::<u64>().ok()?, n.parse::<u16>().ok()?),
+        None => (marker.parse::<u64>().ok()?, 0),
+    };
     if version <= minimum {
         return None;
     }
-    let dir = root.join(format!("{name}-{version}"));
+    let dir = generation_dir(root, &format!("{name}-{version}"), generation);
     if is_link(&dir) || fs::read_dir(&dir).ok()?.count() != 1 {
         return None;
     }
@@ -220,21 +263,17 @@ fn install_bass(root: &Path, name: &str, base: u64, bytes: &[u8]) -> io::Result<
         return Ok(false);
     }
     drop(guard);
-    let dest = root.join(format!("{name}-{version}"));
-    if !dest.exists() {
-        fs::rename(stage.path(), &dest)?;
-    }
-    if is_link(&dest)
-        || fs::read_dir(&dest)?.count() != 1
-        || !verified_bass(&dest.join(file), name).is_some_and(|(v, _)| v == version)
-    {
-        return Err(invalid());
-    }
-    atomic_write(
-        root,
-        &format!("{name}.version"),
-        version.to_string().as_bytes(),
-    )?;
+    let generation = publish_verified(root, &format!("{name}-{version}"), stage.path(), |dir| {
+        !is_link(dir)
+            && fs::read_dir(dir).is_ok_and(|entries| entries.count() == 1)
+            && verified_bass(&dir.join(&file), name).is_some_and(|(v, _)| v == version)
+    })?;
+    let marker = if generation == 0 {
+        version.to_string()
+    } else {
+        format!("{version}+{generation}")
+    };
+    atomic_write(root, &format!("{name}.version"), marker.as_bytes())?;
     Ok(true)
 }
 
@@ -323,6 +362,8 @@ impl Release {
 
 #[derive(Serialize, Deserialize)]
 struct Pair {
+    #[serde(default)]
+    generation: u16,
     tag: String,
     digest: String,
     ffmpeg: String,
@@ -354,11 +395,18 @@ impl Pair {
         if self.digest.len() != 64 || !self.digest.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err(invalid());
         }
-        Ok(root.join(format!("ffmpeg-{}", self.digest)))
+        Ok(generation_dir(
+            root,
+            &format!("ffmpeg-{}", self.digest),
+            self.generation,
+        ))
     }
     fn open(&self, root: &Path, base: Version) -> io::Result<Active> {
         let version = version(&self.tag).ok_or_else(invalid)?;
         let dir = self.dir(root)?;
+        self.verified(dir, version, base)
+    }
+    fn verified(&self, dir: PathBuf, version: Version, base: Version) -> io::Result<Active> {
         if version <= base || is_link(&dir) || fs::read_dir(&dir)?.count() != 4 {
             return Err(invalid());
         }
@@ -404,16 +452,23 @@ fn install_pair(root: &Path, base: Version, release: &Release, bytes: &[u8]) -> 
         );
         extract(&mut zip, &member, &stage.path().join(name), limit)?;
     }
-    let pair = Pair {
+    let mut pair = Pair {
+        generation: 0,
         tag: release.tag_name.clone(),
         digest: digest.into(),
         ffmpeg: checked_tool(&stage.path().join("ffmpeg.exe"))?.1,
         ffprobe: checked_tool(&stage.path().join("ffprobe.exe"))?.1,
     };
-    let dest = pair.dir(root)?;
-    if !dest.exists() {
-        fs::rename(stage.path(), &dest)?;
+    let version = version(&pair.tag).ok_or_else(invalid)?;
+    if version <= base {
+        return Err(invalid());
     }
+    pair.generation = publish_verified(
+        root,
+        &format!("ffmpeg-{}", pair.digest),
+        stage.path(),
+        |dir| pair.verified(dir.to_owned(), version, base).is_ok(),
+    )?;
     let _guard = pair.open(root, base)?;
     let protected = protect_secret(&serde_json::to_string(&pair)?)?;
     atomic_write(root, "ffmpeg.active", protected.as_bytes())
@@ -431,11 +486,14 @@ fn update_pair(client: &Client, root: &Path, base: Version) -> io::Result<bool> 
 }
 
 fn due(root: &Path) -> bool {
-    !fs::metadata(root.join("checked"))
+    !recent(root, "checked", DAY) && !recent(root, "attempted", RETRY_DELAY)
+}
+fn recent(root: &Path, marker: &str, interval: Duration) -> bool {
+    fs::metadata(root.join(marker))
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age < DAY)
+        .is_some_and(|age| age < interval)
 }
 
 fn run(automatic: bool, interactive: bool) -> io::Result<String> {
@@ -464,6 +522,17 @@ fn run(automatic: bool, interactive: bool) -> io::Result<String> {
         .open(root.join("update.lock"))?;
     if lock.try_lock().is_err() {
         return Ok("Inne okno Amigi aktualizuje multimedia.".into());
+    }
+    // A previous instance may have finished between the first check and the lock.
+    // Throttle even a disconnected startup, but never block an explicit request.
+    if !interactive && !due(&root) {
+        return Ok(String::new());
+    }
+    atomic_write(&root, "attempted", b"1")?;
+    // The currently loaded pair is pinned. A newer verified pair may already
+    // be staged for the next process and should not be downloaded twice.
+    if let Some(staged) = saved_pair(&root, base) {
+        base = staged.version;
     }
     let client = client()?;
     let mut message = String::new();
@@ -661,6 +730,45 @@ mod tests {
     }
 
     #[test]
+    fn repair_does_not_replace_an_invalid_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let broken = root.join("sample");
+        fs::create_dir(&broken).unwrap();
+        fs::write(broken.join("old"), b"before").unwrap();
+        let stage = tempfile::tempdir_in(root).unwrap();
+        fs::write(stage.path().join("complete"), b"ok").unwrap();
+        let check = |dir: &Path| dir.join("complete").is_file();
+        assert_eq!(
+            publish_verified(root, "sample", stage.path(), check).unwrap(),
+            1
+        );
+        assert_eq!(fs::read(broken.join("old")).unwrap(), b"before");
+        let spare = tempfile::tempdir_in(root).unwrap();
+        assert_eq!(
+            publish_verified(root, "sample", spare.path(), check).unwrap(),
+            1
+        );
+        assert!(spare.path().is_dir());
+    }
+
+    #[test]
+    fn failed_attempt_only_delays_the_next_automatic_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        atomic_write(root, "attempted", b"1").unwrap();
+        assert!(!due(root));
+        assert!(!root.join("checked").exists());
+        File::options()
+            .write(true)
+            .open(root.join("attempted"))
+            .unwrap()
+            .set_modified(SystemTime::now() - RETRY_DELAY)
+            .unwrap();
+        assert!(due(root));
+    }
+
+    #[test]
     fn trusted_bass_has_expected_identity() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("x64");
         for name in BASS {
@@ -694,8 +802,13 @@ mod tests {
             assert!(!install_bass(root, name, 0, &bytes).unwrap());
             assert!(active_bass(root, name, version).is_none());
             drop(guard);
-            fs::write(path, b"tampered").unwrap();
+            fs::write(&path, b"tampered").unwrap();
             assert!(active_bass(root, name, 0).is_none());
+            assert!(install_bass(root, name, 0, &bytes).unwrap());
+            let (new, _, restored) = active_bass(root, name, 0).unwrap();
+            assert_eq!(version, restored);
+            assert_ne!(new, path);
+            assert_eq!(fs::read(path).unwrap(), b"tampered");
         }
     }
 
@@ -717,7 +830,11 @@ mod tests {
         let probe = active.dir.join("ffprobe.exe");
         assert!(fs::write(&probe, b"altered").is_err());
         drop(active);
-        fs::write(probe, b"altered").unwrap();
+        fs::write(&probe, b"altered").unwrap();
         assert!(saved_pair(root, older).is_none());
+        install_pair(root, older, &r, &bytes).unwrap();
+        let recovered = saved_pair(root, older).unwrap();
+        assert_ne!(recovered.dir, probe.parent().unwrap());
+        assert_eq!(fs::read(probe).unwrap(), b"altered");
     }
 }
