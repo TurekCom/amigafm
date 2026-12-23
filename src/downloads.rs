@@ -1,6 +1,7 @@
 use super::*;
 use reqwest::blocking::Response;
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::process::Child;
 use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
@@ -187,10 +188,60 @@ pub(super) fn ffmpeg() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("Brak FFmpeg. Zaktualizuj narzędzia multimedialne."))
 }
 
+// yt-dlp unpacks itself into TEMP and cannot clean up when its job is closed.
+// Give each run its own directory and remove those left by finished runs.
+// The lock is the standard input of yt-dlp, so it stays locked at least as long as yt-dlp runs.
+pub(super) const SCRATCH: &str = "AmigaFmYtDlp";
+
+fn scratch(root: &Path) -> io::Result<(PathBuf, fs::File)> {
+    fs::create_dir_all(root)?;
+    let dir = tempfile::Builder::new()
+        .prefix("yt-")
+        .tempdir_in(root)?
+        .keep();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(dir.join("lock"))?;
+    let root = root.to_owned();
+    thread::spawn(move || remove_finished_scratch(&root));
+    Ok((dir, lock))
+}
+
+pub(super) fn remove_finished_scratch(root: &Path) {
+    for entry in temp_cleanup::entries(root) {
+        if !entry.file_name().to_string_lossy().starts_with("yt-") {
+            continue;
+        }
+        let path = entry.path();
+        // The lock cannot be opened while either process of yt-dlp is running.
+        // Its ffmpeg does not hold the lock, but does not use this directory.
+        let finished = match fs::File::open(path.join("lock")) {
+            Ok(_) => true,
+            // A new directory without a lock yet, or one not fully removed before.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(3600))),
+            Err(_) => false,
+        };
+        if finished {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
 pub(super) fn yt_command() -> io::Result<(Command, fs::File)> {
     let (path, file) = media_update::downloader()?;
+    let (scratch, lock) = scratch(&std::env::temp_dir().join(SCRATCH)).map_err(|error| {
+        io::Error::other(format!(
+            "Nie można przygotować folderu tymczasowego dla yt-dlp. Sprawdź wolne miejsce i dostęp do folderu TEMP. {error}"
+        ))
+    })?;
     let mut cmd = Command::new(&path);
     cmd.current_dir(path.parent().unwrap())
+        .envs([("TEMP", &scratch), ("TMP", &scratch)])
         .args([
             "--ignore-config",
             "--no-plugin-dirs",
@@ -206,7 +257,7 @@ pub(super) fn yt_command() -> io::Result<(Command, fs::File)> {
             "1",
             "--no-warnings",
         ])
-        .stdin(Stdio::null())
+        .stdin(lock)
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     if let Ok(ffmpeg) = ffmpeg() {
@@ -948,6 +999,39 @@ impl AppState {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn scratch_of_a_finished_run_is_removed_and_a_running_one_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let (dead, lock) = scratch(root.path()).unwrap();
+        fs::create_dir(dead.join("_MEI1")).unwrap();
+        fs::write(dead.join("_MEI1/python.dll"), b"x").unwrap();
+        drop(lock);
+        // The child holds the lock even after our own handles are closed.
+        let (running, lock) = scratch(root.path()).unwrap();
+        fs::create_dir(running.join("_MEI1")).unwrap();
+        let mut child = Command::new("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(lock)
+            .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW_FLAG)
+            .spawn()
+            .unwrap();
+        let (_new, _lock) = scratch(root.path()).unwrap();
+        let gone = |path: &Path| {
+            (0..100).any(|_| {
+                thread::sleep(Duration::from_millis(20));
+                !path.exists()
+            })
+        };
+        assert!(gone(&dead));
+        thread::sleep(Duration::from_millis(300));
+        assert!(running.join("_MEI1").exists());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let _ = scratch(root.path()).unwrap();
+        assert!(gone(&running));
+    }
 
     #[test]
     #[ignore = "Uses the verified yt-dlp binary and a local test fixture"]
