@@ -1,12 +1,15 @@
 use super::*;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows_sys::Win32::{
-    Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
     Storage::FileSystem::{
         FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
         FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FindCloseChangeNotification,
         FindFirstChangeNotificationW, FindNextChangeNotification,
     },
-    System::Threading::WaitForSingleObject,
+    System::Threading::{
+        CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    },
     UI::{
         Input::KeyboardAndMouse::IsWindowEnabled,
         WindowsAndMessaging::{
@@ -14,6 +17,49 @@ use windows_sys::Win32::{
         },
     },
 };
+
+const SETTLE: Duration = Duration::from_millis(350);
+
+// A loader sleeps on a quiet folder until something changes, possibly for hours.
+// Canceling it therefore has to wake the thread, not only set the flag.
+pub(super) struct LoadToken {
+    canceled: AtomicBool,
+    wake: Option<OwnedHandle>,
+}
+
+impl LoadToken {
+    pub(super) fn new() -> Self {
+        let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+        Self {
+            canceled: AtomicBool::new(false),
+            wake: (!event.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(event) }),
+        }
+    }
+
+    pub(super) fn cancel(&self) {
+        self.canceled.store(true, Ordering::Release);
+        if let Some(wake) = &self.wake {
+            unsafe {
+                SetEvent(wake.as_raw_handle());
+            }
+        }
+    }
+
+    // Sleep for a while. True means that the loader was canceled.
+    fn pause(&self, time: Duration) -> bool {
+        match &self.wake {
+            Some(wake) => unsafe {
+                WaitForSingleObject(wake.as_raw_handle(), time.as_millis() as u32);
+            },
+            None => thread::sleep(time),
+        }
+        self.canceled.load(Ordering::Acquire)
+    }
+
+    pub(super) fn flag(&self) -> &AtomicBool {
+        &self.canceled
+    }
+}
 
 pub(super) struct Watch<'a> {
     path: &'a Path,
@@ -45,53 +91,94 @@ impl<'a> Watch<'a> {
         Some(Self { path, handle })
     }
 
+    fn changed(&self) -> bool {
+        unsafe { WaitForSingleObject(self.handle, 0) == WAIT_OBJECT_0 }
+    }
+
+    // Sleep until the folder changes. False means that the loader was canceled.
+    fn wait_for_change(&self, token: &LoadToken) -> bool {
+        let Some(wake) = &token.wake else {
+            while !token.pause(SETTLE) {
+                if self.changed() {
+                    return true;
+                }
+            }
+            return false;
+        };
+        let handles = [wake.as_raw_handle(), self.handle];
+        unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) == WAIT_OBJECT_0 + 1 }
+    }
+
     // Keep the original loader alive. Its cancellation token and generation also
     // guard rescan results when the user has already navigated somewhere else.
     pub(super) fn run(
         self,
-        cancel: &AtomicBool,
+        token: &LoadToken,
         owner: HWND,
         show_hidden: bool,
         sort: PanelSort,
         mut dirty: bool,
         mut publish: impl FnMut(Vec<PanelEntry>) -> bool,
     ) {
+        let cancel = token.flag();
+        let blocked = || !owner.is_null() && unsafe { IsWindowEnabled(owner) } == 0;
         let mut last_scan = Instant::now();
+        // Rescan a slow or huge folder less often, but keep it reasonably fresh.
+        let mut rest = Duration::ZERO;
+        // The notification fires once and then stays quiet until it is armed again.
+        let mut armed = true;
         while !cancel.load(Ordering::Relaxed) {
-            match unsafe { WaitForSingleObject(self.handle, 350) } {
-                WAIT_OBJECT_0 => {
-                    if unsafe { FindNextChangeNotification(self.handle) } == 0 {
-                        break;
-                    }
-                    dirty = true;
-                    // Do not wait forever for a quiet folder during a download.
-                    if last_scan.elapsed() < Duration::from_secs(2) {
-                        continue;
-                    }
+            if !dirty {
+                if !self.wait_for_change(token) {
+                    break;
                 }
-                WAIT_TIMEOUT => {}
-                _ => break,
+                dirty = true;
+                armed = false;
             }
-            if dirty && (owner.is_null() || unsafe { IsWindowEnabled(owner) } != 0) {
-                last_scan = Instant::now();
-                if cancel.load(Ordering::Relaxed) {
+            // Do not wait forever for a quiet folder during a download.
+            let mut due = last_scan.elapsed() >= rest.max(Duration::from_secs(2));
+            if !due || blocked() {
+                // Let the changes settle, waking up once for a whole burst.
+                if !armed && !self.arm() {
                     break;
                 }
-                let Ok(mut rows) = read_filesystem_entries(self.path, show_hidden, cancel) else {
-                    // Do not replace a usable listing or open an error dialog in the background.
-                    dirty = false;
+                armed = true;
+                if token.pause(SETTLE) {
+                    break;
+                }
+                if self.changed() {
+                    armed = false;
+                } else {
+                    due = last_scan.elapsed() >= rest;
+                }
+                if !due || blocked() {
                     continue;
-                };
-                if cancel.load(Ordering::Relaxed) {
-                    break;
                 }
-                sort.apply(&mut rows);
-                if !publish(rows) {
-                    break;
-                }
-                dirty = false;
+            }
+            // Arm before reading so changes during the scan are not lost.
+            if !armed && !self.arm() {
+                break;
+            }
+            armed = true;
+            last_scan = Instant::now();
+            dirty = false;
+            let Ok(mut rows) = read_filesystem_entries(self.path, show_hidden, cancel) else {
+                // Do not replace a usable listing or open an error dialog in the background.
+                continue;
+            };
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            sort.apply(&mut rows);
+            rest = (last_scan.elapsed() * 10).min(Duration::from_secs(5));
+            if !publish(rows) {
+                break;
             }
         }
+    }
+
+    fn arm(&self) -> bool {
+        unsafe { FindNextChangeNotification(self.handle) != 0 }
     }
 }
 
@@ -338,8 +425,8 @@ mod tests {
     fn watcher_reports_local_add_resize_and_removal_and_can_stop() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("recording.wav");
-        let cancel = Arc::new(AtomicBool::new(false));
-        let stop = cancel.clone();
+        let token = Arc::new(LoadToken::new());
+        let stop = token.clone();
         let root = dir.path().to_owned();
         let (tx, rx) = mpsc::channel();
         let task = thread::spawn(move || {
@@ -355,7 +442,7 @@ mod tests {
             );
         });
         let next = || {
-            rx.recv_timeout(Duration::from_secs(8))
+            rx.recv_timeout(Duration::from_secs(20))
                 .expect("folder update")
         };
         assert!(next().is_none());
@@ -367,7 +454,75 @@ mod tests {
         assert_eq!(next().unwrap()[0].size_bytes, Some(6));
         fs::remove_file(&path).unwrap();
         assert!(next().unwrap().is_empty());
-        cancel.store(true, Ordering::Relaxed);
+        token.cancel();
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn canceling_wakes_a_watcher_of_a_quiet_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let token = Arc::new(LoadToken::new());
+        assert!(token.wake.is_some());
+        let stop = token.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let watcher = Watch::open(&root).expect("local folder");
+            assert!(!stop.pause(Duration::from_millis(1)) && !watcher.changed());
+            tx.send(()).unwrap();
+            watcher.run(
+                &stop,
+                null_mut(),
+                false,
+                PanelSort::default(),
+                false,
+                |_| true,
+            );
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(20))
+            .expect("watcher started");
+        // Nothing changes here, so without a cancel the watcher sleeps on.
+        assert!(rx.recv_timeout(Duration::from_millis(900)).is_err());
+        token.cancel();
+        rx.recv_timeout(Duration::from_secs(20))
+            .expect("watcher stopped");
+    }
+
+    #[test]
+    fn a_burst_of_writes_is_published_a_few_times_and_ends_with_the_final_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let token = Arc::new(LoadToken::new());
+        let stop = token.clone();
+        let (tx, rx) = mpsc::channel();
+        let task = thread::spawn(move || {
+            let watcher = Watch::open(&root).expect("local folder");
+            tx.send(0).unwrap();
+            watcher.run(
+                &stop,
+                null_mut(),
+                false,
+                PanelSort::default(),
+                false,
+                |rows| tx.send(rows[0].size_bytes.unwrap()).is_ok(),
+            );
+        });
+        rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        for size in 1..=100 {
+            fs::write(dir.path().join("download.bin"), vec![b'x'; size]).unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut updates = 0;
+        while rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("folder update")
+            != 100
+        {
+            updates += 1;
+        }
+        assert!(updates < 10, "{updates} rescans for one burst");
+        token.cancel();
         task.join().unwrap();
     }
 
