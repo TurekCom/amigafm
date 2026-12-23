@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.4 - 2026-12-23
+
 - Plik: „Pobierz z linku” z odczytem schowka, logowaniem HTTP Basic i osobnym odtwarzaczem strumieni. Nagrywanie z limitem czasu, wyciszeniem odsłuchu i podziałem po zmianie tytułu ICY.
 - Plik: „Pobierz multimedia” z wynikami yt-dlp w panelu, podglądem F3 i Shift+F3 oraz pobieraniem zaznaczenia przez F5. Aktualizacje yt-dlp w narzędziach multimedialnych.
 - Uszkodzone kopie BASS i FFmpeg można naprawić bez oczekiwania na publikację nowszej wersji (PR #22).
