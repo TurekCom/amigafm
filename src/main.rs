@@ -539,7 +539,8 @@ struct PanelEntry {
     name: String,
     path: Option<PathBuf>,
     link_target: Option<PathBuf>,
-    network_resource: Option<NetworkResource>,
+    // Boxed: only saved connections have one, and every file row pays for its size.
+    network_resource: Option<Box<NetworkResource>>,
     partition_row: Option<Arc<partition_browser::Row>>,
     partition_target: Option<Arc<partition_browser::Target>>,
     kind: EntryKind,
@@ -1863,135 +1864,66 @@ impl DiscoveredServer {
 }
 
 impl PanelEntry {
-    fn loading() -> Self {
+    fn plain(name: impl Into<String>, kind: EntryKind) -> Self {
         Self {
-            name: "Ładowanie katalogu...".to_string(),
+            name: name.into(),
             path: None,
             link_target: None,
             network_resource: None,
             partition_row: None,
             partition_target: None,
-            kind: EntryKind::Loading,
+            kind,
             size_bytes: None,
             type_label: None,
             created_label: None,
             modified_label: None,
         }
+    }
+
+    fn loading() -> Self {
+        Self::plain("Ładowanie katalogu...", EntryKind::Loading)
     }
 
     fn search_loading() -> Self {
-        Self {
-            name: "Trwa wyszukiwanie".to_string(),
-            path: None,
-            link_target: None,
-            network_resource: None,
-            partition_row: None,
-            partition_target: None,
-            kind: EntryKind::SearchLoading,
-            size_bytes: None,
-            type_label: None,
-            created_label: None,
-            modified_label: None,
-        }
+        Self::plain("Trwa wyszukiwanie", EntryKind::SearchLoading)
     }
 
     fn search_empty() -> Self {
-        Self {
-            name: "Brak wyników".to_string(),
-            path: None,
-            link_target: None,
-            network_resource: None,
-            partition_row: None,
-            partition_target: None,
-            kind: EntryKind::SearchEmpty,
-            size_bytes: None,
-            type_label: None,
-            created_label: None,
-            modified_label: None,
-        }
+        Self::plain("Brak wyników", EntryKind::SearchEmpty)
     }
 
     fn empty_folder() -> Self {
-        Self { name: "Pusty folder".to_string(), kind: EntryKind::EmptyFolder, ..Self::search_empty() }
+        Self::plain("Pusty folder", EntryKind::EmptyFolder)
     }
 
     fn go_to_drives() -> Self {
-        Self {
-            name: "Przejdź do listy lokalizacji".to_string(),
-            path: None,
-            link_target: None,
-            network_resource: None,
-            partition_row: None,
-            partition_target: None,
-            kind: EntryKind::GoToDrives,
-            size_bytes: None,
-            type_label: None,
-            created_label: None,
-            modified_label: None,
-        }
+        Self::plain("Przejdź do listy lokalizacji", EntryKind::GoToDrives)
     }
 
     fn favorites_root() -> Self {
         Self {
-            name: "Ulubione pliki i foldery".to_string(),
-            path: None,
-            link_target: None,
-            network_resource: None,
-            partition_row: None,
-            partition_target: None,
-            kind: EntryKind::FavoritesRoot,
-            size_bytes: None,
             type_label: Some("ulubione pliki".to_string()),
-            created_label: None,
-            modified_label: None,
+            ..Self::plain("Ulubione pliki i foldery", EntryKind::FavoritesRoot)
         }
     }
 
     fn parent(path: PathBuf) -> Self {
-        Self {
-            name: "..".to_string(),
-            path: Some(path),
-            link_target: None,
-            network_resource: None,
-            partition_row: None,
-            partition_target: None,
-            kind: EntryKind::Parent,
-            size_bytes: None,
-            type_label: None,
-            created_label: None,
-            modified_label: None,
-        }
+        Self { path: Some(path), ..Self::plain("..", EntryKind::Parent) }
     }
 
     fn drive(path: PathBuf) -> Self {
+        let name = path.display().to_string();
         Self {
-            name: path.display().to_string(),
             path: Some(path),
-            link_target: None,
-            network_resource: None,
-            partition_row: None,
-            partition_target: None,
-            kind: EntryKind::Drive,
-            size_bytes: None,
             type_label: Some("dysk".to_string()),
-            created_label: None,
-            modified_label: None,
+            ..Self::plain(name, EntryKind::Drive)
         }
     }
 
     fn network_placeholder() -> Self {
         Self {
-            name: "Zasoby sieciowe".to_string(),
-            path: None,
-            link_target: None,
-            network_resource: None,
-            partition_row: None,
-            partition_target: None,
-            kind: EntryKind::NetworkPlaceholder,
-            size_bytes: None,
             type_label: Some("zasób sieciowy".to_string()),
-            created_label: None,
-            modified_label: None,
+            ..Self::plain("Zasoby sieciowe", EntryKind::NetworkPlaceholder)
         }
     }
 
@@ -2099,17 +2031,9 @@ impl PanelEntry {
     fn network_resource(resource: NetworkResource) -> Self {
         let name = resource.effective_display_name();
         Self {
-            name,
-            path: None,
-            link_target: None,
-            network_resource: Some(resource.clone()),
-            partition_row: None,
-            partition_target: None,
-            kind: EntryKind::NetworkResource,
-            size_bytes: None,
             type_label: Some(resource.protocol.inferred_type_label().to_string()),
-            created_label: None,
-            modified_label: None,
+            network_resource: Some(Box::new(resource)),
+            ..Self::plain(name, EntryKind::NetworkResource)
         }
     }
 
@@ -2152,7 +2076,7 @@ impl PanelEntry {
             EntryKind::GoToDrives | EntryKind::FavoritesRoot | EntryKind::Partitions | EntryKind::PartitionTarget => self.name.clone(),
             EntryKind::NetworkResource => self
                 .network_resource
-                .as_ref()
+                .as_deref()
                 .map(NetworkResource::summary_line)
                 .unwrap_or_else(|| self.name.clone()),
             EntryKind::Parent => "katalog nadrzędny".to_string(),
@@ -2191,7 +2115,7 @@ impl PanelEntry {
             EntryKind::NetworkResource => format!(
                 "[NET] {}",
                 self.network_resource
-                    .as_ref()
+                    .as_deref()
                     .map(NetworkResource::summary_line)
                     .unwrap_or_else(|| self.name.clone())
             ),
@@ -2247,7 +2171,7 @@ struct PanelModel {
     remote_listing: Option<RemoteListing>,
     partition_status: Option<partition_browser::Status>,
     load_generation: u64,
-    load_cancel: Arc<AtomicBool>,
+    load_cancel: Arc<panel_watch::LoadToken>,
     pending_select: Option<PathBuf>,
     pending_key: Option<(EntryKind, String)>,
     pending_location_name: Option<String>,
@@ -2287,7 +2211,7 @@ impl PanelModel {
             remote_listing: None,
             partition_status: None,
             load_generation: 0,
-            load_cancel: Arc::new(AtomicBool::new(false)),
+            load_cancel: Arc::new(panel_watch::LoadToken::new()),
             pending_select: None,
             pending_key: None,
             pending_location_name: None,
@@ -4140,8 +4064,14 @@ fn media_preview_worker(
 
     loop {
         if current_stream.is_none() { online = None; }
-        let tick = if online.is_some() { 30 } else { 250 };
-        match command_receiver.recv_timeout(Duration::from_millis(tick)) {
+        // With nothing to monitor, sleep until the next command.
+        let command = if current_stream.is_none() && current_process.is_none() {
+            command_receiver.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            let tick = if online.is_some() { 30 } else { 250 };
+            command_receiver.recv_timeout(Duration::from_millis(tick))
+        };
+        match command {
             Ok(MediaPreviewCommand::Play {
                 id,
                 source,
@@ -5089,9 +5019,9 @@ impl AppState {
             let selected = panel.filter.row_index(panel.selected, panel.entries.len()).and_then(|_| panel.entries.get(panel.selected));
             panel.history.save_cursor(selected);
         }
-        panel.load_cancel.store(true, Ordering::Relaxed);
-        let cancel = Arc::new(AtomicBool::new(false));
-        panel.load_cancel = cancel.clone();
+        panel.load_cancel.cancel();
+        let load_token = Arc::new(panel_watch::LoadToken::new());
+        panel.load_cancel = load_token.clone();
         panel.load_generation = panel.load_generation.wrapping_add(1);
         let generation = panel.load_generation;
         let location = panel.location.clone();
@@ -5146,6 +5076,7 @@ impl AppState {
         let sender = self.panel_load_sender.clone();
         let hwnd = self.hwnd as usize;
         thread::spawn(move || {
+            let cancel = load_token.flag();
             let sortable = location.can_sort();
             // Subscribe before reading so changes during the initial scan are not lost.
             let watch = match &location {
@@ -5159,7 +5090,7 @@ impl AppState {
                 rows.retain(PanelEntry::is_operable);
                 Ok(rows)
             } else if let Some((definition, query)) = &search {
-                let (entries, report) = definition.scan(query, show_hidden, &cancel);
+                let (entries, report) = definition.scan(query, show_hidden, cancel);
                 search_report = Some(report);
                 Ok(entries)
             } else {
@@ -5183,7 +5114,7 @@ impl AppState {
                     }),
                     PanelLocation::Remote(remote) => read_remote_entries(remote),
                     PanelLocation::Filesystem(path) => {
-                        read_filesystem_entries(path, show_hidden, &cancel)
+                        read_filesystem_entries(path, show_hidden, cancel)
                     }
                 }
             };
@@ -5226,8 +5157,10 @@ impl AppState {
                         }
                         first = false;
                     }
+                    // The watcher can stay here for hours; free the emptied list first.
+                    drop(iter);
                     if let Some(watch) = watch {
-                        watch.run(&cancel, hwnd as HWND, show_hidden, sort, reuse_entries,
+                        watch.run(&load_token, hwnd as HWND, show_hidden, sort, reuse_entries,
                             |rows| send(rows, true, true, None, true));
                     }
                 }
@@ -8228,7 +8161,7 @@ impl AppState {
     fn selected_network_resource(&self, panel_index: usize) -> Option<NetworkResource> {
         self.panels[panel_index]
             .selected_entry()
-            .and_then(|entry| entry.network_resource.clone())
+            .and_then(|entry| entry.network_resource.as_deref().cloned())
     }
 
     unsafe fn update_open_remote_resources(
@@ -10717,7 +10650,7 @@ impl AppState {
 
     unsafe fn cleanup(&mut self) {
         for panel in &self.panels {
-            panel.load_cancel.store(true, Ordering::Relaxed);
+            panel.load_cancel.cancel();
         }
         if let Some(preview) = &mut self.media_preview {
             preview.shutdown();
@@ -22477,7 +22410,8 @@ unsafe fn copy_file_with_progress(
         return Ok(OperationResult::Canceled);
     }
     let mut output = fs::OpenOptions::new().write(true).create_new(true).open(temporary)?;
-    let mut buffer = vec![0u8; 4 * 1024 * 1024];
+    // Small files do not need the whole 4 MiB block.
+    let mut buffer = vec![0u8; source_before.len().saturating_add(1).clamp(64 * 1024, 4 * 1024 * 1024) as usize];
     let mut copied = 0u64;
 
     loop {
