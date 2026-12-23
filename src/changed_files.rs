@@ -386,6 +386,9 @@ impl WatchStore {
                 "Inne okno zapisało nowszy wykaz. Zamknij i ponownie otwórz widok zmian.",
             ));
         }
+        if self.saved.as_ref() == Some(&bytes) {
+            return Ok(());
+        }
         settings_io::write_settings(&self.path, &bytes)?;
         self.saved = Some(bytes);
         Ok(())
