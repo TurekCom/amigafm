@@ -6965,6 +6965,14 @@ impl AppState {
         }
     }
 
+    // Windows also shows properties of a drive: its size and free space.
+    fn properties_target(&self, panel_index: usize) -> Result<PathBuf, String> {
+        match self.panels[panel_index].selected_entry() {
+            Some(PanelEntry { kind: EntryKind::Drive, path: Some(path), .. }) => Ok(path.clone()),
+            _ => self.current_single_target(panel_index),
+        }
+    }
+
     fn remote_location_for_panel(&self, panel_index: usize) -> Option<RemoteLocation> {
         match &self.panels[panel_index].location {
             PanelLocation::Remote(remote) => Some(remote.clone()),
@@ -9419,7 +9427,7 @@ impl AppState {
             self.notify("właściwości są dostępne tylko dla lokalnych elementów");
             return;
         }
-        match self.current_single_target(panel_index) {
+        match self.properties_target(panel_index) {
             Ok(path) => match open_properties_sheet(self.hwnd, &path, None) {
                 Ok(()) => self.notify(format!("właściwości {}", display_name(&path))),
                 Err(error) => self.report_error(error),
