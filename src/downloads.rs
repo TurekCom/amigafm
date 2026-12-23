@@ -191,9 +191,10 @@ pub(super) fn ffmpeg() -> io::Result<PathBuf> {
 // yt-dlp unpacks itself into TEMP and cannot clean up when its job is closed.
 // Give each run its own directory and remove those left by finished runs.
 // The lock is the standard input of yt-dlp, so it stays locked at least as long as yt-dlp runs.
+pub(super) const SCRATCH: &str = "AmigaFmYtDlp";
+
 fn scratch(root: &Path) -> io::Result<(PathBuf, fs::File)> {
     fs::create_dir_all(root)?;
-    let old: Vec<_> = fs::read_dir(root)?.flatten().map(|e| e.path()).collect();
     let dir = tempfile::Builder::new()
         .prefix("yt-")
         .tempdir_in(root)?
@@ -204,29 +205,36 @@ fn scratch(root: &Path) -> io::Result<(PathBuf, fs::File)> {
         .create_new(true)
         .share_mode(0)
         .open(dir.join("lock"))?;
-    thread::spawn(move || {
-        for path in old {
-            // The lock cannot be opened while either process of yt-dlp is running.
-            // Its ffmpeg does not hold the lock, but does not use this directory.
-            let finished = match fs::File::open(path.join("lock")) {
-                Ok(_) => true,
-                // A new directory without a lock yet, or one not fully removed before.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => fs::metadata(&path)
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(3600))),
-                Err(_) => false,
-            };
-            if finished {
-                let _ = fs::remove_dir_all(path);
-            }
-        }
-    });
+    let root = root.to_owned();
+    thread::spawn(move || remove_finished_scratch(&root));
     Ok((dir, lock))
+}
+
+pub(super) fn remove_finished_scratch(root: &Path) {
+    for entry in temp_cleanup::entries(root) {
+        if !entry.file_name().to_string_lossy().starts_with("yt-") {
+            continue;
+        }
+        let path = entry.path();
+        // The lock cannot be opened while either process of yt-dlp is running.
+        // Its ffmpeg does not hold the lock, but does not use this directory.
+        let finished = match fs::File::open(path.join("lock")) {
+            Ok(_) => true,
+            // A new directory without a lock yet, or one not fully removed before.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(3600))),
+            Err(_) => false,
+        };
+        if finished {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
 }
 
 pub(super) fn yt_command() -> io::Result<(Command, fs::File)> {
     let (path, file) = media_update::downloader()?;
-    let (scratch, lock) = scratch(&std::env::temp_dir().join("AmigaFmYtDlp")).map_err(|error| {
+    let (scratch, lock) = scratch(&std::env::temp_dir().join(SCRATCH)).map_err(|error| {
         io::Error::other(format!(
             "Nie można przygotować folderu tymczasowego dla yt-dlp. Sprawdź wolne miejsce i dostęp do folderu TEMP. {error}"
         ))

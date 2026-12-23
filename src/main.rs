@@ -72,6 +72,7 @@ mod recycle_bin;
 mod settings_io;
 mod sftp_sudo_transfer;
 mod shortcut_bindings;
+mod temp_cleanup;
 mod transfer_destinations;
 mod transfer_io;
 mod transfer_preparation;
@@ -8508,6 +8509,7 @@ impl AppState {
         destination: Option<PathBuf>,
     ) -> Option<PathBuf> {
         let entry_name = display_name(path);
+        let temporary = destination.is_none();
         let target = match destination.map_or_else(
             || unique_temp_file_path(
                 "AmigaFmNativeRemote",
@@ -8592,7 +8594,12 @@ impl AppState {
             };
 
             match outcome {
-                WorkerOutcome::Success => return Some(target),
+                WorkerOutcome::Success => {
+                    if temporary {
+                        temp_cleanup::remove_when_closed(&target);
+                    }
+                    return Some(target);
+                }
                 WorkerOutcome::Canceled => {
                     self.notify("anulowano");
                     return None;
@@ -8740,8 +8747,12 @@ impl AppState {
                     fs::create_dir(folder)?;
                 }
                 let result = extract_archive_copy(&worker_archive, &worker_item, size, &worker_target, cancel);
-                if result.is_err() && let Some(folder) = temporary_dir {
-                    let _ = fs::remove_dir(folder);
+                if let Some(folder) = temporary_dir {
+                    if result.is_ok() {
+                        temp_cleanup::remove_when_closed(&worker_target);
+                    } else {
+                        let _ = fs::remove_dir(folder);
+                    }
                 }
                 result
             },
@@ -10840,6 +10851,7 @@ fn run() -> Result<(), String> {
         if let Some(app) = app_state_mut(hwnd) {
             app.start_media_update(false);
         }
+        temp_cleanup::start();
         if let Some(app) = app_state_mut(hwnd) && app.settings.check_updates_on_start {
             app.start_update_check(false);
         }
