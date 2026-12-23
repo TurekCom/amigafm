@@ -646,7 +646,39 @@ Na karcie Dostępność w ustawieniach pod Ctrl+przecinek odznacz „Odczytuj ko
 
 Wykaz przechowuje do 200 wpisów dla maksymalnie 8 folderów. Przy bardzo dużym drzewie wskaż węższy zakres. Zmiany wykrywane są przy otwarciu widoku i po F5. W razie braku dostępu „Wynik ostatniego sprawdzenia…” podaje, który folder pominięto.
 
+## Pobieranie i odtwarzanie strumieni
+
+W menu **Plik** lub w palecie poleceń (Ctrl+Shift+K) wybierz jedną z dwóch funkcji. Jeśli w schowku jest odpowiedni link, pole będzie już wypełnione. Możesz zastąpić jego treść. Samo otwarcie okna nie wysyła zapytania.
+
+### Pobierz z linku
+
+Otwórz folder docelowy w aktywnym panelu. Wklej adres HTTP lub HTTPS i naciśnij Enter. Gdy serwer poprosi o logowanie HTTP Basic, podaj użytkownika i hasło w osobnych polach. Nie wpisuj hasła w adresie. Amiga nie zapisuje go w ustawieniach. Korzystaj z HTTPS, zwykły HTTP nie szyfruje danych logowania.
+
+Pobieranie nie nadpisuje plików. Przy zajętej nazwie program dodaje numer. Escape anuluje operację. Dla zapisywalnego zasobu zdalnego program najpierw pobiera plik tymczasowo na dysk, a potem kopiuje go do zasobu.
+
+Link do radia internetowego lub strumienia, np. HLS, RTSP, RTP, UDP albo RTMP, otwiera osobne okno z odsłuchem dźwięku. Możesz je zminimalizować niezależnie od Amigi. Otwórz wcześniej folder na dysku lokalnym lub mapowanym. Ten folder pozostaje miejscem nagrywania nawet po zmianie panelu.
+
+- Tab i Shift+Tab przechodzą po kontrolkach. F1 odczytuje stan, a Escape zamyka odtwarzacz i kończy zapis.
+- Wpisz czas w sekundach, w formacie minuty:sekundy lub godziny:minuty:sekundy. Wartość 0 oznacza nagrywanie do ręcznego zatrzymania albo końca strumienia.
+- „Nagrywaj” rozpoczyna zapis. „Zatrzymaj nagrywanie” kończy zapis bez przerywania odsłuchu. „Wycisz odsłuch” nie zmienia głośności nagrania.
+- Jeżeli stacja wysyła tytuły ICY, zaznacz opcję tworzenia nowego pliku po zmianie tytułu. Limit czasu dotyczy całej sesji. Granice nagrań zależą od chwili wysłania tytułu przez stację.
+
+Strumienie z dźwiękiem są zapisywane jako MPEG-TS, z obrazem, gdy format pozwala go skopiować. Dla radia z metadanymi ICY zapisywany jest oryginalny strumień audio. Odtwarzanie zależy od obsługi źródła przez FFmpeg. Niektóre źródła RTP wymagają opisu SDP zamiast samego adresu. Odtwarzacz nie przekazuje hasła HTTP do zewnętrznych segmentów playlisty.
+
+### Pobierz multimedia
+
+W pierwszym panelu wybierz polecenie i wklej adres strony, nagrania lub playlisty obsługiwanej przez [yt-dlp](https://github.com/yt-dlp/yt-dlp). Zamiast adresu możesz wpisać frazę. Domyślne wyszukiwanie zwraca do 30 wyników z YouTube. Do wyszukiwania w SoundCloud użyj np. `scsearch:jazz`. Adres lub fraza trafiają do odpowiedniego serwisu po zatwierdzeniu.
+
+- F3 otwiera podgląd dźwięku. Shift+F3 włącza lub wyłącza automatyczny odsłuch przy poruszaniu się po wynikach.
+- Spacja zaznacza pozycje, Ctrl+A zaznacza wszystkie. F5 pobiera zaznaczone pozycje do folderu w drugim panelu. Bez zaznaczenia pobiera tylko wskazaną pozycję.
+- Przy pojedynczej pozycji oznaczonej „na żywo” Enter otwiera odtwarzacz i pozwala ustawić czas nagrania. F5 otwiera go z automatycznym nagrywaniem do drugiego panelu.
+- Escape lub Backspace wraca do poprzedniej lokalizacji.
+
+Nie wszystkie strony zwracają informację o transmisji na żywo. Dostęp zależy od serwisu, regionu i wymagań logowania. Niektóre serwisy, w tym YouTube, mogą wymagać zainstalowanego środowiska JavaScript, np. Deno lub Node.js. Amiga nie importuje ciasteczek z przeglądarki.
+
 ## Aktualizacja narzędzi multimedialnych
+
+Amiga pobiera własny plik yt-dlp.exe z oficjalnego stabilnego wydania na GitHubie. Weryfikuje sumę SHA-256 przed użyciem. Narzędzie jest aktualizowane razem z pozostałymi składnikami lub pobierane przy pierwszym użyciu funkcji „Pobierz multimedia”, jeśli go brakuje. W tym celu uruchom Amigę bez uprawnień administratora. Instalacja yt-dlp w systemie pozostaje niezależna.
 
 - Ctrl+F11 – uruchom polecenie „Aktualizuj narzędzia multimedialne” w menu Pomoc. Możesz dalej pracować. Po sprawdzeniu Amiga poda wynik bez przenoszenia fokusu.
 - Ctrl+Shift+K – otwórz paletę poleceń i wyszukaj „multimedialne”.
@@ -699,6 +731,10 @@ Wymagany jest Inno Setup 6. Skrypt budowania uruchamia scripts/prepare-tools.ps1
 ```
 
 Instalator i manifest `AmigaFM-update.json` powstaną w `installer\output`. Oficjalne wydanie o tagu `v<wersja>` powinno zawierać oba pliki. Aktualizator korzysta z kanału zwykłego.
+
+## Test pobierania multimediów
+
+Po przygotowaniu FFmpeg w `target/release/tools/ffmpeg` uruchom `node scripts/test-media-downloads.mjs` bez podwyższonych uprawnień. Skrypt tworzy tymczasowy profil w `target`, pobiera zweryfikowany yt-dlp z GitHuba i serwuje lokalne próbki MP3, HLS i radia ICY. Testy nie wymagają publicznej stacji radiowej ani logowania do serwisów. Opcjonalnym argumentem jest ścieżka do już skompilowanego pliku wykonywalnego testów Rust.
 
 ## Licencje i zależności
 

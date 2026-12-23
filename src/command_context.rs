@@ -352,6 +352,9 @@ impl AppState {
         }
         let panel = &self.panels[panel_index];
         let other = &self.panels[1 - panel_index];
+        if matches!(panel.location, PanelLocation::Media(_)) {
+            return downloads::unavailable(panel, other, action);
+        }
         let targets = || self.current_targets(panel_index).is_ok();
         let entry = panel.selected_entry();
         let has_item = || entry.is_some_and(|entry| entry.is_operable());
@@ -699,6 +702,12 @@ impl AppState {
             return self.action_unavailable(panel_index, action).is_none();
         }
         let panel = &self.panels[panel_index];
+        if matches!(panel.location, PanelLocation::Media(_))
+            && matches!(id, IDM_PROPERTIES | IDM_PERMISSIONS | IDM_ADMIN_PROGRAM | IDM_TERMINAL
+                | IDM_CHECKSUM_CREATE | IDM_CHECKSUM_VERIFY | IDM_ADD_TO_FAVORITES
+                | IDM_EXTRACT_HERE | IDM_EXTRACT_TO_FOLDER | IDM_JOIN_SPLIT_ARCHIVE) {
+            return false;
+        }
         if id == IDM_FOLDERS_FIRST || SortBy::from_direction_menu_id(id).is_some() {
             return panel.location.can_sort();
         }

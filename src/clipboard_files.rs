@@ -110,6 +110,20 @@ impl AppClipboardState {
 
 struct ClipboardAccess;
 
+pub(super) unsafe fn text(owner: HWND) -> Option<String> {
+    let _access = ClipboardAccess::open(owner).ok()?;
+    let handle = GetClipboardData(13); // CF_UNICODETEXT
+    if handle.is_null() { return None; }
+    let size = GlobalSize(handle) / 2;
+    if !(1..=32769).contains(&size) { return None; }
+    let ptr = GlobalLock(handle).cast::<u16>();
+    if ptr.is_null() { return None; }
+    let data = std::slice::from_raw_parts(ptr, size);
+    let text = data.iter().position(|&n| n == 0).and_then(|n| String::from_utf16(&data[..n]).ok());
+    GlobalUnlock(handle);
+    text
+}
+
 // Other clipboard listeners can hold the clipboard briefly just after a
 // change. Bound the total wait and never empty a newer clipboard on retry.
 fn try_open(mut open: impl FnMut() -> io::Result<()>, mut wait: impl FnMut(u64)) -> io::Result<()> {

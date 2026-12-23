@@ -5,6 +5,8 @@ mod zero_key;
 mod admin_launch;
 mod application_update;
 mod media_update;
+mod downloads;
+mod stream_player;
 mod audio_clip;
 mod audio_conversion;
 mod audio_summary;
@@ -267,6 +269,8 @@ const IDM_QUICK_FILE_APP: u16 = 2065;
 const IDM_WINDOWS_OPEN_WITH: u16 = 2066;
 const IDM_CHECK_UPDATE: u16 = 2067;
 const IDM_MEDIA_UPDATE: u16 = 2197;
+const IDM_DOWNLOAD_LINK: u16 = 2198;
+const IDM_DOWNLOAD_MEDIA: u16 = 2199;
 const IDM_COPY_PATH: u16 = 2068;
 const IDM_WINDOWS_SHARE: u16 = 2069;
 const IDM_PASTE_TO_FOLDER: u16 = 2070;
@@ -494,6 +498,7 @@ impl Default for ViewOptions {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PanelLocation {
+    Media(Arc<downloads::Results>),
     Filesystem(PathBuf),
     PartitionList(partition_browser::List),
     Partition(partition_browser::Location),
@@ -507,7 +512,7 @@ enum PanelLocation {
 
 impl PanelLocation {
     fn can_sort(&self) -> bool {
-        !matches!(self, Self::Drives | Self::NetworkResources | Self::PartitionList(_))
+        !matches!(self, Self::Drives | Self::NetworkResources | Self::PartitionList(_) | Self::Media(_))
     }
 }
 
@@ -1457,6 +1462,7 @@ impl PersistedNetworkResource {
 impl PersistedPanelLocation {
     fn from_runtime(location: &PanelLocation) -> io::Result<Self> {
         match location {
+            PanelLocation::Media(list) => Self::from_runtime(&list.origin),
             PanelLocation::Drives | PanelLocation::Partition(_) | PanelLocation::PartitionList(_) => Ok(Self::Drives),
             PanelLocation::NetworkResources => Ok(Self::NetworkResources),
             PanelLocation::FavoriteDirectories => Ok(Self::FavoriteDirectories),
@@ -2304,6 +2310,7 @@ impl PanelModel {
 
     fn base_entries(location: &PanelLocation) -> Vec<PanelEntry> {
         match location {
+            PanelLocation::Media(_) => Vec::new(),
             PanelLocation::Drives => Vec::new(),
             PanelLocation::PartitionList(list) => vec![list.parent_entry()],
             PanelLocation::Partition(location) => vec![location.parent_entry()],
@@ -2349,6 +2356,7 @@ impl PanelModel {
 
     fn current_dir(&self) -> Option<&Path> {
         match &self.location {
+            PanelLocation::Media(_) => None,
             PanelLocation::Filesystem(path) => Some(path.as_path()),
             PanelLocation::Remote(_) | PanelLocation::Archive(_) | PanelLocation::Partition(_) | PanelLocation::PartitionList(_) => None,
             PanelLocation::Drives
@@ -2371,6 +2379,7 @@ impl PanelModel {
 
     fn location_label(&self) -> String {
         match &self.location {
+            PanelLocation::Media(list) => format!("{}: Multimedia, {}. F5 pobiera, Escape wraca.", self.title, pluralized_elements(list.items.len())),
             PanelLocation::Partition(location) => format!("{}: {}", self.title, location.label(self.partition_status.as_ref())),
             PanelLocation::PartitionList(list) => format!("{}: {}{}", self.title, list.title(), if self.loading { " [ładowanie]" } else { "" }),
             PanelLocation::Filesystem(path) => {
@@ -2942,6 +2951,7 @@ impl ItemCounts {
 
 struct InputDialogState {
     owner: HWND,
+    password: bool,
     preserve_name: bool,
     prompt: String,
     prompt_lines: Vec<String>,
@@ -3272,6 +3282,7 @@ struct PanelLoadMessage {
 
 #[derive(Clone)]
 enum MediaPreviewSource {
+    Online { path: PathBuf, name: String, item: downloads::Item },
     Local {
         path: PathBuf,
         name: String,
@@ -3323,6 +3334,7 @@ enum MediaPreviewEvent {
 
 #[derive(PartialEq, Eq)]
 enum PreviewSignature {
+    Online(downloads::Item),
     Local(PathBuf),
     Archive(PathBuf, PathBuf),
     Remote(String, PathBuf),
@@ -3481,18 +3493,19 @@ struct ElevatedLocalRequestFile {
 impl MediaPreviewSource {
     fn path(&self) -> &Path {
         match self {
-            Self::Local { path, .. } | Self::Archive { path, .. } | Self::Remote { path, .. } => path,
+            Self::Online { path, .. } | Self::Local { path, .. } | Self::Archive { path, .. } | Self::Remote { path, .. } => path,
         }
     }
 
     fn name(&self) -> &str {
         match self {
-            Self::Local { name, .. } | Self::Archive { name, .. } | Self::Remote { name, .. } => name,
+            Self::Online { name, .. } | Self::Local { name, .. } | Self::Archive { name, .. } | Self::Remote { name, .. } => name,
         }
     }
 
     fn signature(&self) -> PreviewSignature {
         match self {
+            Self::Online { item, .. } => PreviewSignature::Online(item.clone()),
             Self::Local { path, .. } => PreviewSignature::Local(path.clone()),
             Self::Archive { archive, path, .. } => PreviewSignature::Archive(archive.clone(), path.clone()),
             Self::Remote { remote, path, .. } => {
@@ -4099,6 +4112,7 @@ fn media_preview_worker(
     let mut bass = None::<BassRuntime>;
     let mut current_stream = None::<BassHandle>;
     let mut current_process = None::<preview_player::Player>;
+    let mut online = None::<stream_player::AudioPipe>;
     let mut current_file = None::<Arc<transfer_io::WorkingFile>>;
     let mut current_id = None::<u64>;
     let mut window = None::<media_window::Feedback>;
@@ -4125,7 +4139,9 @@ fn media_preview_worker(
     };
 
     loop {
-        match command_receiver.recv_timeout(Duration::from_millis(250)) {
+        if current_stream.is_none() { online = None; }
+        let tick = if online.is_some() { 30 } else { 250 };
+        match command_receiver.recv_timeout(Duration::from_millis(tick)) {
             Ok(MediaPreviewCommand::Play {
                 id,
                 source,
@@ -4143,8 +4159,31 @@ fn media_preview_worker(
                 current_id = Some(id);
                 window = feedback;
                 seekable = false;
+                online = None;
                 if cancel_flag.load(Ordering::Acquire) {
                     current_id = None;
+                    continue;
+                }
+                if let MediaPreviewSource::Online { item, name, .. } = &source {
+                    let result = (|| {
+                        if bass.is_none() { bass = Some(unsafe { BassRuntime::load(BASS_DEVICE_DEFAULT)? }); }
+                        stream_player::AudioPipe::preview(item, bass.as_ref().unwrap(), &cancel_flag)
+                    })();
+                    match result {
+                        Ok((pipe, stream)) => {
+                            online = Some(pipe);
+                            current_stream = Some(stream);
+                            set_feedback(window.as_ref(), Snapshot::new(PlaybackStatus::Playing));
+                            send_event(MediaPreviewEvent::Started { id, name: name.clone() });
+                        }
+                        Err(error) => {
+                            current_id = None;
+                            if !cancel_flag.load(Ordering::Acquire) {
+                                set_feedback(window.as_ref(), Snapshot::new(PlaybackStatus::Failed));
+                                send_event(MediaPreviewEvent::Error { id, message: error.to_string() });
+                            }
+                        }
+                    }
                     continue;
                 }
                 let prepared = match cached_file {
@@ -4324,6 +4363,7 @@ fn media_preview_worker(
                 if let (Some(runtime), Some(stream), Some(id)) =
                     (bass.as_ref(), current_stream, current_id)
                 {
+                    if let Some(pipe) = &mut online { unsafe { pipe.pump(stream); } }
                     if unsafe { runtime.is_stream_stopped(stream) } {
                         stop_current(
                             &bass,
@@ -4386,6 +4426,7 @@ fn prepare_media_preview_source(
 ) -> io::Result<PreparedMediaPreview> {
     let file = |path, temporary| PreparedMediaPreview::File(Arc::new(transfer_io::WorkingFile { path, temporary }));
     match source {
+        MediaPreviewSource::Online { .. } => Err(io::Error::other("Podgląd online wymaga strumienia.")),
         MediaPreviewSource::Local { path, .. } => Ok(file(path.clone(), false)),
         MediaPreviewSource::Archive { archive, path, size, .. } => {
             let extension = path.extension().and_then(OsStr::to_str).unwrap_or("bin");
@@ -4615,6 +4656,9 @@ impl AppState {
             append_panel_command(transport_menu, command, shortcuts);
         }
         AppendMenuW(file_menu, MF_POPUP, transport_menu as usize, wide("Sterowanie audio w tle").as_ptr());
+        AppendMenuW(file_menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(file_menu, MF_STRING, IDM_DOWNLOAD_LINK as usize, wide("Pobierz z linku...").as_ptr());
+        AppendMenuW(file_menu, MF_STRING, IDM_DOWNLOAD_MEDIA as usize, wide("Pobierz multimedia...").as_ptr());
         AppendMenuW(file_menu, MF_SEPARATOR, 0, null());
         AppendMenuW(
             file_menu,
@@ -5120,6 +5164,7 @@ impl AppState {
                 Ok(entries)
             } else {
                 match &location {
+                    PanelLocation::Media(list) => Ok(list.entries()),
                     PanelLocation::Drives => Ok(read_drive_entries()),
                     PanelLocation::PartitionList(list) => list.read(),
                     PanelLocation::NetworkResources => Ok(read_network_resource_entries(
@@ -5509,6 +5554,7 @@ impl AppState {
             }
             return;
         }
+        if self.media_result_action(panel_index, action) { return; }
         if self.partition_operation(panel_index, action) { return; }
         match action {
             PanelAction::Open => self.open_selected(panel_index),
@@ -6001,6 +6047,7 @@ impl AppState {
                 }
                 if let Some(path) = entry.path {
                     let child = match &self.panels[panel_index].location {
+                        PanelLocation::Media(_) => None,
                         PanelLocation::Filesystem(current) => Some(current.clone()),
                         PanelLocation::Remote(current) => Some(current.path.clone()),
                         PanelLocation::Archive(current) => Some(current.inside_path.clone()),
@@ -6168,6 +6215,10 @@ impl AppState {
             .ok_or_else(|| "brak ścieżki pliku do podglądu".to_string())?;
         let name = entry.name.clone();
         match location {
+            PanelLocation::Media(list) => {
+                let item = list.find(&path).ok_or("Brak nagrania")?;
+                Ok(MediaPreviewSource::Online { path, name, item: item.clone() })
+            }
             PanelLocation::Remote(remote) => {
                 if !is_media_extension(&path) {
                     return Err("to nie jest rozpoznany plik audio ani video".to_string());
@@ -6264,6 +6315,7 @@ impl AppState {
         }
         let location = self.panels[panel_index].location.clone();
         match location {
+            PanelLocation::Media(list) => self.open_visit(panel_index, list.back()),
             PanelLocation::Partition(location) => self.partition_up(panel_index, location),
             PanelLocation::PartitionList(list) => self.partition_list_up(panel_index, list),
             PanelLocation::Drives => {
@@ -6667,6 +6719,9 @@ impl AppState {
 
     fn current_targets(&self, panel_index: usize) -> Result<Vec<PathBuf>, String> {
         let panel = &self.panels[panel_index];
+        if matches!(panel.location, PanelLocation::Media(_)) {
+            return Err("Pobierz multimedia klawiszem F5.".into());
+        }
         let mut items = panel.visible_entries()
             .filter_map(|entry| entry.path.as_ref())
             .filter(|path| panel.marked.contains(*path))
@@ -10588,6 +10643,8 @@ impl AppState {
             IDM_ADD_TO_FAVORITES => self.add_panel_selection_to_favorites(self.active_panel),
             IDM_ADD_CURRENT_FOLDER => self.add_current_folder_to_favorites(self.active_panel),
             IDM_FAVORITE_OPEN_DIRECTLY => self.toggle_numbered_file_open(),
+            IDM_DOWNLOAD_LINK => self.download_link(self.active_panel),
+            IDM_DOWNLOAD_MEDIA => self.find_media(self.active_panel),
             IDM_ADD_NETWORK_CONNECTION => self.show_network_resource_dialog(None),
             IDM_DISCOVER_NETWORK_SERVERS => self.discover_network_servers(),
             IDM_EDIT_NETWORK_CONNECTION => self.edit_selected_network_resource(self.active_panel),
@@ -10680,6 +10737,12 @@ impl AppState {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|s| s == "--stream-player") {
+        if let Err(error) = stream_player::run() {
+            unsafe { MessageBoxW(null_mut(), wide(&error.to_string()).as_ptr(), wide("Odtwarzacz strumieni").as_ptr(), MB_OK | MB_ICONERROR); }
+        }
+        return;
+    }
     if let Some(code) = pdf_import::worker_entry() {
         std::process::exit(code);
     }
@@ -11273,7 +11336,7 @@ unsafe extern "system" fn input_dialog_proc(
                 WS_EX_CLIENTEDGE,
                 wide("EDIT").as_ptr(),
                 wide(&state.initial).as_ptr(),
-                SINGLE_LINE_DIALOG_EDIT_STYLE,
+                SINGLE_LINE_DIALOG_EDIT_STYLE | if state.password { ES_PASSWORD } else { 0 },
                 158,
                 18 + prompt_height,
                 214,
@@ -14127,7 +14190,7 @@ unsafe fn show_input_dialog_with_labels(
     initial: &str,
     nvda: Option<&NvdaController>,
 ) -> Option<String> {
-    run_input_dialog(owner, labels, initial, nvda, false)
+    run_input_dialog(owner, labels, initial, nvda, false, false)
 }
 
 unsafe fn show_rename_dialog(
@@ -14135,7 +14198,7 @@ unsafe fn show_rename_dialog(
     name: &str,
     nvda: Option<&NvdaController>,
 ) -> Option<String> {
-    run_input_dialog(owner, RENAME_DIALOG, name, nvda, true)
+    run_input_dialog(owner, RENAME_DIALOG, name, nvda, true, false)
 }
 
 unsafe fn run_input_dialog(
@@ -14144,6 +14207,7 @@ unsafe fn run_input_dialog(
     initial: &str,
     nvda: Option<&NvdaController>,
     preserve_name: bool,
+    password: bool,
 ) -> Option<String> {
     let prompt_lines = match labels.instructions {
         Some(text) => dialog_lines(text),
@@ -14151,6 +14215,7 @@ unsafe fn run_input_dialog(
     };
     let mut state = Box::new(InputDialogState {
         owner,
+        password,
         preserve_name,
         prompt: labels.field.to_string(),
         prompt_lines,
@@ -17139,6 +17204,7 @@ fn is_unc_path(path: &Path) -> bool {
 
 fn panel_location_available_for_startup(location: &PanelLocation) -> bool {
     match location {
+        PanelLocation::Media(_) => false,
         PanelLocation::Partition(_) | PanelLocation::PartitionList(_) => false,
         PanelLocation::Filesystem(path) => is_unc_path(path) || path.is_dir(),
         PanelLocation::Archive(archive) => archive.archive_path.exists(),

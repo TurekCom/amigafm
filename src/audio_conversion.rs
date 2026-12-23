@@ -81,6 +81,10 @@ pub(super) struct AudioInfo {
 }
 
 impl Engine {
+    pub(super) fn ffmpeg(&self) -> &Path {
+        &self.ffmpeg
+    }
+
     pub(super) fn discover() -> Option<Self> {
         if let Some(path) = super::media_update::ffmpeg_directory() {
             return Some(Self { ffmpeg: path.join("ffmpeg.exe"), ffprobe: path.join("ffprobe.exe") });

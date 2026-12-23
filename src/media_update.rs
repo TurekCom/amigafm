@@ -1,5 +1,5 @@
 //! Per-user, side-by-side updates. Never write into the application directory.
-//! Only known Un4seen DLLs and the exact Gyan Windows essentials pair are eligible.
+//! Only known Un4seen DLLs, the Gyan essentials pair and the official yt-dlp executable.
 use super::{
     AppState, Library, admin_launch, application_update, exe_details, protect_secret,
     unprotect_secret,
@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 pub(super) const RESULT_TIMER: usize = 1411;
-pub(super) const DESCRIPTION: &str = "Sprawdź i pobierz w tle podpisane biblioteki BASS oraz FFmpeg i FFprobe. Automatyczne aktualizacje włączysz lub wyłączysz na karcie Audio";
+pub(super) const DESCRIPTION: &str = "Sprawdź i pobierz w tle biblioteki BASS, FFmpeg, FFprobe i yt-dlp. Automatyczne aktualizacje włączysz lub wyłączysz na karcie Audio";
 const BASS: &[&str] = &[
     "bass", "bassalac", "bassape", "bassdsd", "bassflac", "basshls", "bassmidi", "bassopus",
     "basswebm", "basswma", "basswv",
@@ -390,6 +390,85 @@ fn checked_tool(path: &Path) -> io::Result<(File, String)> {
     Ok((file, format!("{:x}", hash.finalize())))
 }
 
+const YT_API: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
+static YT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[derive(Serialize, Deserialize)]
+struct Downloader {
+    tag: String,
+    hash: String,
+    generation: u16,
+}
+
+impl Downloader {
+    fn load(root: &Path) -> Option<Self> {
+        let text = unprotect_secret(&read_small(&root.join("yt-dlp.active"))?)?;
+        serde_json::from_str(&text).ok()
+    }
+
+    fn open(&self, root: &Path) -> io::Result<(PathBuf, File)> {
+        if version(&self.tag).is_none() || self.hash.len() != 64
+            || !self.hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(invalid());
+        }
+        let dir = generation_dir(root, &format!("yt-dlp-{}", self.hash), self.generation);
+        self.verify(&dir)
+    }
+
+    fn verify(&self, dir: &Path) -> io::Result<(PathBuf, File)> {
+        if is_link(dir) || fs::read_dir(dir)?.count() != 1 { return Err(invalid()); }
+        let path = dir.join("yt-dlp.exe");
+        let (file, digest) = checked_tool(&path)?;
+        if digest != self.hash { return Err(invalid()); }
+        Ok((path, file))
+    }
+}
+
+fn yt_package(release: &Release) -> io::Result<(&Asset, &str)> {
+    if release.draft || release.prerelease || version(&release.tag_name).is_none() {
+        return Err(invalid());
+    }
+    let url = format!("https://github.com/yt-dlp/yt-dlp/releases/download/{}/yt-dlp.exe", release.tag_name);
+    let asset = release.assets.iter().find(|a| a.name == "yt-dlp.exe"
+        && a.browser_download_url == url && (1..=96 * MIB).contains(&a.size)).ok_or_else(invalid)?;
+    let digest = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).ok_or_else(invalid)?;
+    Ok((asset, digest))
+}
+
+fn update_downloader(client: &Client, root: &Path) -> io::Result<bool> {
+    let release: Release = serde_json::from_slice(&download(client, YT_API, 4 * MIB)?)?;
+    let (asset, hash) = yt_package(&release)?;
+    if let Some(current) = Downloader::load(root)
+        && version(&current.tag) >= version(&release.tag_name) && current.open(root).is_ok() {
+        return Ok(false);
+    }
+    let bytes = download(client, &asset.browser_download_url, asset.size)?;
+    if bytes.len() as u64 != asset.size || format!("{:x}", Sha256::digest(&bytes)) != hash {
+        return Err(invalid());
+    }
+    let stage = tempfile::tempdir_in(root)?;
+    fs::write(stage.path().join("yt-dlp.exe"), bytes)?;
+    let mut tool = Downloader { tag: release.tag_name.clone(), hash: hash.into(), generation: 0 };
+    tool.verify(stage.path())?;
+    tool.generation = publish_verified(root, &format!("yt-dlp-{hash}"), stage.path(),
+        |d| tool.verify(d).is_ok())?;
+    let protected = protect_secret(&serde_json::to_string(&tool)?)?;
+    atomic_write(root, "yt-dlp.active", protected.as_bytes())?;
+    Ok(true)
+}
+
+pub(super) fn downloader() -> io::Result<(PathBuf, File)> {
+    let root = user_root().ok_or_else(|| io::Error::other("Uruchom Amigę bez uprawnień administratora, aby użyć yt-dlp."))?;
+    let _guard = YT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(tool) = Downloader::load(&root)
+        && let Ok(verified) = tool.open(&root) { return Ok(verified); }
+    fs::create_dir_all(&root)?;
+    update_downloader(&client()?, &root).map_err(|_| io::Error::other(
+        "Nie udało się pobrać i sprawdzić yt-dlp. Sprawdź połączenie i wybierz Aktualizuj narzędzia multimedialne."))?;
+    Downloader::load(&root).ok_or_else(invalid)?.open(&root)
+}
+
 impl Pair {
     fn dir(&self, root: &Path) -> io::Result<PathBuf> {
         if self.digest.len() != 64 || !self.digest.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -496,21 +575,32 @@ fn recent(root: &Path, marker: &str, interval: Duration) -> bool {
         .is_some_and(|age| age < interval)
 }
 
-fn run(automatic: bool, interactive: bool) -> io::Result<String> {
-    let root = user_root().ok_or_else(invalid)?;
+fn activate_pair(root: &Path) -> io::Result<(PathBuf, Version)> {
     let installed = std::env::current_exe()?
         .parent()
         .ok_or_else(invalid)?
         .to_owned();
     let mut base = bundled_version(&installed);
     if ACTIVE.get().is_none()
-        && let Some(cache) = saved_pair(&root, base)
+        && let Some(cache) = saved_pair(root, base)
     {
         let _ = ACTIVE.set(cache);
     }
     if let Some(active) = ACTIVE.get() {
         base = active.version;
     }
+    Ok((installed, base))
+}
+
+pub(super) fn use_saved_ffmpeg() {
+    if let Some(root) = user_root() {
+        let _ = activate_pair(&root);
+    }
+}
+
+fn run(automatic: bool, interactive: bool) -> io::Result<String> {
+    let root = user_root().ok_or_else(invalid)?;
+    let (installed, mut base) = activate_pair(&root)?;
     if !interactive && (!automatic || !due(&root)) {
         return Ok(String::new());
     }
@@ -537,6 +627,16 @@ fn run(automatic: bool, interactive: bool) -> io::Result<String> {
     let client = client()?;
     let mut message = String::new();
     let mut failed = false;
+    if let Ok(_guard) = YT_LOCK.try_lock() {
+        match update_downloader(&client, &root) {
+            Ok(true) => message.push_str("Pobrano yt-dlp. "),
+            Ok(false) => (),
+            Err(_) => {
+                failed = true;
+                message.push_str("Nie udało się sprawdzić lub zaktualizować yt-dlp. ");
+            }
+        }
+    }
     let pair_result = update_pair(&client, &root, base);
     let pair_updated = matches!(pair_result, Ok(true));
     match pair_result {
@@ -664,6 +764,18 @@ mod tests {
                 digest: Some(format!("sha256:{:x}", Sha256::digest(bytes))),
             }],
         }
+    }
+
+    #[test]
+    fn downloader_accepts_only_the_official_x64_release_asset() {
+        let mut r = package(b"sample");
+        assert!(yt_package(&r).is_err());
+        let a = &mut r.assets[0];
+        a.name = "yt-dlp.exe".into();
+        a.browser_download_url = format!("https://github.com/yt-dlp/yt-dlp/releases/download/{}/yt-dlp.exe", r.tag_name);
+        assert!(yt_package(&r).is_ok());
+        r.assets[0].digest = None;
+        assert!(yt_package(&r).is_err());
     }
 
     #[test]
