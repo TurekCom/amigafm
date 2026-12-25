@@ -394,7 +394,7 @@ impl AppState {
             self.remote_location_for_panel(panel_index),
             targets,
             move_mode,
-            true,
+            false,
         );
     }
 
