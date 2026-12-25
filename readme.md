@@ -49,7 +49,7 @@ Operacje grupowe obejmują widoczne zaznaczenie. Kiedy nie ma zaznaczenia, dzia�
 - Shift+Delete – usuń trwale z pominięciem Kosza.
 - Shift+F8 – usuń trwale z pominięciem Kosza.
 - Escape – anuluj pytanie i zachowaj zaznaczenie.
-- F2 – zmień nazwę wskazanej pozycji.
+- F2 – zmień nazwę wskazanej pozycji. Jeśli pominiesz rozszerzenie pliku, Amiga zachowa dotychczasowe.
 - F3 – otwórz podgląd wskazanego pliku.
 
 Zaznaczanie do początku i końca znajdziesz także w menu zaznaczania, pomocy i palecie poleceń. Przy zmianie kierunku zakres skraca się do pozycji, od której zaczęto, a następnie rośnie w drugą stronę. Osobno zaznaczone pliki pozostają zaznaczone. W listach ostatnich, odłożonych i zmienionych plików działają te same skróty zaznaczania, a dostępne operacje zależą od listy.
@@ -185,7 +185,7 @@ Do zmiany istniejących plików, przenoszenia lub usuwania na ext4 oraz do zapis
 
 `F7` – utwórz pusty folder w bieżącym miejscu w zapisywalnym archiwum ZIP, 7z, TAR lub WIM. Wpisz nazwę i zatwierdź Enterem. Przy zajętej nazwie Amiga podaje przyczynę i zachowuje archiwum. Escape zamyka okno nazwy lub przerywa przygotowanie aktualizacji. Po zapisie lista wskazuje nowy folder.
 
-- `F2` – zmień nazwę pliku lub folderu w zapisywalnym ZIP, 7z, TAR albo WIM. Amiga przenosi wpisy wewnątrz folderu pod nową ścieżkę. Zajęta nazwa zatrzymuje zmianę.
+- `F2` – zmień nazwę pliku lub folderu w zapisywalnym ZIP, 7z, TAR albo WIM. Jeśli pominiesz rozszerzenie pliku, pozostanie ono bez zmian. Amiga przenosi wpisy wewnątrz folderu pod nową ścieżkę. Zajęta nazwa zatrzymuje zmianę.
 - `Delete`, `F8`, `Shift+Delete` lub `Shift+F8` – otwórz „Usuń z archiwum” z nazwami wybranych pozycji i nazwą archiwum. Enter zatwierdza, Escape anuluje. Cyfry działają zgodnie z ustawieniem potwierdzania.
 - `Ctrl+Z` – cofnij utworzenie folderu, zmianę nazwy lub usunięcie wpisów w bieżącej sesji. Amiga przywraca poprzednią wersję archiwum po sprawdzeniu, czy od operacji plik się zmienił.
 
@@ -243,7 +243,7 @@ Pobierz najnowszy plik `AmigaFM-Setup-*.exe` z sekcji Releases i uruchom instala
 - Ctrl+X – wytnij widoczne zaznaczenie lub wskazaną pozycję.
 - Ctrl+V – wklej do folderu w aktywnym panelu.
 - `F2` – zmień nazwę pliku lub folderu. Pole „Nowa nazwa” zawiera dotychczasową nazwę wraz z rozszerzeniem. Kursor jest na początku. Wpisz prefiks, aby dopisać go przed nazwą.
-- `Ctrl+A` – w polu zmiany nazwy zaznacz całość razem z rozszerzeniem, aby zastąpić cały tekst.
+- `Ctrl+A` – w polu zmiany nazwy zaznacz całość razem z rozszerzeniem, aby zastąpić cały tekst. Po wpisaniu samej nazwy program dopisze poprzednie rozszerzenie pliku. Podanie innego rozszerzenia zmienia je bez konwersji zawartości.
 - `Enter` – zatwierdź zmianę nazwy.
 - `Escape` – anuluj zmianę nazwy.
 - `F7` – utwórz folder. Fokus trafia do pola „Nazwa folderu”.
@@ -353,7 +353,7 @@ Kopiowanie plików i folderów między lokalizacjami obsługiwanymi przez Window
 - `Ctrl+F5` – sortuj według daty modyfikacji.
 - `Ctrl+F6` – sortuj według rozmiaru.
 
-Rozszerzenie jest częścią pełnej nazwy pliku. Menu Widok pozwala dodatkowo włączyć „Pokaż typ elementu”, „Pokaż datę utworzenia” i „Pokaż datę modyfikacji”. Te ustawienia decydują o treści wierszy. Sortowanie ustala ich kolejność.
+Rozszerzenie jest częścią pełnej nazwy pliku. Zasada zachowania rozszerzenia podczas zmiany nazwy działa niezależnie od opcji „Pokaż typ elementu” i ustawień Eksploratora Windows. Na przykład po zmianie „Próba.MP3” na „Audycja” powstanie „Audycja.MP3”. Folderom i plikom bez rozszerzenia program nic nie dopisuje. Menu Widok pozwala dodatkowo włączyć „Pokaż typ elementu”, „Pokaż datę utworzenia” i „Pokaż datę modyfikacji”. Te ustawienia decydują o treści wierszy. Sortowanie ustala ich kolejność.
 
 Wybór innego kryterium zaczyna od kierunku rosnącego. Wybór bieżącego kryterium odwraca kierunek. Menu Widok pozwala wskazać kierunek wprost i sortować również według typu pliku lub daty utworzenia. Oba panele używają wspólnej kolejności z zachowaniem filtru, zaznaczeń i wskazanego pliku. Skróty można zmienić w Ustawieniach na karcie „Skróty klawiszowe”.
 
@@ -623,7 +623,7 @@ W wynikach indeksu działają polecenia plikowe z paneli:
 
 - `Spacja` – zaznacz lub odznacz plik pod kursorem. `Ctrl+A` zaznacza widoczne pliki.
 - `Shift+strzałka w górę lub w dół` – zaznacz zakres widocznych plików.
-- `F2` – zmień nazwę pliku pod kursorem. Jeżeli nowa nazwa pasuje do filtru, fokus wraca do tego pliku.
+- `F2` – zmień nazwę pliku pod kursorem. Pominięte rozszerzenie zostaje zachowane. Jeżeli nowa nazwa pasuje do filtru, fokus wraca do tego pliku.
 - `Ctrl+C` – skopiuj pliki do schowka. `Ctrl+X` wycina pliki, a `Alt+Shift+C` kopiuje ich ścieżki jako tekst.
 - `Ctrl+Shift+C` – skopiuj do wybranego folderu. `Ctrl+Shift+V` wkleja pliki ze schowka do wskazanego celu. Zwykłe Ctrl+V wkleja tekst w polu szukania.
 - `Ctrl+Shift+K` lub klawisz Menu kontekstowe – otwórz operacje na wynikach. `Ctrl+F1` włącza pomoc skrótów na liście.

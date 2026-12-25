@@ -1417,7 +1417,7 @@ impl Picker<'_> {
         let unavailable = command.unavailable(&files, &view.marked, clipboard_ready);
         if self.result_help {
             let keys = self.files.as_ref().map_or_else(String::new, |files| files.bindings.labels(command.action()));
-            let label = format!("{keys}, {}", command.label());
+            let label = format!("{keys}, {}", command.description());
             self.nvda.speak(&unavailable.map_or(label.clone(), |reason| format!("{label}. {reason}.")));
         } else if let Some(reason) = unavailable {
             self.nvda.speak_non_interrupting(reason);
@@ -1572,7 +1572,7 @@ impl Picker<'_> {
                         for command in ResultCommand::ALL {
                             let keys = files.bindings.labels(command.action());
                             if !keys.is_empty() && command.unavailable(&selected, &view.marked, clipboard_ready).is_none() {
-                                help.push_str(&format!(" {keys}: {}.", command.label()));
+                                help.push_str(&format!(" {keys}: {}.", command.description()));
                             }
                         }
                         let palette = files.bindings.labels(PanelAction::CommandPalette);

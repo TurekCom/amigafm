@@ -220,7 +220,7 @@ impl AppState {
         let Some(entry) = self.panels[panel].selected_entry().filter(|entry| entry.is_operable()) else { return; };
         let Some(source) = entry.path.clone() else { return; };
         let old_name = entry.name.clone();
-        let Some(name) = show_rename_dialog(self.hwnd, &old_name, Some(&self.nvda)) else { return; };
+        let Some(name) = show_rename_dialog(self.hwnd, &old_name, entry.kind == EntryKind::File, Some(&self.nvda)) else { return; };
         let name = name.trim().to_owned();
         if let Err(message) = file_apps::validate_filename(&name) {
             self.report_error(message);

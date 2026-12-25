@@ -9601,7 +9601,7 @@ impl AppState {
                     }
                     Ok(ShellMenuSelection::Rename) => {
                         if let [target] = targets.as_slice() {
-                            self.rename_local_path(panel_index, target, &display_name(target));
+                            self.rename_local_path(panel_index, target, target.is_file());
                         } else {
                             self.notify("Wskaż jeden plik lub folder do zmiany nazwy");
                         }
@@ -9647,11 +9647,11 @@ impl AppState {
         let Some(target) = entry.path else {
             return;
         };
-        self.rename_local_path(panel_index, &target, &entry.name);
+        self.rename_local_path(panel_index, &target, entry.kind == EntryKind::File);
     }
 
-    unsafe fn rename_local_path(&mut self, panel_index: usize, target: &Path, name: &str) {
-        let Some(destination) = self.rename_path_with_dialog(target, name, None) else { return; };
+    unsafe fn rename_local_path(&mut self, panel_index: usize, target: &Path, is_file: bool) {
+        let Some(destination) = self.rename_path_with_dialog(target, is_file, None) else { return; };
         if self.follow_panel_rename(panel_index, target, &destination) {
             self.notify_non_interrupting(format!("zmieniono nazwę na {}", display_name(&destination)));
         }
@@ -9669,9 +9669,9 @@ impl AppState {
     }
 
     unsafe fn rename_path_with_dialog(
-        &mut self, target: &Path, name: &str, expected: Option<&transfer_io::LocalPathState>,
+        &mut self, target: &Path, is_file: bool, expected: Option<&transfer_io::LocalPathState>,
     ) -> Option<PathBuf> {
-        let Some(new_name) = show_rename_dialog(self.hwnd, name, Some(&self.nvda)) else {
+        let Some(new_name) = show_rename_dialog(self.hwnd, &display_name(target), is_file, Some(&self.nvda)) else {
             self.notify("anulowano");
             return None;
         };
@@ -9763,7 +9763,7 @@ impl AppState {
             return;
         };
 
-        let Some(new_name) = show_rename_dialog(self.hwnd, &entry.name, Some(&self.nvda)) else {
+        let Some(new_name) = show_rename_dialog(self.hwnd, &entry.name, entry.kind == EntryKind::File, Some(&self.nvda)) else {
             self.notify("anulowano");
             return;
         };
@@ -14171,7 +14171,7 @@ struct InputDialogLabels<'a> {
 const RENAME_DIALOG: InputDialogLabels<'static> = InputDialogLabels {
     title: "Zmiana nazwy",
     field: "Nowa nazwa",
-    instructions: Some("Kursor jest na początku nazwy. Możesz dopisać tekst. Ctrl+A zaznacza całość wraz z rozszerzeniem."),
+    instructions: Some("Kursor jest na początku nazwy. Ctrl+A zaznacza całość. Jeśli pominiesz rozszerzenie pliku, program zachowa dotychczasowe."),
     accept: "&Zmień nazwę",
     cancel: "&Anuluj",
 };
@@ -14193,12 +14193,33 @@ unsafe fn show_input_dialog_with_labels(
     run_input_dialog(owner, labels, initial, nvda, false, false)
 }
 
+// Use the original leaf, never the row label, type description or Explorer settings.
+// Let each destination validate the completed name and check collisions as before.
+fn complete_rename(original: &str, input: &str, is_file: bool) -> String {
+    let name = input.trim();
+    if !is_file || name.is_empty() || name == original || name.ends_with('.')
+        || name.contains(['/', '\\', '\0']) || Path::new(name).extension().is_some()
+    {
+        return name.to_owned();
+    }
+    let suffix = archive_suffix(original).or_else(|| {
+        let extension = Path::new(original).extension()?.to_str()?;
+        (!extension.is_empty()).then(|| &original[original.len() - extension.len() - 1..])
+    });
+    match suffix {
+        Some(suffix) => format!("{name}{suffix}"),
+        None => name.to_owned(),
+    }
+}
+
 unsafe fn show_rename_dialog(
     owner: HWND,
     name: &str,
+    is_file: bool,
     nvda: Option<&NvdaController>,
 ) -> Option<String> {
-    run_input_dialog(owner, RENAME_DIALOG, name, nvda, true, false)
+    let input = run_input_dialog(owner, RENAME_DIALOG, name, nvda, true, false)?;
+    Some(complete_rename(name, &input, is_file))
 }
 
 unsafe fn run_input_dialog(
@@ -19802,9 +19823,8 @@ fn archive_entry_name(path: &Path) -> String {
         .to_string()
 }
 
-fn archive_output_folder_name(path: &Path) -> String {
-    let name = display_name(path);
-    let lowered = name.to_lowercase();
+fn archive_suffix(name: &str) -> Option<&str> {
+    let lowered = name.to_ascii_lowercase();
     for suffix in [
         ".tar.gz",
         ".tar.bz2",
@@ -19816,8 +19836,16 @@ fn archive_output_folder_name(path: &Path) -> String {
         ".part1.rar",
     ] {
         if lowered.ends_with(suffix) {
-            return name[..name.len() - suffix.len()].to_string();
+            return Some(&name[name.len() - suffix.len()..]);
         }
+    }
+    None
+}
+
+fn archive_output_folder_name(path: &Path) -> String {
+    let name = display_name(path);
+    if let Some(suffix) = archive_suffix(&name) {
+        return name[..name.len() - suffix.len()].to_string();
     }
     path.file_stem()
         .map(|value| value.to_string_lossy().to_string())
@@ -24647,11 +24675,15 @@ fn rename_edit_keeps_name_on_type_tab_escape_and_reopen() {
             assert!(!owner.is_null());
             ShowWindow(owner, SW_SHOW);
             SetFocus(owner);
-            for (name, accept) in [
-                ("Łódź – próba.2026.mp3", false),
-                ("Łódź – próba.2026.mp3", true),
-                ("Folder z kropką.2026", true),
-                (".txt", true),
+            for (name, is_file, accept, replacement, expected) in [
+                ("Łódź – próba.2026.mp3", true, false, None, None),
+                ("Łódź – próba.2026.mp3", true, true, None, Some("12Łódź – próba.2026.mp3")),
+                ("Folder z kropką.2026", false, true, None, Some("12Folder z kropką.2026")),
+                (".txt", true, true, None, Some("12.txt")),
+                ("Audycja.MP3", true, true, Some("Próba"), Some("Próba.MP3")),
+                ("Audycja.MP3", true, true, Some("Próba.flac"), Some("Próba.flac")),
+                ("Folder.2026", false, true, Some("Próba"), Some("Próba")),
+                ("Próba.wav", true, false, Some("Nowa"), None),
             ] {
                 let root = owner as usize;
                 let keys = thread::spawn(move || {
@@ -24682,6 +24714,12 @@ fn rename_edit_keeps_name_on_type_tab_escape_and_reopen() {
                         let returned = focus() == edit;
                         SendMessageW(edit, WM_CHAR, '2' as usize, 0);
                         let edited = read_window_text(edit);
+                        if let Some(text) = replacement {
+                            SendMessageW(edit, windows_sys::Win32::UI::Controls::EM_SETSEL, 0, -1);
+                            for unit in text.encode_utf16() {
+                                SendMessageW(edit, WM_CHAR, unit as usize, 0);
+                            }
+                        }
                         PostMessageW(edit, WM_KEYDOWN, if accept { 13 } else { 27 }, 0);
                         wait();
                         if IsWindow(h) != 0 { PostMessageW(h, WM_CLOSE, 0, 0); }
@@ -24691,14 +24729,14 @@ fn rename_edit_keeps_name_on_type_tab_escape_and_reopen() {
                     if !h.is_null() && h != root as HWND { PostMessageW(h, WM_CLOSE, 0, 0); }
                     panic!("Pole zmiany nazwy nie uzyskało fokusu");
                 });
-                let answer = show_rename_dialog(owner, name, None);
+                let answer = show_rename_dialog(owner, name, is_file, None);
                 let (original, selection, prefixed, returned, edited) = keys.join().unwrap();
                 assert_eq!(original, name);
                 assert_eq!(selection, 0);
                 assert_eq!(prefixed, format!("1{name}"));
                 assert!(returned);
                 assert_eq!(edited, format!("12{name}"));
-                assert_eq!(answer, accept.then(|| format!("12{name}")));
+                assert_eq!(answer.as_deref(), expected);
                 assert_eq!(GetFocus(), owner);
             }
             DestroyWindow(owner);
@@ -24706,4 +24744,45 @@ fn rename_edit_keeps_name_on_type_tab_escape_and_reopen() {
         assert_ne!(CloseDesktop(desktop), 0);
         result.unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn rename_keeps_the_file_suffix_only_when_omitted() {
+    for (old, input, expected) in [
+        ("A.Mp3", "  B  ", "B.Mp3"),
+        ("A.Mp3", "B.Mp3", "B.Mp3"),
+        ("A.Mp3", "B.flac", "B.flac"),
+        ("A.Mp3", "B.mp3", "B.mp3"),
+        ("plik.01.final.WAV", "Żółć", "Żółć.WAV"),
+        ("Dane.Tar.GZ", "Próba", "Próba.Tar.GZ"),
+        ("Dane.tar.gz", "Próba.zip", "Próba.zip"),
+        ("README", "Nowy", "Nowy"),
+        (".gitignore", ".env", ".env"),
+        (".plik.txt", "Nowy", "Nowy.txt"),
+        ("nagranie.wav", "nagranie", "nagranie.wav"),
+    ] {
+        assert_eq!(complete_rename(old, input, true), expected);
+    }
+    assert_eq!(complete_rename("Folder.2026", "Próby", false), "Próby");
+    for invalid in ["", " ", ".", "..", "Nazwa.", "NUL", "a/b", "a:b"] {
+        assert!(file_apps::validate_filename(&complete_rename("A.wav", invalid, true)).is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rename_checks_the_completed_name_before_changing_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("Próba.MP3");
+    let other = dir.path().join("Zajęty.MP3");
+    fs::write(&source, b"source").unwrap();
+    fs::write(&other, b"other").unwrap();
+    let target = |input| dir.path().join(complete_rename(&display_name(&source), input, true));
+    assert!(transfer_io::rename_new(&source, &target("Zajęty")).is_err());
+    assert_eq!(fs::read(&other).unwrap(), b"other");
+    assert_eq!(fs::read(&source).unwrap(), b"source");
+    transfer_io::rename_new(&source, &target("Nowy")).unwrap();
+    assert_eq!(fs::read(dir.path().join("Nowy.MP3")).unwrap(), b"source");
+    assert!(!dir.path().join("Nowy").exists());
 }

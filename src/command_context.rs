@@ -163,10 +163,10 @@ impl AppState {
             PanelAction::InvertMarks => "Odwróć zaznaczenie",
             PanelAction::SwitchPanel => "Przełącz do drugiego panelu",
             PanelAction::ContextMenu => "Pokaż menu kontekstowe Amiga FM. Na końcu jest klasyczne menu kontekstowe Windows, jeśli jest dostępne",
-            PanelAction::Rename if archive => "Zmień nazwę pliku lub folderu w archiwum. Kursor jest na początku dotychczasowej nazwy. Ctrl+Z przywraca poprzednią nazwę w tej sesji",
+            PanelAction::Rename if archive => "Zmień nazwę pliku lub folderu w archiwum. Kursor jest na początku dotychczasowej nazwy. Jeśli pominiesz rozszerzenie pliku, program zachowa dotychczasowe. Ctrl+Z przywraca poprzednią nazwę w tej sesji",
             PanelAction::Rename if remote.as_ref().is_some_and(|location| location.resource.protocol == NetworkProtocol::WebDav) =>
-                "Zmień nazwę na serwerze WebDAV. Kursor jest na początku dotychczasowej nazwy. Ctrl+Z może przywrócić poprzednią nazwę pliku, gdy serwer potwierdzi jego wersję",
-            PanelAction::Rename => "Zmień nazwę wskazanego pliku lub folderu. Kursor jest na początku dotychczasowej nazwy. Ctrl+A zaznacza całość",
+                "Zmień nazwę na serwerze WebDAV. Kursor jest na początku dotychczasowej nazwy. Jeśli pominiesz rozszerzenie pliku, program zachowa dotychczasowe. Ctrl+Z może przywrócić poprzednią nazwę pliku, gdy serwer potwierdzi jego wersję",
+            PanelAction::Rename => "Zmień nazwę wskazanego pliku lub folderu. Kursor jest na początku dotychczasowej nazwy. Jeśli pominiesz rozszerzenie pliku, program zachowa dotychczasowe. Ctrl+A zaznacza całość",
             PanelAction::Copy if archive => {
                 "Wypakuj wskazane pozycje z archiwum do drugiego panelu. Fokus zostaje w panelu źródłowym"
             }
@@ -1648,6 +1648,41 @@ mod tests {
             assert_eq!(app.palette_description(0, target), label.split_once(" – ").map(|(_, description)| description));
             assert_eq!(app.action_unavailable(1, action), Some("Lista jest pusta"));
             assert!(!app.shortcut_help_entries(1).any(|entry| entry.target == target));
+        }
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
+    fn rename_extension_is_independent_of_type_visibility() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        let mut item = PanelEntry::loading();
+        item.kind = EntryKind::File;
+        item.name = "Próba.MP3".into();
+        item.path = Some(PathBuf::from("Próba.MP3"));
+        item.type_label = Some("Nagranie".into());
+        app.panels[0].entries = vec![item];
+        app.panels[0].selected = 0;
+        app.panels[0].loading = false;
+        for show in [false, true] {
+            app.view_options.show_type = show;
+            let file = &app.panels[0].entries[0];
+            for label in [file.visual_label(false, app.view_options, None),
+                file.accessible_label(false, app.view_options, None)] {
+                assert!(label.contains("Próba.MP3"));
+                assert_eq!(label.contains("Nagranie"), show);
+            }
+            assert_eq!(crate::complete_rename(&file.name, "Nowa", true), "Nowa.MP3");
+            let action = PanelAction::Rename;
+            assert_eq!(app.shortcut_action(0x71, Modifiers::NONE), Some(action));
+            assert!(app.menu_command_available(0, IDM_RENAME));
+            let description = app.description_for_panel(0, action);
+            assert!(description.contains("pominiesz rozszerzenie"));
+            assert_eq!(app.palette_description(0, Target::Menu(IDM_RENAME)), Some(description));
+            assert!(app.shortcut_help_entries(0).any(|entry|
+                entry.target == Target::Panel(action) && entry.label == format!("F2 – {description}")));
         }
         unsafe {
             DeleteObject(app.font as _);
