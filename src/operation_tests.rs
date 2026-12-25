@@ -1788,10 +1788,69 @@ fn transfer_status_starts_with_the_pending_step_and_reports_bytes_before_publica
     progress.update("Otwieram plik źródłowy.", Some(&file), None);
     assert_eq!(progress.last_lines[0], "Otwieram plik źródłowy.");
     assert!(progress.last_lines[1].contains("Łódź.mp3"));
+    assert!(progress.last_lines[1].starts_with("Plik 1 z "));
     assert!(!progress.last_lines.iter().any(|line| line.contains("0 z ") || line.contains("Procent")));
     progress.add_counts(ItemCounts { bytes: 42, ..Default::default() }, "Kopiuję.", Some(&file), None);
     progress.force_update();
     assert!(progress.last_lines.iter().any(|line| line.contains("42%")));
     assert!(!progress.last_lines.iter().any(|line| line.contains("0 z 0")));
     assert_eq!(progress.measurements().saved.files, 0);
+}
+
+#[test]
+#[ignore = "Tworzy okno postępu wyłącznie na oddzielnym pulpicie testowym"]
+fn escape_during_transfer_on_private_desktop() {
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CloseDesktop, CreateDesktopW, SetThreadDesktop, DESKTOP_CREATEMENU,
+        DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem;
+    unsafe {
+        let desktop = CreateDesktopW(
+            wide(&format!("AmigaTransfer{}", std::process::id())).as_ptr(),
+            null(), null(), 0, DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU
+                | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, null(),
+        );
+        assert!(!desktop.is_null());
+        let id = desktop as usize;
+        let result = thread::spawn(move || {
+            assert_ne!(SetThreadDesktop(id as _), 0);
+            register_class(PROGRESS_DIALOG_CLASS, Some(progress_dialog_proc)).unwrap();
+            let owner = CreateWindowExW(
+                0, wide("STATIC").as_ptr(), wide("Test").as_ptr(), WS_OVERLAPPEDWINDOW,
+                0, 0, 400, 200, null_mut(), null_mut(), GetModuleHandleW(null()), null_mut(),
+            );
+            assert!(!owner.is_null());
+            ShowWindow(owner, SW_SHOW);
+            SetFocus(owner);
+            for early in [true, false] {
+                let root = owner as usize;
+                let result = run_progress_dialog(
+                    owner, "Przenoszenie", vec!["Plik 1 z 15".into()], None,
+                    ProgressDialogOptions::file_transfer(), move |hwnd, sender, flag, _| {
+                        if !early { thread::sleep(Duration::from_millis(950)); }
+                        let target = if early { root as HWND } else { GetDlgItem(hwnd, ID_DIALOG_CANCEL) };
+                        PostMessageW(target, WM_KEYDOWN, VK_ESCAPE as usize, 1);
+                        let start = Instant::now();
+                        while !flag.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(2) {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        let outcome = if flag.load(Ordering::Acquire) {
+                            WorkerOutcome::Canceled
+                        } else { WorkerOutcome::Success };
+                        let _ = sender.send(ProgressEvent::Finished {
+                            lines: vec!["Wynik".into()], speech: String::new(), outcome,
+                        });
+                        PostMessageW(hwnd, WM_PROGRESS_EVENT, 0, 0);
+                    }
+                ).unwrap();
+                assert!(result == WorkerOutcome::Canceled);
+                assert_eq!(GetFocus(), owner);
+            }
+            DestroyWindow(owner);
+        }).join();
+        assert_ne!(CloseDesktop(desktop), 0);
+        result.unwrap();
+    }
 }

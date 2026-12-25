@@ -240,6 +240,12 @@ pub(crate) fn rename_vacant(source: &Path, target: &Path, cancel: &AtomicBool) -
 pub(crate) fn verify_copy(
     before: &MoveSourceSnapshot, source: &Path, saved: &Path, cancel: &AtomicBool,
 ) -> io::Result<()> {
+    crate::transfer_wait::interruptible(cancel, || verify_copy_contents(before, source, saved, cancel))
+}
+
+fn verify_copy_contents(
+    before: &MoveSourceSnapshot, source: &Path, saved: &Path, cancel: &AtomicBool,
+) -> io::Result<()> {
     // Check the final names, including the Keep Both suffix. Do not follow links
     // introduced after the snapshot. Sync acknowledgements can arrive later.
     let MoveSourceState::Local(items) = &before.0 else { return Err(changed()); };
