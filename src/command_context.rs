@@ -143,9 +143,9 @@ impl AppState {
                 .is_some_and(|entry| entry.kind == EntryKind::File) => "Otwórz tymczasową kopię pliku z archiwum w domyślnej aplikacji Windows",
             PanelAction::Open => "Otwórz wskazany element",
             PanelAction::Up => "Przejdź do katalogu nadrzędnego lub listy lokalizacji",
-            PanelAction::ToggleMark => "Zaznacz lub odznacz wskazany element. Krótkie komunikaty mowy i brajla ustawisz na karcie Dostępność",
-            PanelAction::ExtendSelection(false) => "Zaznacz zakres o jeden wiersz w górę. Zmiana kierunku skraca zakres. Wcześniejsze zaznaczenia pozostają",
-            PanelAction::ExtendSelection(true) => "Zaznacz zakres o jeden wiersz w dół. Zmiana kierunku skraca zakres. Wcześniejsze zaznaczenia pozostają",
+            PanelAction::ToggleMark => "Zaznacz lub odznacz wskazany element. Najpierw usłyszysz nazwę, potem stan zaznaczenia. Krótkie komunikaty mowy i brajla ustawisz na karcie Dostępność",
+            PanelAction::ExtendSelection(false) => "Zaznacz zakres o jeden wiersz w górę. Po nazwie usłyszysz „zaznaczone”. Zmiana kierunku skraca zakres. Wcześniejsze zaznaczenia pozostają",
+            PanelAction::ExtendSelection(true) => "Zaznacz zakres o jeden wiersz w dół. Po nazwie usłyszysz „zaznaczone”. Zmiana kierunku skraca zakres. Wcześniejsze zaznaczenia pozostają",
             PanelAction::ExtendToEdge(false) => "Zaznacz do początku listy wraz z bieżącą pozycją. Filtr ogranicza zakres. Wcześniejsze pojedyncze zaznaczenia pozostają",
             PanelAction::ExtendToEdge(true) => "Zaznacz do końca listy wraz z bieżącą pozycją. Filtr ogranicza zakres. Wcześniejsze pojedyncze zaznaczenia pozostają",
             PanelAction::ClipboardCopy if matches!(&self.panels[panel_index].location, PanelLocation::Remote(_)) => {
@@ -1298,6 +1298,46 @@ mod tests {
                 assert!(app.action_unavailable(index, action).is_some());
                 assert!(!app.shortcut_help_entries(index).any(|e| e.target == Target::Panel(action)));
             }
+        }
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
+    fn file_marks_name_first_for_space_and_repeated_shift_in_both_panels() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.nvda = NvdaController::silent();
+        assert_eq!(app.shortcut_action(VK_SPACE, Modifiers::NONE), Some(PanelAction::ToggleMark));
+        for index in 0..2 {
+            let panel = &mut app.panels[index];
+            panel.location = PanelLocation::Filesystem(PathBuf::from(r"C:\Test"));
+            panel.loading = false;
+            panel.entries = ["Żuraw.txt", "Źródło.mp3", "Próba 3.txt"].map(|name| {
+                let mut file = PanelEntry::loading();
+                file.name = name.to_owned();
+                file.path = Some(PathBuf::from(name));
+                file.kind = EntryKind::File;
+                file
+            }).to_vec();
+            panel.filter.rebuild(&panel.entries);
+            panel.selected = 0;
+            let spoken = |app: &AppState| app.panels[index].selection_announcement(app.view_options);
+            assert_eq!(spoken(&app), "Żuraw.txt");
+            unsafe { app.toggle_mark(index); }
+            assert_eq!(spoken(&app), "Żuraw.txt, zaznaczone");
+            unsafe { app.toggle_mark(index); }
+            assert_eq!(spoken(&app), "Żuraw.txt");
+            unsafe { app.extend_panel_selection(index, true); }
+            assert_eq!(spoken(&app), "Źródło.mp3, zaznaczone");
+            unsafe { app.extend_panel_selection(index, true); }
+            assert_eq!(spoken(&app), "Próba 3.txt, zaznaczone, koniec listy");
+            unsafe { app.extend_panel_selection(index, false); }
+            assert_eq!(spoken(&app), "Źródło.mp3, zaznaczone");
+            assert_eq!(app.panels[index].marked.len(), 2);
+            assert!(!app.panels[index].marked.contains(Path::new("Próba 3.txt")));
         }
         unsafe {
             DeleteObject(app.font as _);
