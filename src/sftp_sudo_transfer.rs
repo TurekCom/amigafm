@@ -193,7 +193,7 @@ pub(super) fn rename(remote: &RemoteLocation, source: &Path, destination: &Path)
     if source == destination {
         return Ok(());
     }
-    // This runs on the window thread, so it keeps the short limit.
+    // Its window waits for the result, so it keeps the short limit.
     let mut transfer = SudoTransfer::new(&remote.resource);
     transfer.idle_limit = SSH_IDLE_LIMIT;
     transfer.rename_new(source, destination)

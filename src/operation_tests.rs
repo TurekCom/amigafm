@@ -353,7 +353,7 @@ fn sudo_sftp_rename_never_moves_the_source_inside_a_conflicting_directory() {
     let server_source = fixture.server_target.with_file_name(name);
     fs::write(&server_source, b"source").unwrap();
     fs::create_dir(&fixture.server_target).unwrap();
-    let result = remote_rename(&fixture.remote, &source, &fixture.remote.path);
+    let result = remote_rename(&fixture.remote, &source, &fixture.remote.path, &AtomicBool::new(false));
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(fs::read(&server_source).unwrap(), b"source");
     assert_eq!(fs::read_dir(&fixture.server_target).unwrap().count(), 0);
@@ -707,6 +707,19 @@ fn canceled_server_deletion_stops_between_files_and_keeps_what_was_removed() {
     result.unwrap();
     assert_eq!(complete.removed.len(), 3);
     assert_eq!(server.count("DELE"), 3);
+}
+
+#[test]
+fn canceled_server_rename_changes_nothing_after_connecting() {
+    let server = FtpFixture::new(true);
+    server.files.lock().unwrap().insert("a".into(), b"a".to_vec());
+    let rename = |canceled| remote_rename(
+        &server.location(), Path::new("/a"), Path::new("/b"), &AtomicBool::new(canceled),
+    );
+    assert!(is_canceled_io_error(&rename(true).unwrap_err()));
+    assert_eq!((server.count("USER"), server.count("RNFR")), (1, 0));
+    rename(false).unwrap();
+    assert!(server.files.lock().unwrap().contains_key("b"));
 }
 
 #[test]

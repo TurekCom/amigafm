@@ -9807,7 +9807,11 @@ impl AppState {
         let mut remote = Some(remote.clone());
         let result = loop {
             let current = remote.clone().expect("remote location available");
-            match remote_rename(&current, &target, &destination) {
+            let (server, from, to) = (current.clone(), target.clone(), destination.clone());
+            match run_server_worker(
+                self.hwnd, "Zmiana nazwy na serwerze", vec![display_name(&target)], &self.nvda,
+                move |cancel| remote_rename(&server, &from, &to, cancel),
+            ) {
                 Ok(()) => break Ok(()),
                 Err(error) if is_sftp_retry_error(&error) => {
                     if let Some(candidate) =
@@ -9834,6 +9838,7 @@ impl AppState {
                     self.notify_non_interrupting(format!("zmieniono nazwę na {}", trimmed));
                 }
             }
+            Err(error) if is_canceled_io_error(&error) => self.notify("anulowano"),
             Err(error) => self.report_error(error),
         }
     }
@@ -9943,7 +9948,11 @@ impl AppState {
         let mut remote = Some(remote.clone());
         let result = loop {
             let current = remote.clone().expect("remote location available");
-            match remote_create_dir(&current, &path) {
+            let (server, folder) = (current.clone(), path.clone());
+            match run_server_worker(
+                self.hwnd, "Tworzenie katalogu na serwerze", vec![display_name(&path)], &self.nvda,
+                move |cancel| remote_create_dir(&server, &folder, cancel),
+            ) {
                 Ok(()) => break Ok(()),
                 Err(error) if is_sftp_retry_error(&error) => {
                     if let Some(candidate) =
@@ -9965,6 +9974,7 @@ impl AppState {
                     self.notify_non_interrupting(format!("utworzono katalog {}", trimmed));
                 }
             }
+            Err(error) if is_canceled_io_error(&error) => self.notify("anulowano"),
             Err(error) => self.report_error(error),
         }
     }
@@ -21062,7 +21072,7 @@ fn download_sftp_file_via_sudo_to_temp_for_preview(
     }
 }
 
-fn remote_create_dir(remote: &RemoteLocation, path: &Path) -> io::Result<()> {
+fn remote_create_dir(remote: &RemoteLocation, path: &Path, cancel: &AtomicBool) -> io::Result<()> {
     if remote.uses_sftp_sudo() {
         exec_sftp_sudo_command(
             &remote.resource,
@@ -21073,17 +21083,17 @@ fn remote_create_dir(remote: &RemoteLocation, path: &Path) -> io::Result<()> {
         )?;
         return Ok(());
     }
-    let mut client = connect_remote_client(&remote.resource)?;
+    let mut client = connect_remote_client_unless_canceled(&remote.resource, cancel)?;
     let result = client.create_dir(path);
     client.disconnect();
     result
 }
 
-fn remote_rename(remote: &RemoteLocation, src: &Path, dest: &Path) -> io::Result<()> {
+fn remote_rename(remote: &RemoteLocation, src: &Path, dest: &Path, cancel: &AtomicBool) -> io::Result<()> {
     if remote.uses_sftp_sudo() {
         return sftp_sudo_transfer::rename(remote, src, dest);
     }
-    let mut client = connect_remote_client(&remote.resource)?;
+    let mut client = connect_remote_client_unless_canceled(&remote.resource, cancel)?;
     let result = client.rename(src, dest);
     client.disconnect();
     result
