@@ -22909,46 +22909,30 @@ fn elevated_result(result: Option<ElevatedLocalRequestFile>) -> io::Result<()> {
     }
 }
 
-fn summarize_remote_path_with_cancel(
+fn summarize_sudo_path_with_cancel(
     remote: &RemoteLocation,
     path: &Path,
     canceled: &AtomicBool,
 ) -> io::Result<ItemCounts> {
     check_summary_canceled(canceled)?;
-    if is_sftp_sudo_location(remote) {
-        let (kind, size) = stat_sftp_path_via_sudo(remote, path)?;
-        if kind != SudoItemKind::Directory {
-            return Ok(ItemCounts {
-                files: 1,
-                directories: 0,
-                bytes: size,
-            });
-        }
-        let mut counts = ItemCounts {
-            files: 0,
-            directories: 1,
-            bytes: 0,
-        };
-        check_summary_canceled(canceled)?;
-        for entry in list_sftp_children_via_sudo(remote, path)? {
-            counts.add(summarize_remote_path_with_cancel(remote, &entry.path, canceled)?);
-        }
-        return Ok(counts);
+    let (kind, size) = stat_sftp_path_via_sudo(remote, path)?;
+    if kind != SudoItemKind::Directory {
+        return Ok(ItemCounts {
+            files: 1,
+            directories: 0,
+            bytes: size,
+        });
     }
-    let mut client = connect_remote_client(&remote.resource)?;
-    let result = summarize_remote_path_with_client(&mut client, path, canceled);
-    client.disconnect();
-    result
-}
-
-fn summarize_remote_path_with_client(
-    client: &mut RemoteClient,
-    path: &Path,
-    canceled: &AtomicBool,
-) -> io::Result<ItemCounts> {
+    let mut counts = ItemCounts {
+        files: 0,
+        directories: 1,
+        bytes: 0,
+    };
     check_summary_canceled(canceled)?;
-    let entry = client.stat_for_tree(path)?;
-    summarize_remote_entry(client, &entry, canceled)
+    for entry in list_sftp_children_via_sudo(remote, path)? {
+        counts.add(summarize_sudo_path_with_cancel(remote, &entry.path, canceled)?);
+    }
+    Ok(counts)
 }
 
 fn summarize_remote_entry(

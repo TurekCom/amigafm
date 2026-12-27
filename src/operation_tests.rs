@@ -491,14 +491,14 @@ fn sudo_sftp_move_across_mounts_preserves_source_changed_during_publication() {
 }
 
 /// A minimal FTP server with a single root folder. It records every command.
-struct FtpFixture {
+pub(super) struct FtpFixture {
     resource: NetworkResource,
-    files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    pub(super) files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     commands: Arc<Mutex<Vec<String>>>,
 }
 
 impl FtpFixture {
-    fn new(supports_size: bool) -> Self {
+    pub(super) fn new(supports_size: bool) -> Self {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let host = server.local_addr().unwrap().to_string();
         let files = Arc::new(Mutex::new(HashMap::new()));
@@ -580,7 +580,16 @@ impl FtpFixture {
         }
     }
 
-    fn count(&self, command: &str) -> usize {
+    pub(super) fn location(&self) -> RemoteLocation {
+        RemoteLocation {
+            resource: self.resource.clone(),
+            original_resource: self.resource.clone(),
+            path: PathBuf::from("/"),
+            sftp_privilege_mode: SftpPrivilegeMode::Normal,
+        }
+    }
+
+    pub(super) fn count(&self, command: &str) -> usize {
         self.commands.lock().unwrap().iter().filter(|name| *name == command).count()
     }
 }
@@ -603,12 +612,7 @@ fn ftp_move_source_reads_each_folder_listing_once() {
     for name in ["a", "b", "c"] {
         server.files.lock().unwrap().insert(name.into(), name.into());
     }
-    let location = RemoteLocation {
-        resource: server.resource.clone(),
-        original_resource: server.resource.clone(),
-        path: PathBuf::from("/"),
-        sftp_privilege_mode: SftpPrivilegeMode::Normal,
-    };
+    let location = server.location();
     let source = transfer_io::RemoteMoveSource::capture(&location, Path::new("/")).unwrap();
     assert_eq!(server.count("LIST"), 1);
     server.files.lock().unwrap().insert("c".into(), b"longer".to_vec());

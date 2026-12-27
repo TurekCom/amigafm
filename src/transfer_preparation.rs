@@ -1,4 +1,5 @@
 use super::*;
+use std::ffi::OsString;
 
 pub(super) struct TransferSources {
     pub(super) counts: ItemCounts,
@@ -17,9 +18,11 @@ fn summarize_sources(
     canceled: &AtomicBool,
 ) -> SourceBatch {
     let mut summaries = Vec::with_capacity(targets.len());
+    let mut sources = RemoteSources::default();
     for path in targets {
         let summary = match remote {
-            Some(remote) => summarize_remote_path_with_cancel(remote, &path, canceled),
+            Some(remote) if remote.uses_sftp_sudo() => summarize_sudo_path_with_cancel(remote, &path, canceled),
+            Some(remote) => sources.summarize(remote, &path, canceled),
             None => summarize_path_with_cancel(&path, canceled),
         };
         match summary {
@@ -28,6 +31,49 @@ fn summarize_sources(
         }
     }
     SourceBatch { summaries, error: None }
+}
+
+/// Reads all selected items over one connection and lists their common folder once.
+#[derive(Default)]
+struct RemoteSources {
+    client: Option<RemoteClient>,
+    folder: Option<(PathBuf, HashMap<OsString, RemoteFile>)>,
+}
+
+impl RemoteSources {
+    fn summarize(&mut self, remote: &RemoteLocation, path: &Path, canceled: &AtomicBool) -> io::Result<ItemCounts> {
+        check_summary_canceled(canceled)?;
+        if self.client.is_none() {
+            self.client = Some(connect_remote_client(&remote.resource)?);
+        }
+        let client = self.client.as_mut().expect("connected client");
+        let mut listed = None;
+        // For these protocols stat_for_tree downloads the parent listing every time.
+        if matches!(client, RemoteClient::Sftp(_) | RemoteClient::Ftp(_))
+            && let (Some(parent), Some(name)) = (remote_parent_path(path), path.file_name())
+        {
+            if self.folder.as_ref().is_none_or(|(folder, _)| *folder != parent) {
+                let entries = client.list_dir(&parent)?.into_iter()
+                    .filter_map(|entry| Some((entry.path().file_name()?.to_owned(), entry)))
+                    .collect();
+                self.folder = Some((parent, entries));
+            }
+            listed = self.folder.as_ref().and_then(|(_, entries)| entries.get(name).cloned());
+        }
+        let entry = match listed {
+            Some(entry) => entry,
+            None => client.stat_for_tree(path)?,
+        };
+        summarize_remote_entry(client, &entry, canceled)
+    }
+}
+
+impl Drop for RemoteSources {
+    fn drop(&mut self) {
+        if let Some(client) = &mut self.client {
+            client.disconnect();
+        }
+    }
 }
 
 impl AppState {
@@ -167,6 +213,24 @@ mod tests {
         let summary = summarize_sources(paths, None, &AtomicBool::new(true));
         assert!(summary.summaries.is_empty());
         assert_eq!(summary.error.unwrap().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn remote_sources_share_one_connection_and_one_folder_listing() {
+        let server = operation_tests::FtpFixture::new(true);
+        for name in ["a", "b", "c"] {
+            server.files.lock().unwrap().insert(name.into(), b"12345".to_vec());
+        }
+        let remote = server.location();
+        let paths = ["/a", "/b", "/c"].map(PathBuf::from).to_vec();
+        let batch = summarize_sources(paths, Some(&remote), &AtomicBool::new(false));
+        assert!(batch.error.is_none());
+        assert!(batch.summaries.iter().all(|(_, counts)| (counts.files, counts.bytes) == (1, 5)));
+        assert_eq!((batch.summaries.len(), server.count("USER"), server.count("LIST")), (3, 1, 1));
+
+        let batch = summarize_sources(vec!["/a".into(), "/brak".into()], Some(&remote), &AtomicBool::new(false));
+        assert_eq!(batch.summaries.len(), 1);
+        assert!(batch.error.is_some());
     }
 
     #[test]
