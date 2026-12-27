@@ -17155,12 +17155,24 @@ fn is_unc_path(path: &Path) -> bool {
     path.to_string_lossy().starts_with("\\\\")
 }
 
+// Asks only about the drive letter, so a server that does not answer cannot block it.
+fn is_network_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_REMOTE: u32 = 4;
+    is_unc_path(path)
+        || matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(letter)
+                if unsafe { GetDriveTypeW([letter.into(), b':'.into(), b'\\'.into(), 0].as_ptr()) } == DRIVE_REMOTE))
+}
+
+// This runs before the window exists. Network locations are checked while loading the panel.
 fn panel_location_available_for_startup(location: &PanelLocation) -> bool {
     match location {
         PanelLocation::Media(_) => false,
         PanelLocation::Partition(_) | PanelLocation::PartitionList(_) => false,
-        PanelLocation::Filesystem(path) => is_unc_path(path) || path.is_dir(),
-        PanelLocation::Archive(archive) => archive.archive_path.exists(),
+        PanelLocation::Filesystem(path) => is_network_path(path) || path.is_dir(),
+        PanelLocation::Archive(archive) => is_network_path(&archive.archive_path) || archive.archive_path.exists(),
         PanelLocation::Remote(_) => true,
         PanelLocation::Drives
         | PanelLocation::NetworkResources
@@ -24032,6 +24044,19 @@ fn last_error_message(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_checks_only_local_folders_before_the_window_exists() {
+        let missing = |root: &str| Path::new(root).join("amigafm-brak-takiego-folderu");
+        let available = |path: PathBuf| {
+            panel_location_available_for_startup(&PanelLocation::Archive(ArchiveLocation::root(path.join("a.zip"))))
+        };
+        assert!(available(missing(r"\\serwer.invalid\udzial")));
+        let system = std::env::var("SystemDrive").unwrap() + "\\";
+        assert!(!is_network_path(Path::new(&system)));
+        assert!(!available(missing(&system)));
+        assert!(!is_network_path(Path::new(r"folder\plik")));
+    }
 
     #[test]
     fn transfer_cursor_keeps_the_current_or_nearest_surviving_visible_entry() {
