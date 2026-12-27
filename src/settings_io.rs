@@ -83,6 +83,14 @@ pub(super) fn apply_staged_restore(profile: &Path) -> io::Result<()> {
     fs::rename(staged, profile)
 }
 
+/// Compare with the file itself: another instance could have changed or damaged it.
+pub(super) fn write_changed_settings(path: &Path, contents: &[u8]) -> io::Result<()> {
+    if fs::read(path).is_ok_and(|saved| saved == contents) {
+        return Ok(());
+    }
+    write_settings(path, contents)
+}
+
 pub(super) fn write_settings(path: &Path, contents: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
@@ -158,6 +166,23 @@ mod tests {
         fs::remove_file(previous).unwrap();
         fs::remove_file(profile).unwrap();
         fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn unchanged_settings_are_not_written_again_but_foreign_changes_are_replaced() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("settings.json");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        write_changed_settings(&settings, b"saved").unwrap();
+        fs::File::options().write(true).open(&settings).unwrap().set_modified(old).unwrap();
+        let before = fs::metadata(&settings).unwrap().modified().unwrap();
+        write_changed_settings(&settings, b"saved").unwrap();
+        assert_eq!(fs::metadata(&settings).unwrap().modified().unwrap(), before);
+        for foreign in [&b"other"[..], b"\0\0\0\0\0", b""] {
+            fs::write(&settings, foreign).unwrap();
+            write_changed_settings(&settings, b"saved").unwrap();
+            assert_eq!(fs::read(&settings).unwrap(), b"saved");
+        }
     }
 
     #[test]

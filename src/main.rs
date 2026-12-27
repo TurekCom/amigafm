@@ -17314,8 +17314,8 @@ fn save_settings_file(settings: &AppSettings) -> io::Result<()> {
     let persisted = persist_app_settings(settings)?;
     let contents = serde_json::to_string_pretty(&persisted)
         .map_err(|error| io::Error::other(error.to_string()))?;
-    settings_io::write_settings(&path, contents.as_bytes())?;
-    settings_io::write_settings(&settings_io::recovery_path(&path), contents.as_bytes())
+    settings_io::write_changed_settings(&path, contents.as_bytes())?;
+    settings_io::write_changed_settings(&settings_io::recovery_path(&path), contents.as_bytes())
 }
 
 fn persist_app_settings(settings: &AppSettings) -> io::Result<PersistedAppSettings> {
