@@ -184,7 +184,7 @@ pub(super) fn spawn(cmd: &mut Command) -> io::Result<(Child, OwnedHandle)> {
 
 pub(super) fn ffmpeg() -> io::Result<PathBuf> {
     audio_conversion::Engine::discover()
-        .map(|e| e.ffmpeg().to_owned())
+        .map(|e| e.ffmpeg())
         .ok_or_else(|| io::Error::other("Brak FFmpeg. Zaktualizuj narzędzia multimedialne."))
 }
 

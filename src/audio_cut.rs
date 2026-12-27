@@ -55,7 +55,7 @@ fn render(
 ) -> io::Result<()> {
     let (container, mut codec) =
         format(path).ok_or_else(|| io::Error::other("Nieobsługiwany format nagrania."))?;
-    let mut probe = Command::new(&engine.ffprobe);
+    let mut probe = Command::new(engine.ffprobe());
     probe.args(["-v","error"]).args(LOCAL_RECORDING_INPUT)
         .args(["-show_entries","stream=codec_name,codec_type,channels,bits_per_raw_sample:stream_disposition=attached_pic:chapter=id:format=duration",
             "-of","json","-i"]).arg(path);
@@ -112,7 +112,7 @@ fn render(
             "asplit=2[a][b];[a]atrim=end={start:.3},asetpts=PTS-STARTPTS[l];[b]atrim=start={end:.3},asetpts=PTS-STARTPTS[r];[l][r]concat=n=2:v=0:a=1"
         )
     };
-    let mut cmd = Command::new(&engine.ffmpeg);
+    let mut cmd = Command::new(engine.ffmpeg());
     cmd.args([
         "-nostdin",
         "-hide_banner",
@@ -269,7 +269,7 @@ mod tests {
     use super::*;
     fn tone(path: &Path) {
         let engine = Engine::discover().unwrap();
-        let mut cmd = Command::new(engine.ffmpeg);
+        let mut cmd = Command::new(engine.ffmpeg());
         cmd.args([
             "-v",
             "error",

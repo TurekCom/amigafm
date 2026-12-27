@@ -510,7 +510,6 @@ fn listen(
     cancel: &AtomicBool,
     mute: &AtomicBool,
 ) -> io::Result<()> {
-    media_update::use_saved_ffmpeg();
     let bass = unsafe { BassRuntime::load(BASS_DEVICE_DEFAULT)? };
     let (mut pipe, stream) = open(source, &bass, events, cancel)?;
     let set: BassChannelSetAttribute =

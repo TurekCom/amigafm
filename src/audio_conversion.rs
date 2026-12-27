@@ -81,10 +81,18 @@ pub(super) struct AudioInfo {
 }
 
 impl Engine {
-    pub(super) fn ffmpeg(&self) -> &Path {
-        &self.ffmpeg
+    // The first call can verify the updated pair, so never call it in the window thread.
+    pub(super) fn ffmpeg(&self) -> PathBuf {
+        super::media_update::verified_ffmpeg_directory()
+            .map_or_else(|| self.ffmpeg.clone(), |path| path.join("ffmpeg.exe"))
     }
 
+    fn ffprobe(&self) -> PathBuf {
+        super::media_update::verified_ffmpeg_directory()
+            .map_or_else(|| self.ffprobe.clone(), |path| path.join("ffprobe.exe"))
+    }
+
+    // Only tells whether the tools are available. Safe in the window thread.
     pub(super) fn discover() -> Option<Self> {
         if let Some(path) = super::media_update::ffmpeg_directory() {
             return Some(Self { ffmpeg: path.join("ffmpeg.exe"), ffprobe: path.join("ffprobe.exe") });
@@ -104,7 +112,7 @@ impl Engine {
 
     pub(super) fn targets(&self, canceled: &AtomicBool) -> io::Result<Vec<AudioFormat>> {
         let mut available = Vec::new();
-        let mut command = Command::new(&self.ffmpeg);
+        let mut command = Command::new(self.ffmpeg());
         command.args(["-hide_banner", "-encoders"]);
         run(&mut command, canceled, |line| {
             let mut fields = line.split_whitespace();
@@ -123,7 +131,7 @@ impl Engine {
     }
 
     fn probe_path(&self, path: &Path, expected: Option<AudioFormat>, canceled: &AtomicBool) -> io::Result<AudioInfo> {
-        let mut command = Command::new(&self.ffprobe);
+        let mut command = Command::new(self.ffprobe());
         command.args(["-v", "error"]).args(LOCAL_RECORDING_INPUT);
         if let Some(format) = expected {
             command.args(["-f", format.extension()]);
@@ -157,7 +165,7 @@ impl Engine {
         range: Option<super::audio_clip::Range>,
         mut progress: impl FnMut(f64),
     ) -> io::Result<()> {
-        let mut command = Command::new(&self.ffmpeg);
+        let mut command = Command::new(self.ffmpeg());
         command.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-nostats",
             "-n", "-progress", "pipe:1"]).args(LOCAL_RECORDING_INPUT);
         if let Some(range) = range {

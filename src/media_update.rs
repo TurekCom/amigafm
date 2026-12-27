@@ -1,7 +1,7 @@
 //! Per-user, side-by-side updates. Never write into the application directory.
 //! Only known Un4seen DLLs, the Gyan essentials pair and the official yt-dlp executable.
 use super::{
-    AppState, Library, admin_launch, application_update, exe_details, protect_secret,
+    AppState, Library, admin_launch, application_update, audio_conversion, exe_details, protect_secret,
     unprotect_secret,
 };
 use reqwest::{blocking::Client, redirect::Policy};
@@ -11,7 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
@@ -378,6 +378,8 @@ struct Active {
 }
 
 static ACTIVE: OnceLock<Active> = OnceLock::new();
+// The marker of a pair that failed verification, so that it is not hashed at each use.
+static REJECTED: Mutex<Option<String>> = Mutex::new(None);
 pub(super) fn ffmpeg_directory() -> Option<&'static Path> {
     ACTIVE.get().map(|a| a.dir.as_path())
 }
@@ -506,6 +508,18 @@ impl Pair {
     }
 }
 
+fn usable_pair(root: &Path, base: Version, rejected: &mut Option<String>) -> Option<Active> {
+    let marker = read_small(&root.join("ffmpeg.active"))?;
+    if rejected.as_ref() == Some(&marker) {
+        return None;
+    }
+    let pair = saved_pair(root, base);
+    if pair.is_none() {
+        *rejected = Some(marker);
+    }
+    pair
+}
+
 fn saved_pair(root: &Path, base: Version) -> Option<Active> {
     let data = unprotect_secret(&read_small(&root.join("ffmpeg.active"))?)?;
     let pair: Pair = serde_json::from_str(&data).ok()?;
@@ -581,10 +595,15 @@ fn activate_pair(root: &Path) -> io::Result<(PathBuf, Version)> {
         .ok_or_else(invalid)?
         .to_owned();
     let mut base = bundled_version(&installed);
-    if ACTIVE.get().is_none()
-        && let Some(cache) = saved_pair(root, base)
-    {
-        let _ = ACTIVE.set(cache);
+    if ACTIVE.get().is_none() {
+        let mut rejected = REJECTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ACTIVE.get().is_none()
+            && let Some(cache) = usable_pair(root, base, &mut rejected)
+        {
+            let _ = ACTIVE.set(cache);
+        }
     }
     if let Some(active) = ACTIVE.get() {
         base = active.version;
@@ -592,18 +611,27 @@ fn activate_pair(root: &Path) -> io::Result<(PathBuf, Version)> {
     Ok((installed, base))
 }
 
-pub(super) fn use_saved_ffmpeg() {
-    if let Some(root) = user_root() {
+// Hashes both programs, about 220 MB, before the first of them runs.
+pub(super) fn verified_ffmpeg_directory() -> Option<&'static Path> {
+    if ACTIVE.get().is_none()
+        && let Some(root) = user_root()
+    {
         let _ = activate_pair(&root);
     }
+    ffmpeg_directory()
 }
 
 fn run(automatic: bool, interactive: bool) -> io::Result<String> {
     let root = user_root().ok_or_else(invalid)?;
-    let (installed, mut base) = activate_pair(&root)?;
     if !interactive && (!automatic || !due(&root)) {
+        // An updated pair is verified before its first use. Only without any other
+        // copy must it be verified now, to make the commands that need it available.
+        if audio_conversion::Engine::discover().is_none() {
+            activate_pair(&root)?;
+        }
         return Ok(String::new());
     }
+    let (installed, mut base) = activate_pair(&root)?;
     fs::create_dir_all(&root)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -817,6 +845,50 @@ mod tests {
         assert!(!BASS.contains(&"bass_aac") && !BASS.contains(&"bass_fx"));
         assert!(install_bass(root, "bass", 0, b"corrupt").is_err());
         assert!(!root.join("bass.version").exists());
+    }
+
+    #[test]
+    fn corrupt_pair_is_verified_once_until_its_marker_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut program = vec![0; 70];
+        program[..2].copy_from_slice(b"MZ");
+        program[60] = 64;
+        program[64..].copy_from_slice(b"PE\0\0\x64\x86");
+        let hash = format!("{:x}", Sha256::digest(&program));
+        let mut pair = Pair {
+            generation: 0,
+            tag: "9.2".into(),
+            digest: "a".repeat(64),
+            ffmpeg: hash.clone(),
+            ffprobe: hash,
+        };
+        let save = |pair: &Pair| {
+            let marker = protect_secret(&serde_json::to_string(pair).unwrap()).unwrap();
+            atomic_write(root, "ffmpeg.active", marker.as_bytes()).unwrap();
+        };
+        let dir = pair.dir(root).unwrap();
+        fs::create_dir(&dir).unwrap();
+        for name in ["ffmpeg.exe", "ffprobe.exe", "README.txt", "LICENSE"] {
+            fs::write(dir.join(name), &program).unwrap();
+        }
+        save(&pair);
+        let mut rejected = None;
+        assert!(usable_pair(root, (9, 1, 0), &mut rejected).is_some());
+        assert!(rejected.is_none());
+
+        let mut damaged = program.clone();
+        damaged.push(1);
+        fs::write(dir.join("ffprobe.exe"), damaged).unwrap();
+        assert!(usable_pair(root, (9, 1, 0), &mut rejected).is_none());
+        fs::write(dir.join("ffprobe.exe"), &program).unwrap();
+        assert!(usable_pair(root, (9, 1, 0), &mut rejected).is_none());
+
+        // A repair publishes another generation.
+        pair.generation = 1;
+        fs::rename(&dir, pair.dir(root).unwrap()).unwrap();
+        save(&pair);
+        assert!(usable_pair(root, (9, 1, 0), &mut rejected).is_some());
     }
 
     #[test]
