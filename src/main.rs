@@ -2212,7 +2212,7 @@ impl PanelModel {
             remote_listing: None,
             partition_status: None,
             load_generation: 0,
-            load_cancel: Arc::new(panel_watch::LoadToken::new()),
+            load_cancel: Arc::new(panel_watch::LoadToken::new(PanelSort::default())),
             pending_select: None,
             pending_key: None,
             pending_location_name: None,
@@ -5021,7 +5021,7 @@ impl AppState {
             panel.history.save_cursor(selected);
         }
         panel.load_cancel.cancel();
-        let load_token = Arc::new(panel_watch::LoadToken::new());
+        let load_token = Arc::new(panel_watch::LoadToken::new(self.view_options.sort));
         panel.load_cancel = load_token.clone();
         panel.load_generation = panel.load_generation.wrapping_add(1);
         let generation = panel.load_generation;
@@ -5123,7 +5123,7 @@ impl AppState {
                     }
                 }
             };
-            let mut send = |entries, first_chunk, last_chunk, error, automatic| {
+            let mut send = |entries, first_chunk, last_chunk, error, automatic, sort| {
                 !cancel.load(Ordering::Relaxed)
                     && sender
                         .send(PanelLoadMessage {
@@ -5154,7 +5154,7 @@ impl AppState {
                     loop {
                         let chunk = iter.by_ref().take(PANEL_LOAD_CHUNK_SIZE).collect();
                         let last = iter.len() == 0;
-                        if !send(chunk, first, last, None, false) {
+                        if !send(chunk, first, last, None, false, sort) {
                             return;
                         }
                         if last {
@@ -5165,12 +5165,12 @@ impl AppState {
                     // The watcher can stay here for hours; free the emptied list first.
                     drop(iter);
                     if let Some(watch) = watch {
-                        watch.run(&load_token, hwnd as HWND, show_hidden, sort, reuse_entries,
-                            |rows| send(rows, true, true, None, true));
+                        watch.run(&load_token, hwnd as HWND, show_hidden, reuse_entries,
+                            |rows, sort| send(rows, true, true, None, true, sort));
                     }
                 }
                 Err(error) => {
-                    send(Vec::new(), true, true, Some(error), false);
+                    send(Vec::new(), true, true, Some(error), false, sort);
                 }
                 _ => {}
             }
@@ -6514,6 +6514,7 @@ impl AppState {
             self.create_menu();
             for index in 0..self.panels.len() {
                 let panel = &mut self.panels[index];
+                panel.load_cancel.set_sort(sort);
                 if panel.location.can_sort() && (!panel.loading || panel.current_remote_listing().is_some()) {
                     panel.resort_entries(sort);
                     self.rebuild_panel(index);

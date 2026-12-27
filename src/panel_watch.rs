@@ -13,7 +13,8 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::IsWindowEnabled,
         WindowsAndMessaging::{
-            IsIconic, LB_DELETESTRING, LB_GETCARETINDEX, LB_GETTOPINDEX, LB_INSERTSTRING, WM_SETREDRAW,
+            IsIconic, LB_DELETESTRING, LB_GETCARETINDEX, LB_GETTOPINDEX, LB_INSERTSTRING,
+            WM_SETREDRAW,
         },
     },
 };
@@ -27,10 +28,12 @@ pub(super) struct LoadToken {
     wake: Option<OwnedHandle>,
     // Set when the main window may have been restored; resets by itself.
     shown: Option<OwnedHandle>,
+    // The user can change the order while the loader watches the folder.
+    sort: Mutex<PanelSort>,
 }
 
 impl LoadToken {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(sort: PanelSort) -> Self {
         let event = |manual_reset| unsafe {
             let event = CreateEventW(null(), manual_reset, 0, null());
             (!event.is_null()).then(|| OwnedHandle::from_raw_handle(event))
@@ -39,7 +42,15 @@ impl LoadToken {
             canceled: AtomicBool::new(false),
             wake: event(1),
             shown: event(0),
+            sort: Mutex::new(sort),
         }
+    }
+
+    pub(super) fn set_sort(&self, sort: PanelSort) {
+        *self
+            .sort
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = sort;
     }
 
     pub(super) fn cancel(&self) {
@@ -146,9 +157,8 @@ impl<'a> Watch<'a> {
         token: &LoadToken,
         owner: HWND,
         show_hidden: bool,
-        sort: PanelSort,
         mut dirty: bool,
-        mut publish: impl FnMut(Vec<PanelEntry>) -> bool,
+        mut publish: impl FnMut(Vec<PanelEntry>, PanelSort) -> bool,
     ) {
         let cancel = token.flag();
         let blocked = || !owner.is_null() && unsafe { IsWindowEnabled(owner) } == 0;
@@ -202,9 +212,13 @@ impl<'a> Watch<'a> {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
+            let sort = *token
+                .sort
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             sort.apply(&mut rows);
             rest = (last_scan.elapsed() * 10).min(Duration::from_secs(5));
-            if !publish(rows) {
+            if !publish(rows, sort) {
                 break;
             }
         }
@@ -458,21 +472,16 @@ mod tests {
     fn watcher_reports_local_add_resize_and_removal_and_can_stop() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("recording.wav");
-        let token = Arc::new(LoadToken::new());
+        let token = Arc::new(LoadToken::new(PanelSort::default()));
         let stop = token.clone();
         let root = dir.path().to_owned();
         let (tx, rx) = mpsc::channel();
         let task = thread::spawn(move || {
             let watcher = Watch::open(&root).expect("local folder");
             tx.send(None).unwrap();
-            watcher.run(
-                &stop,
-                null_mut(),
-                false,
-                PanelSort::default(),
-                false,
-                |entries| tx.send(Some(entries)).is_ok(),
-            );
+            watcher.run(&stop, null_mut(), false, false, |entries, _| {
+                tx.send(Some(entries)).is_ok()
+            });
         });
         let next = || {
             rx.recv_timeout(Duration::from_secs(20))
@@ -495,7 +504,7 @@ mod tests {
     fn canceling_wakes_a_watcher_of_a_quiet_folder() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_owned();
-        let token = Arc::new(LoadToken::new());
+        let token = Arc::new(LoadToken::new(PanelSort::default()));
         assert!(token.wake.is_some());
         let stop = token.clone();
         let (tx, rx) = mpsc::channel();
@@ -503,14 +512,7 @@ mod tests {
             let watcher = Watch::open(&root).expect("local folder");
             assert!(!stop.pause(Duration::from_millis(1)) && !watcher.changed());
             tx.send(()).unwrap();
-            watcher.run(
-                &stop,
-                null_mut(),
-                false,
-                PanelSort::default(),
-                false,
-                |_| true,
-            );
+            watcher.run(&stop, null_mut(), false, false, |_, _| true);
             tx.send(()).unwrap();
         });
         rx.recv_timeout(Duration::from_secs(20))
@@ -527,7 +529,7 @@ mod tests {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, SW_SHOWNOACTIVATE};
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_owned();
-        let token = Arc::new(LoadToken::new());
+        let token = Arc::new(LoadToken::new(PanelSort::default()));
         let stop = token.clone();
         let (tx, rx) = mpsc::channel();
         unsafe {
@@ -552,14 +554,9 @@ mod tests {
             let task = thread::spawn(move || {
                 let watcher = Watch::open(&root).expect("local folder");
                 tx.send(0).unwrap();
-                watcher.run(
-                    &stop,
-                    window as HWND,
-                    false,
-                    PanelSort::default(),
-                    false,
-                    |rows| tx.send(rows.len()).is_ok(),
-                );
+                watcher.run(&stop, window as HWND, false, false, |rows, _| {
+                    tx.send(rows.len()).is_ok()
+                });
             });
             rx.recv_timeout(Duration::from_secs(20)).unwrap();
             for name in ["1.txt", "2.txt"] {
@@ -577,23 +574,47 @@ mod tests {
     }
 
     #[test]
+    fn watcher_follows_a_sort_change_and_reports_the_order_it_used() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("A.txt"), b"").unwrap();
+        let root = dir.path().to_owned();
+        let token = Arc::new(LoadToken::new(PanelSort::default()));
+        let stop = token.clone();
+        let (tx, rx) = mpsc::channel();
+        let task = thread::spawn(move || {
+            let watcher = Watch::open(&root).expect("local folder");
+            tx.send(None).unwrap();
+            watcher.run(&stop, null_mut(), false, false, |rows, sort| {
+                tx.send(Some((rows[0].name.clone(), sort))).is_ok()
+            });
+        });
+        rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        let sort = PanelSort {
+            descending: true,
+            ..PanelSort::default()
+        };
+        token.set_sort(sort);
+        fs::write(dir.path().join("B.txt"), b"").unwrap();
+        let (first, used) = rx.recv_timeout(Duration::from_secs(20)).unwrap().unwrap();
+        assert_eq!(first, "B.txt");
+        assert!(used == sort);
+        token.cancel();
+        task.join().unwrap();
+    }
+
+    #[test]
     fn a_burst_of_writes_is_published_a_few_times_and_ends_with_the_final_state() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_owned();
-        let token = Arc::new(LoadToken::new());
+        let token = Arc::new(LoadToken::new(PanelSort::default()));
         let stop = token.clone();
         let (tx, rx) = mpsc::channel();
         let task = thread::spawn(move || {
             let watcher = Watch::open(&root).expect("local folder");
             tx.send(0).unwrap();
-            watcher.run(
-                &stop,
-                null_mut(),
-                false,
-                PanelSort::default(),
-                false,
-                |rows| tx.send(rows[0].size_bytes.unwrap()).is_ok(),
-            );
+            watcher.run(&stop, null_mut(), false, false, |rows, _| {
+                tx.send(rows[0].size_bytes.unwrap()).is_ok()
+            });
         });
         rx.recv_timeout(Duration::from_secs(20)).unwrap();
         for size in 1..=100 {
