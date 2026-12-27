@@ -1709,7 +1709,7 @@ impl RemoteClient {
             }
             Self::Sftp(client) => {
                 let mut stream = client.create(path, metadata).map_err(remote_error_to_io)?;
-                let result = progress_io::copy_sized(reader, &mut stream, metadata.size);
+                let result = progress_io::copy_to_sftp(reader, &mut stream, metadata.size);
                 let closed = client.on_written(stream).map_err(remote_error_to_io);
                 result.and_then(|bytes| closed.map(|_| bytes))
             }

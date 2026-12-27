@@ -77,6 +77,39 @@ pub(super) fn copy_sized(
     let mut input = io::BufReader::with_capacity(64 * 1024, reader);
     let bytes = io::copy(&mut input, &mut writer)?;
     writer.flush()?;
+    confirm_size(bytes, expected)
+}
+
+/// Each SFTP write waits for a reply, so larger packets need fewer round trips.
+/// The library gives up on a reply after 10 seconds, so a slow link keeps small ones.
+pub(super) fn copy_to_sftp(
+    mut reader: impl Read,
+    mut writer: impl Write,
+    expected: u64,
+) -> io::Result<u64> {
+    const SMALL: usize = 64 * 1024;
+    // The most that OpenSSH accepts in one packet.
+    const LARGE: usize = 255 * 1024;
+    let mut buffer = vec![0; LARGE];
+    let mut packet = SMALL;
+    let mut bytes = 0;
+    loop {
+        let count = match reader.read(&mut buffer[..packet]) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let start = Instant::now();
+        writer.write_all(&buffer[..count])?;
+        bytes += count as u64;
+        packet = if start.elapsed() < Duration::from_secs(1) { LARGE } else { SMALL };
+    }
+    writer.flush()?;
+    confirm_size(bytes, expected)
+}
+
+fn confirm_size(bytes: u64, expected: u64) -> io::Result<u64> {
     if bytes != expected {
         return Err(io::Error::other(format!(
             "Rozmiar pliku zmienił się podczas transferu: przesłano {bytes} z {expected} bajtów."
@@ -252,6 +285,30 @@ impl<T: Write> Write for Meter<T> {
 mod tests {
     use super::*;
     use crate::PersistedAppSettings;
+
+    #[test]
+    fn sftp_upload_uses_large_packets_until_the_link_is_slow() {
+        struct Server(Vec<usize>);
+        impl Write for &mut Server {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.push(data.len());
+                if self.0.len() == 2 {
+                    std::thread::sleep(Duration::from_millis(1100));
+                }
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (small, large) = (64 * 1024, 255 * 1024);
+        let data = vec![7; 2 * small + 2 * large + 1];
+        let mut server = Server(Vec::new());
+        let size = data.len() as u64;
+        assert_eq!(copy_to_sftp(&data[..], &mut server, size).unwrap(), size);
+        assert_eq!(server.0, [small, large, small, large, 1]);
+        assert!(copy_to_sftp(&data[..], &mut Server(Vec::new()), size + 1).is_err());
+    }
 
     #[test]
     fn announces_current_progress_at_most_once_a_second_without_catching_up() {
