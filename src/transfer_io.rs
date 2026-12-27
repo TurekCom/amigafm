@@ -515,7 +515,8 @@ impl CopyVersion {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct CopySnapshot {
     root: CopyVersion,
-    children: HashMap<PathBuf, CopyVersion>,
+    // Undo history keeps many snapshots. A sorted list takes less memory than a map.
+    children: Box<[(Box<Path>, CopyVersion)]>,
 }
 
 impl CopySnapshot {
@@ -537,7 +538,7 @@ impl CopySnapshot {
         } else if root.state.size != [0, 0] {
             return Err(io::Error::other("Utworzony plik nie jest już pusty"));
         }
-        Ok(Self { root, children: HashMap::new() })
+        Ok(Self { root, children: Box::default() })
     }
 
     pub(super) fn matches_moved_tree(&self, moved: &Self) -> bool {
@@ -545,8 +546,8 @@ impl CopySnapshot {
         // Check the same identities and data metadata, then use the in-bin snapshot for undo.
         self.root.matches_moved_entry(&moved.root)
             && self.children.len() == moved.children.len()
-            && self.children.iter().all(|(path, version)| moved.children.get(path)
-                .is_some_and(|entry| version.matches_moved_entry(entry)))
+            && self.children.iter().zip(&moved.children).all(|((path, version), (moved_path, entry))|
+                path == moved_path && version.matches_moved_entry(entry))
     }
 
     pub(super) fn read_path(path: &Path, cancel: &AtomicBool) -> io::Result<Self> {
@@ -559,6 +560,9 @@ impl CopySnapshot {
         if root.state.is_directory() {
             Self::read_children(path, Path::new(""), &mut children, cancel)?;
         }
+        let mut children: Box<[_]> = children.into_iter()
+            .map(|(path, version)| (path.into_boxed_path(), version)).collect();
+        children.sort_unstable_by(|(a, _), (b, _)| a.as_os_str().cmp(b.as_os_str()));
         Ok(Self { root, children })
     }
 
