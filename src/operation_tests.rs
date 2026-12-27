@@ -615,6 +615,29 @@ fn loopback_ftp_keeps_source_and_previous_target_on_short_or_unconfirmed_upload(
 }
 
 #[test]
+#[ignore = "wymaga serwera SSH z poleceniami powłoki na pętli lokalnej"]
+fn loopback_ssh_command_survives_silence_and_an_idle_session_stays_usable() {
+    let resource = loopback_resource(NetworkProtocol::Sftp);
+    let pause = SSH_IDLE_LIMIT + Duration::from_secs(3);
+    let command = format!("sleep {}; echo ok", pause.as_secs());
+    let (code, output) =
+        exec_remote_command_with_limit(&resource, &command, SSH_COMMAND_LIMIT).unwrap();
+    assert_eq!((code, output.trim()), (0, "ok"));
+
+    let error = exec_remote_command(&resource, &command).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    assert!(!is_sftp_retry_error(&error));
+
+    let mut client = connect_remote_client(&resource).unwrap();
+    for wait in [pause, Duration::ZERO] {
+        assert_eq!(client.exec("echo ok").unwrap().1.trim(), "ok");
+        assert!(client.stat(Path::new("/")).unwrap().is_dir());
+        thread::sleep(wait);
+    }
+    client.disconnect();
+}
+
+#[test]
 #[ignore = "wymaga serwera SFTP z danymi testowymi na pętli lokalnej"]
 fn loopback_sftp_round_trip() {
     round_trip_to_loopback(NetworkProtocol::Sftp);

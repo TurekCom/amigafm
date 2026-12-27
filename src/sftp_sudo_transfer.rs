@@ -193,7 +193,10 @@ pub(super) fn rename(remote: &RemoteLocation, source: &Path, destination: &Path)
     if source == destination {
         return Ok(());
     }
-    SudoTransfer::new(&remote.resource).rename_new(source, destination)
+    // This runs on the window thread, so it keeps the short limit.
+    let mut transfer = SudoTransfer::new(&remote.resource);
+    transfer.idle_limit = SSH_IDLE_LIMIT;
+    transfer.rename_new(source, destination)
 }
 
 enum DestinationChoice {
@@ -222,6 +225,7 @@ fn confirm_destination(
 struct SudoTransfer<'a> {
     resource: &'a NetworkResource,
     client: Option<RemoteClient>,
+    idle_limit: Duration,
 }
 
 impl Drop for SudoTransfer<'_> {
@@ -235,12 +239,13 @@ impl<'a> SudoTransfer<'a> {
         Self {
             resource,
             client: None,
+            idle_limit: SSH_COMMAND_LIMIT,
         }
     }
 
     fn client(&mut self) -> io::Result<&mut RemoteClient> {
         if self.client.is_none() {
-            self.client = Some(connect_remote_client(self.resource)?);
+            self.client = Some(connect_remote_client_with_limit(self.resource, self.idle_limit)?);
         }
         Ok(self.client.as_mut().expect("connected SFTP client"))
     }

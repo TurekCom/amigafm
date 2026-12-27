@@ -414,6 +414,10 @@ const DISCOVERY_MAX_HOSTS_PER_INTERFACE: usize = 254;
 const DISCOVERY_CONNECT_TIMEOUT: Duration = Duration::from_millis(850);
 const DISCOVERY_IO_TIMEOUT: Duration = Duration::from_millis(900);
 const FTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+// The SSH library closes a session that receives no data for this long.
+const SSH_IDLE_LIMIT: Duration = Duration::from_secs(12);
+// Commands such as cp or rm print nothing until they finish.
+const SSH_COMMAND_LIMIT: Duration = Duration::from_secs(10 * 60);
 const MDNS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const SMB_SHARE_ENUM_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_MIN_RESULTS_BEFORE_FALLBACK: usize = 2;
@@ -1703,7 +1707,18 @@ impl RemoteClient {
 
     fn exec(&mut self, cmd: &str) -> io::Result<(u32, String)> {
         match self {
-            Self::Sftp(client) => client.exec(cmd).map_err(remote_error_to_io),
+            Self::Sftp(client) => {
+                let (code, output) = client.exec(cmd).map_err(remote_error_to_io)?;
+                // The library reports a lost session as exit code 1. The command may still
+                // be running, so callers must not take this for a refusal and run it again.
+                if code != 0 && !client.is_connected() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "Połączenie z serwerem zostało przerwane. Nie wiadomo, czy serwer dokończył operację.",
+                    ));
+                }
+                Ok((code, output))
+            }
             _ => Err(io::Error::other(
                 "wykonywanie poleceń jest dostępne tylko dla SFTP",
             )),
@@ -18270,11 +18285,12 @@ fn apply_sftp_permissions_to_target(
 
 fn run_sftp_permission_command(remote: &RemoteLocation, cmd: &str) -> io::Result<()> {
     if remote.uses_sftp_sudo() {
-        exec_sftp_sudo_command(&remote.resource, cmd)?;
+        exec_long_sftp_sudo_command(&remote.resource, cmd)?;
         return Ok(());
     }
 
-    let (code, output) = exec_remote_command(&remote.resource, &format!("{cmd} 2>&1"))?;
+    let (code, output) =
+        exec_remote_command_with_limit(&remote.resource, &format!("{cmd} 2>&1"), SSH_COMMAND_LIMIT)?;
     if code == 0 {
         return Ok(());
     }
@@ -18298,7 +18314,15 @@ fn is_sftp_sudo_location(remote: &RemoteLocation) -> bool {
 }
 
 fn exec_remote_command(resource: &NetworkResource, cmd: &str) -> io::Result<(u32, String)> {
-    let mut client = connect_remote_client(resource)?;
+    exec_remote_command_with_limit(resource, cmd, SSH_IDLE_LIMIT)
+}
+
+fn exec_remote_command_with_limit(
+    resource: &NetworkResource,
+    cmd: &str,
+    idle_limit: Duration,
+) -> io::Result<(u32, String)> {
+    let mut client = connect_remote_client_with_limit(resource, idle_limit)?;
     let result = client.exec(cmd);
     client.disconnect();
     result
@@ -18306,6 +18330,12 @@ fn exec_remote_command(resource: &NetworkResource, cmd: &str) -> io::Result<(u32
 
 fn exec_sftp_sudo_command(resource: &NetworkResource, cmd: &str) -> io::Result<String> {
     exec_sftp_sudo_command_with(resource, cmd, |command| exec_remote_command(resource, command))
+}
+
+fn exec_long_sftp_sudo_command(resource: &NetworkResource, cmd: &str) -> io::Result<String> {
+    exec_sftp_sudo_command_with(resource, cmd, |command| {
+        exec_remote_command_with_limit(resource, command, SSH_COMMAND_LIMIT)
+    })
 }
 
 fn exec_sftp_sudo_command_with(
@@ -18586,7 +18616,7 @@ fn download_sftp_file_via_sudo_to_temp(
     );
     let source = shell_quote_posix(&remote_shell_path(path));
     let temp = shell_quote_posix(&remote_shell_path(&remote_temp));
-    exec_sftp_sudo_command(
+    exec_long_sftp_sudo_command(
         &remote.resource,
         &format!("cp -- {source} {temp} && chmod 0600 {temp}"),
     )?;
@@ -19219,6 +19249,13 @@ fn set_ftp_socket_timeout(stream: &TcpStream) -> io::Result<()> {
 }
 
 fn connect_remote_client(resource: &NetworkResource) -> io::Result<RemoteClient> {
+    connect_remote_client_with_limit(resource, SSH_IDLE_LIMIT)
+}
+
+fn connect_remote_client_with_limit(
+    resource: &NetworkResource,
+    ssh_idle_limit: Duration,
+) -> io::Result<RemoteClient> {
     match resource.protocol {
         NetworkProtocol::Ftp | NetworkProtocol::Ftps => {
             // Explicit FTPS upgrades an FTP control connection with AUTH TLS.
@@ -19253,7 +19290,7 @@ fn connect_remote_client(resource: &NetworkResource) -> io::Result<RemoteClient>
             );
             let mut opts = SshOpts::new(&host)
                 .port(port)
-                .connection_timeout(Duration::from_secs(12));
+                .connection_timeout(ssh_idle_limit);
             if !resource.username.trim().is_empty() {
                 opts = opts.username(resource.username.trim());
             }
@@ -20852,7 +20889,7 @@ fn download_sftp_file_via_sudo_to_temp_for_preview(
 
     let source = shell_quote_posix(&remote_shell_path(path));
     let temp = shell_quote_posix(&remote_shell_path(&remote_temp));
-    exec_sftp_sudo_command(
+    exec_long_sftp_sudo_command(
         &remote.resource,
         &format!("cp -- {source} {temp} && chmod 0644 {temp}"),
     )?;
@@ -20918,7 +20955,7 @@ fn delete_target_via_sftp_sudo(
     path: &Path,
     deleted: &mut PermanentDeletion,
 ) -> io::Result<()> {
-    let result = exec_sftp_sudo_command(
+    let result = exec_long_sftp_sudo_command(
         &remote.resource,
         &format!("rm -rf -- {}", shell_quote_posix(&remote_shell_path(path))),
     );
