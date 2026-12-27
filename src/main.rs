@@ -22273,12 +22273,18 @@ fn read_filesystem_entries(
     cancel: &AtomicBool,
 ) -> io::Result<Vec<PanelEntry>> {
     let mut entries = Vec::new();
+    let mut interrupted = None;
     walk_filesystem_entries(root, false, show_hidden, cancel, |path, metadata| {
         entries.push(PanelEntry::with_metadata(path, metadata));
         true
-    }, |_, _| {})?;
+    }, |path, error| if path == root {
+        interrupted = Some(error.raw_os_error().map_or_else(|| error.kind().into(), io::Error::from_raw_os_error));
+    })?;
     if cancel.load(Ordering::Relaxed) {
         entries.clear();
+    } else if let Some(error) = interrupted {
+        // Do not show an incomplete folder as if it were whole.
+        return Err(error);
     }
     Ok(entries)
 }
