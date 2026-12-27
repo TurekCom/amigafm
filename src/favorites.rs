@@ -624,7 +624,17 @@ impl AppState {
             })
     }
 
-    fn favorite_under_cursor(&self, panel_index: usize) -> io::Result<Favorite> {
+    // A sleeping disk or an unreachable share can take seconds to answer.
+    // None means that the user stopped waiting.
+    unsafe fn check_local_favorite(&self, path: PathBuf) -> io::Result<Option<Favorite>> {
+        let line = path.display().to_string();
+        run_read_only_worker(self.hwnd, "Sprawdzanie ścieżki", vec![line], &self.nvda, move |_| {
+            Favorite::from_path(path)
+        })?
+        .transpose()
+    }
+
+    unsafe fn favorite_under_cursor(&self, panel_index: usize) -> io::Result<Option<Favorite>> {
         if !self.can_add_favorite(panel_index) {
             return Err(io::Error::other(
                 "Wskaż plik lub folder lokalny albo zapisane połączenie",
@@ -634,7 +644,7 @@ impl AppState {
         self.favorite_from_entry(panel_index, entry)
     }
 
-    fn favorite_from_entry(&self, panel_index: usize, entry: &PanelEntry) -> io::Result<Favorite> {
+    unsafe fn favorite_from_entry(&self, panel_index: usize, entry: &PanelEntry) -> io::Result<Option<Favorite>> {
         let path = entry
             .path
             .clone()
@@ -649,13 +659,13 @@ impl AppState {
             if self.saved_remote_profile(&profile_id).is_none() {
                 return Err(io::Error::other("Najpierw zapisz połączenie sieciowe"));
             }
-            return Ok(Favorite {
+            return Ok(Some(Favorite {
                 kind,
                 path,
                 profile_id: Some(profile_id),
-            });
+            }));
         }
-        Favorite::from_path(path)
+        self.check_local_favorite(path)
     }
 
     pub(super) fn saved_remote_profile(&self, id: &str) -> Option<&NetworkResource> {
@@ -684,7 +694,7 @@ impl AppState {
                 })
     }
 
-    pub(super) fn add_panel_selection_to_favorites(&mut self, panel_index: usize) {
+    pub(super) unsafe fn add_panel_selection_to_favorites(&mut self, panel_index: usize) {
         let paths = match self.current_targets(panel_index) {
             Ok(paths) => paths,
             Err(error) => {
@@ -696,20 +706,30 @@ impl AppState {
             self.panels[panel_index]
                 .visible_entries()
                 .filter(|entry| entry.path.as_ref().is_some_and(|path| paths.contains(path)))
-                .filter_map(|entry| self.favorite_from_entry(panel_index, entry).ok())
+                .filter_map(|entry| self.favorite_from_entry(panel_index, entry).ok().flatten())
                 .collect()
         } else {
-            paths
-                .into_iter()
-                .filter_map(|path| Favorite::from_path(path).ok())
-                .collect()
+            match run_read_only_worker(
+                self.hwnd, "Sprawdzanie dostępności plików", Vec::new(), &self.nvda, move |canceled| {
+                    paths
+                        .into_iter()
+                        .take_while(|_| !canceled.load(Ordering::Relaxed))
+                        .filter_map(|path| Favorite::from_path(path).ok())
+                        .collect()
+                },
+            ) {
+                Ok(Some(entries)) => entries,
+                Ok(None) => return,
+                Err(error) => return self.report_error(error),
+            }
         };
         self.add_favorites(entries);
     }
 
-    pub(super) fn toggle_favorite_under_cursor(&mut self, panel_index: usize) {
+    pub(super) unsafe fn toggle_favorite_under_cursor(&mut self, panel_index: usize) {
         let favorite = match self.favorite_under_cursor(panel_index) {
-            Ok(favorite) => favorite,
+            Ok(Some(favorite)) => favorite,
+            Ok(None) => return,
             Err(error) => return self.report_error(error),
         };
         let mut added = false;
@@ -754,9 +774,10 @@ impl AppState {
 
     pub(super) unsafe fn assign_favorite_under_cursor(&mut self, panel_index: usize, digit: u8) {
         match self.favorite_under_cursor(panel_index) {
-            Ok(favorite) => {
+            Ok(Some(favorite)) => {
                 self.assign_favorite(digit, &favorite);
             }
+            Ok(None) => {}
             Err(error) => self.report_error(error),
         }
     }
@@ -859,12 +880,16 @@ impl AppState {
             );
             return;
         }
-        let Ok(current) = Favorite::from_path(favorite.path.clone()) else {
-            self.notify(format!(
-                "Ulubiony {} {name} jest teraz niedostępny. W razie przeniesienia zmień ścieżkę w Ulubionych.",
-                favorite.kind.label()
-            ));
-            return;
+        let current = match self.check_local_favorite(favorite.path.clone()) {
+            Ok(Some(current)) => current,
+            Ok(None) => return,
+            Err(_) => {
+                self.notify(format!(
+                    "Ulubiony {} {name} jest teraz niedostępny. W razie przeniesienia zmień ścieżkę w Ulubionych.",
+                    favorite.kind.label()
+                ));
+                return;
+            }
         };
         if current.kind != favorite.kind {
             self.notify(format!(
@@ -1070,24 +1095,25 @@ impl AppState {
                 ) {
                     let updated = if favorite.profile_id.is_some() {
                         if value.trim().starts_with('/') {
-                            Ok(Favorite {
+                            Ok(Some(Favorite {
                                 path: normalize_remote_path_text(value.trim()),
                                 ..favorite.clone()
-                            })
+                            }))
                         } else {
                             Err(io::Error::other(
                                 "Podaj pełną ścieżkę na serwerze rozpoczynającą się od ukośnika",
                             ))
                         }
                     } else {
-                        Favorite::from_path(PathBuf::from(value.trim()))
+                        self.check_local_favorite(PathBuf::from(value.trim()))
                     };
                     match updated {
-                        Ok(new) if new == *favorite => {}
-                        Ok(new) if self.settings.favorites.entries().any(|entry| entry == new) => {
+                        Ok(None) => {}
+                        Ok(Some(new)) if new == *favorite => {}
+                        Ok(Some(new)) if self.settings.favorites.entries().any(|entry| entry == new) => {
                             self.notify("Ta ścieżka jest już w ulubionych");
                         }
-                        Ok(new) if new.kind == favorite.kind => {
+                        Ok(Some(new)) if new.kind == favorite.kind => {
                             if self.save_favorites(|favorites| favorites.relocate(favorite, &new)) {
                                 self.notify("Zmieniono ścieżkę ulubionego");
                                 return Some(new);

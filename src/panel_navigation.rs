@@ -260,9 +260,20 @@ impl AppState {
             ) else {
                 return;
             };
-            let result = typed_path(&value, base.as_deref()).and_then(|path| {
-                let info = fs::metadata(&path)
-                    .map_err(|error| format!("Nie można odczytać ścieżki. {error}"))?;
+            let checked = match typed_path(&value, base.as_deref()) {
+                Ok(path) => {
+                    let line = path.display().to_string();
+                    match run_read_only_worker(self.hwnd, "Sprawdzanie ścieżki", vec![line], &self.nvda, move |_| {
+                        fs::metadata(&path).map(|info| (path, info))
+                    }) {
+                        Ok(Some(checked)) => checked.map_err(|error| format!("Nie można odczytać ścieżki. {error}")),
+                        Ok(None) => return,
+                        Err(error) => Err(error.to_string()),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            let result = checked.and_then(|(path, info)| {
                 if info.is_dir() {
                     Ok((path, None))
                 } else if info.is_file() {

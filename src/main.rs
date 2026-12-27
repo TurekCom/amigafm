@@ -5620,12 +5620,15 @@ impl AppState {
                 }
             }
             PanelAction::ShowResultFolder => {
-                if let Some(path) = self.panels[panel_index].selected_entry().and_then(|entry| entry.path.clone())
-                    && let Some(folder) = path.parent().filter(|folder| folder.is_dir())
-                {
-                    self.open_local_location(panel_index, folder.to_path_buf(), Some(path));
-                } else {
-                    self.notify("Folder wyniku jest niedostępny.");
+                let path = self.panels[panel_index].selected_entry().and_then(|entry| entry.path.clone());
+                let folder = path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+                let line = folder.iter().map(|folder| folder.display().to_string()).collect();
+                match run_read_only_worker(self.hwnd, "Sprawdzanie folderu", line, &self.nvda, move |_| {
+                    folder.filter(|folder| folder.is_dir())
+                }) {
+                    Ok(Some(Some(folder))) => self.open_local_location(panel_index, folder, path),
+                    Ok(None) => {}
+                    _ => self.notify("Folder wyniku jest niedostępny."),
                 }
             }
             PanelAction::Favorites => self.show_favorites(panel_index),
