@@ -1137,24 +1137,7 @@ impl HttpSession {
     }
 
     fn url_for_path(&self, path: &Path, directory: bool) -> io::Result<Url> {
-        let path = remote_shell_path(path);
-        let relative = if self.resource.protocol == NetworkProtocol::WebDav {
-            path.trim_start_matches('/')
-        } else {
-            path.trim().trim_start_matches('/')
-        };
-        if relative.is_empty() {
-            return Ok(self.base_url.clone());
-        }
-        let encoded = encode_uri_path(relative);
-        let relative = if directory {
-            format!("{}/", encoded.trim_end_matches('/'))
-        } else {
-            encoded
-        };
-        self.base_url
-            .join(&relative)
-            .map_err(|error| io::Error::other(error.to_string()))
+        http_url_for_path(&self.base_url, self.resource.protocol, path, directory)
     }
 
     fn list_dir(&mut self, path: &Path) -> io::Result<Vec<RemoteFile>> {
@@ -1166,7 +1149,7 @@ impl HttpSession {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_lowercase();
-        let body = response.text().map_err(reqwest_error_to_io)?;
+        // Check the type first. The body can be a whole recording.
         if !content_type.is_empty()
             && !content_type.contains("text/html")
             && !content_type.contains("application/xhtml")
@@ -1175,6 +1158,7 @@ impl HttpSession {
                 "serwer HTTP nie zwrócił listingu HTML katalogu",
             ));
         }
+        let body = response.text().map_err(reqwest_error_to_io)?;
         let entries = parse_http_directory_listing(&body, &url, &self.base_url)?;
         if entries.is_empty() {
             return Err(io::Error::other(
@@ -16590,6 +16574,8 @@ fn local_path_is_directory(path: &Path) -> bool {
 fn remote_client_path_is_directory(client: &mut RemoteClient, path: &Path) -> io::Result<bool> {
     match client.stat(path) {
         Ok(entry) if entry.is_dir() => return Ok(true),
+        // FTP already named the type, and many servers answer LIST for a file as well.
+        Ok(entry) if entry.is_file() && matches!(client, RemoteClient::Ftp(_)) => return Ok(false),
         Ok(_) => {}
         Err(error) if is_not_found_error(&error) => return Ok(false),
         Err(error) => return Err(error),
@@ -17515,6 +17501,32 @@ fn normalize_http_base_url(resource: &NetworkResource) -> io::Result<Url> {
     Ok(url)
 }
 
+fn http_url_for_path(
+    base_url: &Url,
+    protocol: NetworkProtocol,
+    path: &Path,
+    directory: bool,
+) -> io::Result<Url> {
+    let path = remote_shell_path(path);
+    let relative = if protocol == NetworkProtocol::WebDav {
+        path.trim_start_matches('/')
+    } else {
+        path.trim().trim_start_matches('/')
+    };
+    if relative.is_empty() {
+        return Ok(base_url.clone());
+    }
+    let encoded = encode_uri_path(relative);
+    let relative = if directory {
+        format!("{}/", encoded.trim_end_matches('/'))
+    } else {
+        encoded
+    };
+    base_url
+        .join(&relative)
+        .map_err(|error| io::Error::other(error.to_string()))
+}
+
 fn encode_uri_path(path: &str) -> String {
     let normalized = path.replace('\\', "/");
     let mut encoded = String::with_capacity(normalized.len());
@@ -18008,9 +18020,9 @@ fn remote_media_preview_stream_target(resource: &NetworkResource, path: &Path) -
 
     match resource.protocol {
         NetworkProtocol::Http | NetworkProtocol::Https => {
-            let session = HttpSession::new(resource.clone()).ok()?;
-            session
-                .url_for_path(path, false)
+            // The window thread asks for this on every arrow key, so no HTTP client here.
+            let base_url = normalize_http_base_url(resource).ok()?;
+            http_url_for_path(&base_url, resource.protocol, path, false)
                 .ok()
                 .map(|url| url.to_string())
         }

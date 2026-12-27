@@ -677,6 +677,39 @@ fn transfer_reuses_the_connection_and_replaces_a_dropped_one() {
     fs::remove_dir_all(folder).unwrap();
 }
 
+#[test]
+fn opening_a_remote_file_does_not_list_it_as_a_folder() {
+    let server = FtpFixture::new(true);
+    server.files.lock().unwrap().insert("plik.txt".into(), b"tresc".to_vec());
+    assert!(!remote_path_is_directory(&server.location(), Path::new("/plik.txt")).unwrap());
+    assert_eq!(server.count("LIST"), 1);
+}
+
+#[test]
+fn http_listing_rejects_a_recording_before_reading_its_body() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = server.local_addr().unwrap();
+    let fixture = thread::spawn(move || {
+        let (mut socket, _) = server.accept().unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 2 {
+            line.clear();
+        }
+        // The body never comes, so reading it would only end with an error.
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 1000\r\n\r\n").unwrap();
+    });
+    let mut session = HttpSession::new(NetworkResource {
+        host: format!("http://{address}"),
+        protocol: NetworkProtocol::Http,
+        anonymous: true,
+        ..Default::default()
+    }).unwrap();
+    let error = session.list_dir(Path::new("/nagranie.mp3")).unwrap_err();
+    assert!(error.to_string().contains("nie zwrócił listingu HTML"), "{error}");
+    fixture.join().unwrap();
+}
+
 fn round_trip_to_loopback(protocol: NetworkProtocol) {
     let resource = loopback_resource(protocol);
     let mut client = connect_remote_client(&resource).expect("connect to loopback fixture");
