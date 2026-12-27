@@ -3,8 +3,10 @@ use std::ffi::OsString;
 use std::io;
 use std::os::windows::{ffi::OsStringExt, process::CommandExt};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Storage::FileSystem::{
     GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
 };
@@ -275,16 +277,33 @@ pub(super) fn system_tool(relative: &str) -> io::Result<Command> {
     Ok(command)
 }
 
+// Waking sleeping disks can take tens of seconds.
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn output_within(command: &mut Command, limit: Duration) -> io::Result<Output> {
+    let expired = AtomicBool::new(false);
+    let start = Instant::now();
+    super::run_cancelable_7z(command.stdout(Stdio::piped()).stderr(Stdio::piped()), &expired, None, |_| {
+        expired.fetch_or(start.elapsed() >= limit, Ordering::Relaxed);
+    })
+    .map_err(|error| match error.kind() {
+        io::ErrorKind::Interrupted => {
+            io::Error::new(io::ErrorKind::TimedOut, "Windows zbyt długo nie zwracał listy partycji.")
+        }
+        _ => error,
+    })
+}
+
 pub fn discover() -> io::Result<Vec<Partition>> {
-    let result = system_tool(r"WindowsPowerShell\v1.0\powershell.exe")?
-        .args([
+    let mut command = system_tool(r"WindowsPowerShell\v1.0\powershell.exe")?;
+    command.args([
             "-NoLogo",
             "-NoProfile",
             "-NonInteractive",
             "-Command",
             include_str!("partition_inventory.ps1"),
-        ])
-        .output()?;
+        ]);
+    let result = output_within(&mut command, DISCOVERY_TIMEOUT)?;
     if !result.status.success() {
         return Err(io::Error::other(format!(
             "Windows nie zwrócił listy partycji. {}",
@@ -355,6 +374,17 @@ mod tests {
         ] {
             assert!(!volume_root(wrong));
         }
+    }
+    #[test]
+    fn a_tool_that_does_not_answer_is_ended() {
+        let start = Instant::now();
+        let mut slow = system_tool("ping.exe").unwrap();
+        let error = output_within(slow.args(["-n", "60", "127.0.0.1"]), Duration::from_millis(200)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(30));
+        let mut quick = system_tool("cmd.exe").unwrap();
+        let output = output_within(quick.args(["/c", "echo ok"]), Duration::from_secs(60)).unwrap();
+        assert_eq!(output.stdout, b"ok\r\n");
     }
     #[test]
     fn classification_does_not_infer_writability_from_hidden_or_from_gpt_alone() {
