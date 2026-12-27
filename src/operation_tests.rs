@@ -496,6 +496,8 @@ pub(super) struct FtpFixture {
     pub(super) files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     commands: Arc<Mutex<Vec<String>>>,
     connections: Arc<Mutex<Vec<TcpStream>>>,
+    // Set by the server before it confirms the first removed file.
+    removed: Arc<AtomicBool>,
 }
 
 impl FtpFixture {
@@ -505,14 +507,15 @@ impl FtpFixture {
         let files = Arc::new(Mutex::new(HashMap::new()));
         let commands = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(Mutex::new(Vec::new()));
-        let state = (files.clone(), commands.clone());
+        let removed = Arc::new(AtomicBool::new(false));
+        let state = (files.clone(), commands.clone(), removed.clone());
         let opened = connections.clone();
         thread::spawn(move || {
             for connection in server.incoming() {
-                let (files, commands) = state.clone();
+                let (files, commands, removed) = state.clone();
                 let connection = connection.unwrap();
                 opened.lock().unwrap().push(connection.try_clone().unwrap());
-                thread::spawn(move || Self::serve(connection, supports_size, &files, &commands));
+                thread::spawn(move || Self::serve(connection, supports_size, &files, &commands, &removed));
             }
         });
         let resource = NetworkResource {
@@ -521,7 +524,7 @@ impl FtpFixture {
             anonymous: true,
             ..Default::default()
         };
-        Self { resource, files, commands, connections }
+        Self { resource, files, commands, connections, removed }
     }
 
     fn serve(
@@ -529,6 +532,7 @@ impl FtpFixture {
         supports_size: bool,
         files: &Mutex<HashMap<String, Vec<u8>>>,
         commands: &Mutex<Vec<String>>,
+        removed: &AtomicBool,
     ) {
         let mut passive = None;
         let mut renamed = String::new();
@@ -577,6 +581,11 @@ impl FtpFixture {
                     let content = files.remove(&renamed).unwrap();
                     files.insert(name, content);
                     "250 renamed".into()
+                }
+                "DELE" => {
+                    files.lock().unwrap().remove(&name).unwrap();
+                    removed.store(true, Ordering::Relaxed);
+                    "250 deleted".into()
                 }
                 "QUIT" => "221 bye".into(),
                 _ => "502 unsupported".into(),
@@ -675,6 +684,29 @@ fn transfer_reuses_the_connection_and_replaces_a_dropped_one() {
     assert_eq!(server.count("QUIT"), 2);
     assert_eq!(server.files.lock().unwrap().len(), 5);
     fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn canceled_server_deletion_stops_between_files_and_keeps_what_was_removed() {
+    let server = FtpFixture::new(true);
+    let targets = ["a", "b", "c"].map(|name| {
+        server.files.lock().unwrap().insert(name.into(), name.into());
+        (remote_child_path(Path::new("/"), name), Some(EntryKind::File))
+    });
+    let mut deleted = PermanentDeletion::default();
+    let mut delete = |cancel: &AtomicBool| {
+        let result = remote_delete_targets_with_sftp_fallback(&server.location(), None, &targets, &mut deleted, cancel);
+        (result, deleted.clone())
+    };
+    let (result, partial) = delete(&server.removed);
+    assert!(is_canceled_io_error(&result.unwrap_err()));
+    assert!(partial.changed && !partial.uncertain);
+    assert_eq!(partial.removed, HashSet::from([targets[0].0.clone()]));
+    assert_eq!(server.files.lock().unwrap().len(), 2);
+    let (result, complete) = delete(&AtomicBool::new(false));
+    result.unwrap();
+    assert_eq!(complete.removed.len(), 3);
+    assert_eq!(server.count("DELE"), 3);
 }
 
 #[test]

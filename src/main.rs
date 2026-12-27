@@ -10329,18 +10329,19 @@ impl AppState {
         };
 
         let mut counts = ItemCounts::default();
+        let mut items = Vec::with_capacity(targets.len());
         for target in &targets {
-            if let Some(entry) = self.panels[panel_index]
+            let kind = self.panels[panel_index]
                 .entries
                 .iter()
                 .find(|entry| entry.path.as_deref() == Some(target.as_path()))
-            {
-                match entry.kind {
-                    EntryKind::Directory => counts.directories += 1,
-                    EntryKind::File => counts.files += 1,
-                    _ => {}
-                }
+                .map(|entry| entry.kind);
+            match kind {
+                Some(EntryKind::Directory) => counts.directories += 1,
+                Some(EntryKind::File) => counts.files += 1,
+                _ => {}
             }
+            items.push((target.clone(), kind));
         }
 
         let accepted = !self.view_options.confirm_permanent_delete || confirm_permanent_deletion(
@@ -10358,14 +10359,22 @@ impl AppState {
         }
 
         let mut sftp_fallback: Option<RemoteLocation> = None;
-        let mut deleted = PermanentDeletion::default();
+        let deletion = Arc::new(Mutex::new(PermanentDeletion::default()));
         let result = loop {
-            match remote_delete_targets_with_sftp_fallback(
-                remote,
-                sftp_fallback.as_ref(),
-                &targets,
-                &self.panels[panel_index].entries,
-                &mut deleted,
+            let (server, fallback, items) = (remote.clone(), sftp_fallback.clone(), items.clone());
+            let completed = Arc::clone(&deletion);
+            match run_server_worker(
+                self.hwnd,
+                "Usuwanie z serwera",
+                vec![format!("Elementy: {}", summarize_targets(&targets))],
+                &self.nvda,
+                move |cancel| remote_delete_targets_with_sftp_fallback(
+                    &server,
+                    fallback.as_ref(),
+                    &items,
+                    &mut completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+                    cancel,
+                ),
             ) {
                 Ok(()) => break Ok(()),
                 Err(error) if is_sftp_retry_error(&error) => {
@@ -10383,12 +10392,17 @@ impl AppState {
                 Err(error) => break Err(error),
             }
         };
+        let deleted = std::mem::take(&mut *deletion.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         if let Err(error) = self.apply_permanent_deletion(panel_index, &deleted) {
             self.report_error(error);
             return;
         }
         match result {
             Ok(()) => self.notify_extra_action("Usunięto z serwera"),
+            Err(error) if is_canceled_io_error(&error) && deleted.changed => {
+                self.notify("Anulowano. Część pozycji usunięto z serwera");
+            }
+            Err(error) if is_canceled_io_error(&error) => self.notify("anulowano"),
             Err(error) if deleted.changed => self.report_error(format!("Część pozycji usunięto z serwera. {error}")),
             Err(error) => self.report_error(error),
         }
@@ -15954,6 +15968,48 @@ unsafe fn run_read_only_worker<T: Send + 'static>(
     }
 }
 
+// Runs an operation that changes a server. Unlike run_read_only_worker it waits for the
+// real result even after cancellation. The caller reports the result, so the window closes
+// without speech.
+unsafe fn run_server_worker(
+    owner: HWND,
+    title: &str,
+    lines: Vec<String>,
+    nvda: &NvdaController,
+    action: impl FnOnce(&AtomicBool) -> io::Result<()> + Send + 'static,
+) -> io::Result<()> {
+    let result = Arc::new(Mutex::new(None));
+    let finished = result.clone();
+    let outcome = run_progress_dialog(
+        owner,
+        title,
+        lines,
+        Some(nvda),
+        ProgressDialogOptions::preparation(),
+        move |hwnd, sender, cancel, _| {
+            let result = match action(&cancel) {
+                // Do not ask for other credentials after the user has given up.
+                Err(error) if cancel.load(Ordering::Relaxed) && is_sftp_retry_error(&error) => {
+                    Err(io::ErrorKind::Interrupted.into())
+                }
+                result => result,
+            };
+            *finished.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+            let _ = sender.send(ProgressEvent::Finished {
+                lines: Vec::new(),
+                speech: String::new(),
+                outcome: WorkerOutcome::Success,
+            });
+            PostMessageW(hwnd, WM_PROGRESS_EVENT, 0, 0);
+        },
+    )?;
+    let result = result.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    result.unwrap_or_else(|| Err(io::Error::other(match outcome {
+        WorkerOutcome::Error(message) => message,
+        _ => "Nie udało się dokończyć operacji".to_owned(),
+    })))
+}
+
 unsafe fn run_simple_worker_dialog<F>(
     owner: HWND,
     title: &str,
@@ -19297,6 +19353,15 @@ fn connect_remote_client(resource: &NetworkResource) -> io::Result<RemoteClient>
     connect_remote_client_with_limit(resource, SSH_IDLE_LIMIT)
 }
 
+fn connect_remote_client_unless_canceled(
+    resource: &NetworkResource,
+    cancel: &AtomicBool,
+) -> io::Result<RemoteClient> {
+    let client = connect_remote_client(resource);
+    ensure_not_canceled(cancel)?;
+    client
+}
+
 fn connect_remote_client_with_limit(
     resource: &NetworkResource,
     ssh_idle_limit: Duration,
@@ -21041,34 +21106,35 @@ fn delete_target_via_sftp_sudo(
 fn remote_delete_targets_with_sftp_fallback(
     remote: &RemoteLocation,
     fallback: Option<&RemoteLocation>,
-    targets: &[PathBuf],
-    entries: &[PanelEntry],
+    targets: &[(PathBuf, Option<EntryKind>)],
     deleted: &mut PermanentDeletion,
+    cancel: &AtomicBool,
 ) -> io::Result<()> {
     if remote.uses_sftp_sudo() {
-        for target in targets {
+        for (target, _) in targets {
             if !deleted.removed.contains(target) {
+                ensure_not_canceled(cancel)?;
                 delete_target_via_sftp_sudo(remote, target, deleted)?;
                 deleted.removed.insert(target.clone());
             }
         }
         return Ok(());
     }
-    let mut client = connect_remote_client(&remote.resource)?;
+    let mut client = connect_remote_client_unless_canceled(&remote.resource, cancel)?;
     let result = (|| {
-        for target in targets {
+        for (target, kind) in targets {
             if deleted.removed.contains(target) {
                 continue;
             }
-            let kind = entries.iter().find(|entry| entry.path.as_deref() == Some(target.as_path()))
-                .map(|entry| entry.kind);
+            ensure_not_canceled(cancel)?;
             let result = match kind {
-                Some(EntryKind::Directory) => delete_remote_path_recursive_with_client(&mut client, target, deleted),
+                Some(EntryKind::Directory) => delete_remote_path_recursive_with_client(&mut client, target, deleted, cancel),
                 Some(EntryKind::File) => track_remote_removal(client.remove_file(target), deleted),
                 _ => continue,
             };
             if let Err(error) = result {
                 if is_sftp_retry_error(&error) && let Some(fallback) = fallback {
+                    ensure_not_canceled(cancel)?;
                     delete_target_via_sftp_sudo(fallback, target, deleted)?;
                 } else {
                     return Err(error);
@@ -22708,6 +22774,13 @@ fn remote_metadata_from_local(metadata: &fs::Metadata) -> RemoteMetadata {
     remote
 }
 
+fn ensure_not_canceled(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    Ok(())
+}
+
 fn is_canceled_io_error(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::Interrupted
 }
@@ -23029,6 +23102,7 @@ fn delete_remote_path_recursive_with_client(
     client: &mut RemoteClient,
     path: &Path,
     deleted: &mut PermanentDeletion,
+    cancel: &AtomicBool,
 ) -> io::Result<()> {
     let entry = match client.stat_for_tree(path) {
         Ok(entry) => entry,
@@ -23047,12 +23121,14 @@ fn delete_remote_path_recursive_with_client(
             if name == "." || name == ".." {
                 continue;
             }
+            ensure_not_canceled(cancel)?;
             if child.is_dir() {
-                delete_remote_path_recursive_with_client(client, child.path(), deleted)?;
+                delete_remote_path_recursive_with_client(client, child.path(), deleted, cancel)?;
             } else {
                 track_remote_removal(client.remove_file(child.path()), deleted)?;
             }
         }
+        ensure_not_canceled(cancel)?;
         track_remote_removal(client.remove_dir(path), deleted)
     } else {
         track_remote_removal(client.remove_file(path), deleted)
@@ -23078,7 +23154,7 @@ fn ignore_missing_remote_entry(result: io::Result<()>) -> io::Result<()> {
 }
 
 fn remove_existing_remote_with_client(client: &mut RemoteClient, path: &Path) -> io::Result<()> {
-    delete_remote_path_recursive_with_client(client, path, &mut PermanentDeletion::default())
+    delete_remote_path_recursive_with_client(client, path, &mut PermanentDeletion::default(), &AtomicBool::new(false))
 }
 
 unsafe fn copy_remote_to_local_via_sudo(
@@ -24673,6 +24749,37 @@ mod tests {
                 },
             );
             assert!(matches!(outcome, Ok(WorkerOutcome::Error(message)) if message == "Nie udało się dokończyć operacji"));
+        }
+    }
+
+    #[test]
+    fn server_operation_keeps_its_error_and_asks_nothing_more_after_cancellation() {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::EnumThreadWindows;
+
+        unsafe extern "system" fn close_window(hwnd: HWND, _: LPARAM) -> i32 {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            1
+        }
+
+        unsafe {
+            let _ = register_class(PROGRESS_DIALOG_CLASS, Some(progress_dialog_proc));
+            let nvda = NvdaController::silent();
+            let window_thread = GetCurrentThreadId();
+            for (cancel_first, expected) in [
+                (false, io::ErrorKind::PermissionDenied),
+                (true, io::ErrorKind::Interrupted),
+            ] {
+                let result = run_server_worker(null_mut(), "Próba", Vec::new(), &nvda, move |cancel| {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while cancel_first && !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+                        EnumThreadWindows(window_thread, Some(close_window), 0);
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(io::ErrorKind::PermissionDenied.into())
+                });
+                assert_eq!(result.unwrap_err().kind(), expected);
+            }
         }
     }
 
