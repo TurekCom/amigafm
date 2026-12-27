@@ -15670,6 +15670,27 @@ impl ProgressReporter {
     }
 }
 
+/// Ends the operation with an error if its worker panics, so the dialog can be closed.
+struct PanicReport {
+    sender: Sender<ProgressEvent>,
+    window: usize,
+}
+
+impl Drop for PanicReport {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            return;
+        }
+        let message = "Nie udało się dokończyć operacji".to_owned();
+        let _ = self.sender.send(ProgressEvent::Finished {
+            lines: vec![message.clone()],
+            speech: message.clone(),
+            outcome: WorkerOutcome::Error(message),
+        });
+        unsafe { PostMessageW(self.window as HWND, WM_PROGRESS_EVENT, 0, 0); }
+    }
+}
+
 unsafe fn run_progress_dialog<F>(
     owner: HWND,
     title: &str,
@@ -15755,6 +15776,7 @@ where
 
     let worker_hwnd = hwnd as usize;
     let worker = thread::spawn(move || {
+        let _panic_report = PanicReport { sender: sender.clone(), window: worker_hwnd };
         action(
             worker_hwnd as HWND,
             sender,
@@ -24485,6 +24507,35 @@ mod tests {
             PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE.into(), 0);
             assert!(dialog.join().unwrap());
             assert_eq!(caption, "Wyszukiwanie serwerów");
+        }
+    }
+
+    #[test]
+    fn panicking_operation_leaves_a_progress_window_that_can_be_closed() {
+        unsafe {
+            let _ = register_class(PROGRESS_DIALOG_CLASS, Some(progress_dialog_proc));
+            let outcome = run_progress_dialog(
+                null_mut(), "Operacja próbna", vec!["Praca".to_owned()], None, ProgressDialogOptions::default(),
+                |hwnd, sender, _, _| {
+                    let window = hwnd as usize;
+                    // Closing is ignored while the operation runs. Finish it after a deadline
+                    // so that a missing report fails the test instead of blocking it.
+                    thread::spawn(move || {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while PostMessageW(window as HWND, WM_CLOSE, 0, 0) != 0 {
+                            if Instant::now() > deadline {
+                                let _ = sender.send(ProgressEvent::Finished {
+                                    lines: Vec::new(), speech: String::new(), outcome: WorkerOutcome::Canceled,
+                                });
+                                PostMessageW(window as HWND, WM_PROGRESS_EVENT, 0, 0);
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                    });
+                    panic!("worker failure requested by the test");
+                },
+            );
+            assert!(matches!(outcome, Ok(WorkerOutcome::Error(message)) if message == "Nie udało się dokończyć operacji"));
         }
     }
 
