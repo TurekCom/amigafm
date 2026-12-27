@@ -91,6 +91,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -19495,7 +19496,8 @@ where
 
 fn checked_7z_output(output: Output) -> io::Result<String> {
     check_7z_status(&output)?;
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8(output.stdout)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }
 
 fn check_7z_status(output: &Output) -> io::Result<()> {
@@ -19618,7 +19620,7 @@ fn run_7z_checked_with_progress<I, S>(
     destination: Option<&Path>,
     base_counts: ItemCounts,
     phase_counts: ItemCounts,
-) -> io::Result<String>
+) -> io::Result<()>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
@@ -19643,10 +19645,10 @@ where
             progress.send_update_if_due(false);
         }
     })?;
-    let stdout = checked_7z_output(output)?;
+    check_7z_status(&output)?;
     progress.set_processed(base_counts.added(phase_counts), status, current, destination);
     progress.force_update();
-    Ok(stdout)
+    Ok(())
 }
 
 fn run_cancelable_7z(
@@ -19674,8 +19676,8 @@ fn run_cancelable_7z(
 
     let mut stdout_bytes = Vec::new();
     let mut stderr_bytes = Vec::new();
-    let mut read_output = |on_output: &mut dyn FnMut(Option<&[u8]>)| {
-        while let Ok(event) = receiver.try_recv() {
+    let mut read_output = |mut next: Option<ProcessOutputEvent>, on_output: &mut dyn FnMut(Option<&[u8]>)| {
+        while let Some(event) = next.take().or_else(|| receiver.try_recv().ok()) {
             match event {
                 ProcessOutputEvent::Stdout(chunk) => {
                     on_output(Some(&chunk));
@@ -19686,8 +19688,9 @@ fn run_cancelable_7z(
         }
         stdout_limit == Some(stdout_bytes.len())
     };
+    let mut next = None;
     let status = loop {
-        let reached_limit = read_output(&mut on_output);
+        let reached_limit = read_output(next.take(), &mut on_output);
         if cancel.load(Ordering::Relaxed) {
             break Err(io::ErrorKind::Interrupted.into());
         }
@@ -19701,7 +19704,15 @@ fn run_cancelable_7z(
             Ok(None) => {}
         }
         on_output(None);
-        thread::sleep(Duration::from_millis(50));
+        // Wake for new output or for the end of the process, not at a fixed interval.
+        next = match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(event) => Some(event),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                unsafe { WaitForSingleObject(child.as_raw_handle(), 50) };
+                None
+            }
+        };
     };
     if status.is_err() {
         let _ = child.kill();
@@ -19711,7 +19722,7 @@ fn run_cancelable_7z(
         let _ = reader.join();
     }
     let _ = stderr_reader.join();
-    read_output(&mut on_output);
+    read_output(None, &mut on_output);
     Ok(Output {
         status: status?,
         stdout: stdout_bytes,
@@ -19960,7 +19971,6 @@ fn extract_archive_items_to_dir_progress(
             let mut args = vec![
                 OsStringLike::from("x"),
                 OsStringLike::from("-bsp1"),
-                OsStringLike::from("-bb1"),
                 OsStringLike::from("-y"),
                 OsStringLike::from("-spd"),
                 OsStringLike::from(format!("-o{}", temporary.display())),
@@ -19978,7 +19988,7 @@ fn extract_archive_items_to_dir_progress(
                 Some(&job.destination),
                 base_counts,
                 phase_counts,
-            ).map(|_| ())
+            )
         })
     }
 }
@@ -20200,7 +20210,6 @@ fn create_direct_7z_archive_progress(
     let mut args = vec![
         OsStringLike::from("a"),
         OsStringLike::from("-bsp1"),
-        OsStringLike::from("-bb1"),
         OsStringLike::from(format!("-t{}", options.format.seven_zip_type())),
         OsStringLike::from(format!("-mx={}", options.compression_level)),
     ];
@@ -20233,7 +20242,6 @@ fn create_direct_7z_archive_progress(
         base_counts,
         phase_counts,
     )
-    .map(|_| ())
 }
 
 fn create_compressed_tar_archive_progress(
@@ -20274,7 +20282,6 @@ fn create_compressed_tar_archive_progress(
         let mut compress_args = vec![
             OsStringLike::from("a"),
             OsStringLike::from("-bsp1"),
-            OsStringLike::from("-bb1"),
             OsStringLike::from(format!("-t{codec}")),
             OsStringLike::from(format!("-mx={}", options.compression_level)),
         ];
@@ -20300,7 +20307,6 @@ fn create_compressed_tar_archive_progress(
                 bytes: source_counts.bytes,
             },
         )
-        .map(|_| ())
     })();
     let _ = fs::remove_dir_all(&temp_root);
     result

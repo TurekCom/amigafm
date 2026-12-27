@@ -454,7 +454,7 @@ fn checked_extraction_args(
     let selection = work.join("selection.txt");
     write_selection(&selection, members.iter().map(PathBuf::as_path))?;
     Ok(vec![
-        OsStringLike::from("x"), OsStringLike::from("-bsp1"), OsStringLike::from("-bb1"),
+        OsStringLike::from("x"), OsStringLike::from("-bsp1"),
         OsStringLike::from("-y"), OsStringLike::from("-ssc"), OsStringLike::from("-spd"),
         OsStringLike::from("-scsUTF-8"), OsStringLike::from(format!("-i@{}", selection.display())),
         OsStringLike::from(format!("-o{}", output.display())), OsStringLike::from("--"),
