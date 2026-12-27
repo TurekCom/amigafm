@@ -22338,7 +22338,16 @@ unsafe fn copy_local_payload(
     if progress.is_canceled() {
         return Ok(OperationResult::Canceled);
     }
-    let metadata = fs::symlink_metadata(source)?;
+    copy_local_entry(source, &fs::symlink_metadata(source)?, temporary, destination, progress)
+}
+
+unsafe fn copy_local_entry(
+    source: &Path,
+    metadata: &fs::Metadata,
+    temporary: &Path,
+    destination: &Path,
+    progress: &mut ProgressReporter,
+) -> io::Result<OperationResult> {
     if metadata.file_type().is_symlink() || metadata.is_file() {
         return copy_file_with_progress(source, temporary, destination, progress);
     }
@@ -22368,7 +22377,8 @@ unsafe fn copy_local_payload(
             let child_source = child.path();
             let name = child.file_name();
             let child_destination = destination.join(&name);
-            match copy_local_payload(&child_source, &temporary.join(name), &child_destination, progress)? {
+            let metadata = child_metadata(&child)?;
+            match copy_local_entry(&child_source, &metadata, &temporary.join(name), &child_destination, progress)? {
                 OperationResult::Done | OperationResult::Skipped => {}
                 OperationResult::Canceled => return Ok(OperationResult::Canceled),
             }
@@ -22662,10 +22672,21 @@ fn copy_local_item(source: &Path, destination: &Path, cancel: Option<&AtomicBool
         return Err(io::ErrorKind::Interrupted.into());
     }
     let metadata = fs::symlink_metadata(source)?;
+    if (metadata.file_type().is_symlink() || metadata.is_file())
+        && let Some(parent) = destination.parent()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    copy_local_item_entry(source, &metadata, destination, cancel)
+}
+
+fn copy_local_item_entry(
+    source: &Path,
+    metadata: &fs::Metadata,
+    destination: &Path,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<()> {
     if metadata.file_type().is_symlink() || metadata.is_file() {
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
-        }
         return match cancel {
             Some(flag) => transfer_io::copy_staged_file(source, destination, flag),
             None => transfer_io::copy_staged_file(source, destination, &AtomicBool::new(false)),
@@ -22676,10 +22697,12 @@ fn copy_local_item(source: &Path, destination: &Path, cancel: Option<&AtomicBool
         fs::create_dir_all(destination)?;
         transfer_io::copy_directory_streams(source, destination, cancel)?;
         for child in fs::read_dir(source)? {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let child = child?;
-            let child_source = child.path();
             let child_destination = destination.join(child.file_name());
-            copy_local_item(&child_source, &child_destination, cancel)?;
+            copy_local_item_entry(&child.path(), &child_metadata(&child)?, &child_destination, cancel)?;
         }
         return Ok(());
     }
