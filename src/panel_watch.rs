@@ -13,7 +13,7 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::IsWindowEnabled,
         WindowsAndMessaging::{
-            LB_DELETESTRING, LB_GETCARETINDEX, LB_GETTOPINDEX, LB_INSERTSTRING, WM_SETREDRAW,
+            IsIconic, LB_DELETESTRING, LB_GETCARETINDEX, LB_GETTOPINDEX, LB_INSERTSTRING, WM_SETREDRAW,
         },
     },
 };
@@ -25,14 +25,20 @@ const SETTLE: Duration = Duration::from_millis(350);
 pub(super) struct LoadToken {
     canceled: AtomicBool,
     wake: Option<OwnedHandle>,
+    // Set when the main window may have been restored; resets by itself.
+    shown: Option<OwnedHandle>,
 }
 
 impl LoadToken {
     pub(super) fn new() -> Self {
-        let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+        let event = |manual_reset| unsafe {
+            let event = CreateEventW(null(), manual_reset, 0, null());
+            (!event.is_null()).then(|| OwnedHandle::from_raw_handle(event))
+        };
         Self {
             canceled: AtomicBool::new(false),
-            wake: (!event.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(event) }),
+            wake: event(1),
+            shown: event(0),
         }
     }
 
@@ -43,6 +49,30 @@ impl LoadToken {
                 SetEvent(wake.as_raw_handle());
             }
         }
+    }
+
+    pub(super) fn window_shown(&self) {
+        if let Some(shown) = &self.shown {
+            unsafe {
+                SetEvent(shown.as_raw_handle());
+            }
+        }
+    }
+
+    // Sleep while nobody can see the list. False means that the loader was canceled.
+    fn wait_until_shown(&self, owner: HWND) -> bool {
+        while !owner.is_null() && unsafe { IsIconic(owner) } != 0 {
+            if let (Some(wake), Some(shown)) = (&self.wake, &self.shown) {
+                let handles = [wake.as_raw_handle(), shown.as_raw_handle()];
+                unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+            } else {
+                self.pause(SETTLE);
+            }
+            if self.canceled.load(Ordering::Acquire) {
+                return false;
+            }
+        }
+        true
     }
 
     // Sleep for a while. True means that the loader was canceled.
@@ -134,6 +164,9 @@ impl<'a> Watch<'a> {
                 }
                 dirty = true;
                 armed = false;
+            }
+            if !token.wait_until_shown(owner) {
+                break;
             }
             // Do not wait forever for a quiet folder during a download.
             let mut due = last_scan.elapsed() >= rest.max(Duration::from_secs(2));
@@ -487,6 +520,60 @@ mod tests {
         token.cancel();
         rx.recv_timeout(Duration::from_secs(20))
             .expect("watcher stopped");
+    }
+
+    #[test]
+    fn a_minimized_window_reads_the_folder_once_after_it_is_restored() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, SW_SHOWNOACTIVATE};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let token = Arc::new(LoadToken::new());
+        let stop = token.clone();
+        let (tx, rx) = mpsc::channel();
+        unsafe {
+            let owner = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                null(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                400,
+                300,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!owner.is_null());
+            ShowWindow(owner, SW_MINIMIZE);
+            assert_ne!(IsIconic(owner), 0);
+            let window = owner as usize;
+            let task = thread::spawn(move || {
+                let watcher = Watch::open(&root).expect("local folder");
+                tx.send(0).unwrap();
+                watcher.run(
+                    &stop,
+                    window as HWND,
+                    false,
+                    PanelSort::default(),
+                    false,
+                    |rows| tx.send(rows.len()).is_ok(),
+                );
+            });
+            rx.recv_timeout(Duration::from_secs(20)).unwrap();
+            for name in ["1.txt", "2.txt"] {
+                fs::write(dir.path().join(name), b"").unwrap();
+                assert!(rx.recv_timeout(Duration::from_millis(1500)).is_err());
+            }
+            ShowWindow(owner, SW_SHOWNOACTIVATE);
+            assert_eq!(IsIconic(owner), 0);
+            token.window_shown();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(20)).unwrap(), 2);
+            token.cancel();
+            task.join().unwrap();
+            DestroyWindow(owner);
+        }
     }
 
     #[test]

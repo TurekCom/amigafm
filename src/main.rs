@@ -11052,6 +11052,9 @@ unsafe extern "system" fn main_window_proc(
         WM_SIZE => {
             if let Some(app) = app_state_mut(hwnd) {
                 app.layout();
+                for panel in &app.panels {
+                    panel.load_cancel.window_shown();
+                }
             }
             0
         }
