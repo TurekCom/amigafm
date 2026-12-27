@@ -506,6 +506,9 @@ fn create_text_file(path: &Path) -> io::Result<Option<file_undo::UndoStep>> {
     file_creation::create(path, file_creation::Item::TextFile)
 }
 
+pub(super) const FOCUSED_FILE_REQUIRED: &str = "Ustaw fokus na pliku dostępnym dla Windows lub na serwerze";
+pub(super) const SINGLE_FILE_REQUIRED: &str = "Wybierz jeden plik dostępny dla Windows lub na serwerze";
+pub(super) const WINDOWS_FILE_REQUIRED: &str = "Wybierz jeden plik dostępny dla Windows";
 const OPEN_WITH_REQUESTED: &str = "Otwieram systemowe okno „Otwórz za pomocą”";
 
 fn show_native_application_picker(path: &Path) -> io::Result<()> {
@@ -542,11 +545,28 @@ impl AppState {
         )).then_some(panel)
     }
 
+    // Menus, the palette and help ask about every command, so this trusts the list.
+    // The command itself checks the disk with windows_file_present.
     pub(super) fn windows_file(&self, panel_index: usize) -> Option<PathBuf> {
-        self.windows_file_panel(panel_index)?;
-        self.current_single_target(panel_index)
-            .ok()
-            .filter(|path| path.is_file())
+        let panel = self.windows_file_panel(panel_index)?;
+        let path = self.current_single_target(panel_index).ok()?;
+        panel.selected_entry().into_iter().chain(panel.visible_entries())
+            .find(|entry| entry.path.as_ref() == Some(&path))
+            .is_some_and(|entry| entry.kind == EntryKind::File)
+            .then_some(path)
+    }
+
+    pub(super) unsafe fn windows_file_present(&mut self, path: &Path, missing: &'static str) -> bool {
+        let checked = path.to_path_buf();
+        match run_read_only_worker(
+            self.hwnd, "Sprawdzanie dostępności pliku", vec![display_name(path)], &self.nvda, move |_| checked.is_file(),
+        ) {
+            Ok(Some(true)) => return true,
+            Ok(Some(false)) => self.notify(missing),
+            Ok(None) => {}
+            Err(error) => self.report_error(error),
+        }
+        false
     }
 
     pub(super) fn focused_windows_file(&self, panel_index: usize) -> Option<&Path> {
@@ -554,7 +574,7 @@ impl AppState {
         if entry.kind != EntryKind::File {
             return None;
         }
-        entry.path.as_deref().filter(|path| path.is_file())
+        entry.path.as_deref()
     }
 
     pub(super) fn application_file_path(&self, panel_index: usize, purpose: Purpose) -> Option<PathBuf> {
@@ -589,11 +609,11 @@ impl AppState {
         self.panels[panel_index].current_dir()
     }
 
-    pub(super) fn show_windows_open_with(&mut self, panel_index: usize) {
+    pub(super) unsafe fn show_windows_open_with(&mut self, panel_index: usize) {
         let Some(path) = self.windows_file(panel_index) else {
             return;
         };
-        if self.windows_open_with.is_some() {
+        if self.windows_open_with.is_some() || !self.windows_file_present(&path, WINDOWS_FILE_REQUIRED) {
             return;
         }
 
@@ -643,7 +663,13 @@ impl AppState {
                 let size = self.virtual_application_entry(panel_index, purpose).and_then(|entry| entry.size_bytes);
                 Origin::Archive(archive, size)
             }
-            _ => Origin::Windows,
+            _ => {
+                let missing = if purpose == Purpose::Once { FOCUSED_FILE_REQUIRED } else { SINGLE_FILE_REQUIRED };
+                if !self.windows_file_present(&path, missing) {
+                    return;
+                }
+                Origin::Windows
+            }
         };
         self.open_file_with_rule(&path, purpose, origin);
     }

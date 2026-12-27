@@ -480,8 +480,8 @@ impl AppState {
                     PanelLocation::Archive(_) => matches!(entry.kind, EntryKind::Directory | EntryKind::File),
                     PanelLocation::Remote(_) => false,
                     _ => entry.kind == EntryKind::File
-                        && !entry.link_target.as_deref().is_some_and(Path::exists)
-                        && entry.path.as_deref().is_some_and(is_archive_file_path),
+                        && entry.path.as_deref().is_some_and(is_archive_file_path)
+                        && !entry.link_target.as_deref().is_some_and(Path::exists),
                 }) && seven_zip_executable().is_err() =>
             {
                 Some(ARCHIVE_REQUIRES_7ZIP)
@@ -622,17 +622,17 @@ impl AppState {
                 Some("To okno systemu Windows jest dostępne na aktywnym pulpicie")
             }
             PanelAction::FileApplications if self.application_file_path(panel_index, file_apps::Purpose::Once).is_none() => {
-                Some(if archive { "Ustaw fokus na pliku w archiwum" } else { "Ustaw fokus na pliku dostępnym dla Windows lub na serwerze" })
+                Some(if archive { "Ustaw fokus na pliku w archiwum" } else { file_apps::FOCUSED_FILE_REQUIRED })
             }
             PanelAction::EditFile | PanelAction::QuickFileApplication
                 if self.application_file_path(panel_index, file_apps::Purpose::Editor).is_none() =>
             {
-                Some(if archive { "Wybierz jeden plik w archiwum" } else { "Wybierz jeden plik dostępny dla Windows lub na serwerze" })
+                Some(if archive { "Wybierz jeden plik w archiwum" } else { file_apps::SINGLE_FILE_REQUIRED })
             }
             PanelAction::WindowsOpenWith | PanelAction::WindowsShare
                 if self.windows_file(panel_index).is_none() =>
             {
-                Some("Wybierz jeden plik dostępny dla Windows")
+                Some(file_apps::WINDOWS_FILE_REQUIRED)
             }
             PanelAction::NewTextFile if self.new_file_directory(panel_index).is_none() => {
                 Some("Wybierz lokalny folder z możliwością zapisu")
@@ -2646,6 +2646,39 @@ mod tests {
                        Some(PanelAction::FileApplications));
             assert_eq!(app.shortcut_action(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB, Modifiers::NONE),Some(PanelAction::SwitchPanel));
         }
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
+    fn file_commands_trust_the_list_and_report_a_missing_file_when_used() {
+        let directory = unique_temp_file_path("AmigaFmTests", "missing-file-commands").unwrap();
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("Próba.md");
+        fs::write(&path, "test").unwrap();
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.nvda = NvdaController::silent();
+        let panel = &mut app.panels[0];
+        panel.location = PanelLocation::Filesystem(directory.clone());
+        panel.entries = vec![PanelEntry::with_metadata(path.clone(), fs::metadata(&path).unwrap())];
+        panel.selected = 0;
+        panel.loading = false;
+        fs::remove_dir_all(&directory).unwrap();
+        for (command, purpose, message) in [
+            (&panel_commands::EDIT_FILE, file_apps::Purpose::Editor, file_apps::SINGLE_FILE_REQUIRED),
+            (&panel_commands::FILE_APPS, file_apps::Purpose::Once, file_apps::FOCUSED_FILE_REQUIRED),
+        ] {
+            assert!(app.menu_command_available(0, command.menu_id));
+            unsafe {
+                let _ = register_class(PROGRESS_DIALOG_CLASS, Some(progress_dialog_proc));
+                app.open_file_in_application(0, purpose);
+            }
+            assert_eq!(app.status_line, message);
+        }
+        app.panels[0].entries[0].kind = EntryKind::Directory;
+        assert!(app.windows_file(0).is_none());
         unsafe {
             DeleteObject(app.font as _);
             DeleteObject(app.background_brush as _);

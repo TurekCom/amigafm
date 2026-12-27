@@ -294,10 +294,13 @@ impl AppState {
         }
     }
 
-    pub(super) fn share_in_windows(&mut self, panel_index: usize) {
+    pub(super) unsafe fn share_in_windows(&mut self, panel_index: usize) {
         let Some(path) = self.windows_file(panel_index) else {
             return;
         };
+        if !self.windows_file_present(&path, file_apps::WINDOWS_FILE_REQUIRED) {
+            return;
+        }
         self.windows_share = None;
         match ShareSession::open(self.hwnd, &path) {
             Ok(session) => {
