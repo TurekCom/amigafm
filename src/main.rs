@@ -5027,6 +5027,7 @@ impl AppState {
         let generation = panel.load_generation;
         let location = panel.location.clone();
         panel.history.retarget(&location);
+        let recheck = panel.search_state.as_mut().is_some_and(|s| std::mem::take(&mut s.recheck));
         let search = panel.search_state.as_ref().map(|s| (s.definition.clone(), s.query.clone()));
         panel.pending_select =
             preferred_path.or_else(|| panel.selected_entry().and_then(|e| e.path.clone()));
@@ -5089,6 +5090,9 @@ impl AppState {
             let mut search_report = None;
             let result = if let Some(mut rows) = cached {
                 rows.retain(PanelEntry::is_operable);
+                if recheck && let Some((_, query)) = &search {
+                    wide_search::recheck_results(&mut rows, query, show_hidden, cancel);
+                }
                 Ok(rows)
             } else if let Some((definition, query)) = &search {
                 let (entries, report) = definition.scan(query, show_hidden, cancel);
@@ -6347,13 +6351,17 @@ impl AppState {
         preferred_path: Option<&Path>,
     ) -> io::Result<()> {
         self.refresh_panel_after_mutation(panel_index, preferred_path.map(Path::to_path_buf))?;
+        self.keep_refreshed_panel(panel_index);
+        Ok(())
+    }
+
+    unsafe fn keep_refreshed_panel(&mut self, panel_index: usize) {
         self.focus_panel(panel_index, false);
         self.notify(if self.panels[panel_index].is_search_active() {
             "odświeżam wyniki wyszukiwania"
         } else {
             "ładowanie katalogu"
         });
-        Ok(())
     }
 
     fn announce_mark_change(&mut self, status: impl Into<String>) {
@@ -7618,7 +7626,11 @@ impl AppState {
             } else {
                 None
             };
-            if let Err(error) = self.refresh_panel_after_mutation(source_panel_index, preferred) {
+            let added = if destination_remote.is_some() { Vec::new() } else {
+                committed.iter().filter_map(|path| path.file_name())
+                    .map(|name| destination_dir.join(name)).collect::<Vec<_>>()
+            };
+            if let Err(error) = self.refresh_known_items(source_panel_index, preferred, &added) {
                 self.report_error(error);
             }
         }
@@ -9613,10 +9625,19 @@ impl AppState {
         if self.panels[panel_index].marked.remove(target) {
             self.panels[panel_index].marked.insert(destination.to_path_buf());
         }
-        if let Err(error) = self.refresh_and_keep(panel_index, Some(destination)) {
+        if self.panels[panel_index].is_search_active() {
+            for entry in &mut self.panels[panel_index].entries {
+                if let Some(path) = entry.path.as_deref().and_then(|path| file_undo::relocated_path(path, target, destination)) {
+                    entry.name = display_name(&path);
+                    entry.path = Some(path);
+                }
+            }
+        }
+        if let Err(error) = self.refresh_known_items(panel_index, Some(destination.to_path_buf()), &[]) {
             self.report_error(error);
             return false;
         }
+        self.keep_refreshed_panel(panel_index);
         true
     }
 
@@ -9933,7 +9954,7 @@ impl AppState {
             let panel = &mut self.panels[index];
             panel.marked.retain(|path| !deleted.contains(path));
             let preferred = panel.preferred_path_after_removal(deleted);
-            self.refresh_panel_after_mutation(index, preferred)?;
+            self.refresh_known_items(index, preferred, &[])?;
         }
         self.focus_panel(panel_index, false);
         Ok(())

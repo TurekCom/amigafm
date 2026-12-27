@@ -78,6 +78,8 @@ pub(super) struct SearchState {
     pub(super) query: Pattern,
     pub(super) origin: Visit,
     pub(super) report: SearchReport,
+    // The next load only checks the listed results instead of walking all folders.
+    pub(super) recheck: bool,
 }
 
 #[derive(Default)]
@@ -112,6 +114,14 @@ impl SearchDefinition {
         self.roots.iter().any(|root| {
             path.parent() == Some(root.as_path()) || self.recursive && path != root && path.starts_with(root)
         })
+    }
+
+    // Whether a new item at this path can change the results. Copying a folder
+    // can also merge it into one that contains a search root.
+    fn touches(&self, path: &Path) -> bool {
+        let fold = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+        let path = fold(path);
+        self.roots.iter().map(|root| fold(root)).any(|root| path.starts_with(&root) || root.starts_with(&path))
     }
 
     pub(super) fn scan(&self, query: &Pattern, show_hidden: bool, canceled: &AtomicBool)
@@ -164,6 +174,25 @@ impl SearchDefinition {
     }
 }
 
+// Drop results that are gone, hidden or renamed out of the pattern, and refresh the rest.
+pub(super) fn recheck_results(rows: &mut Vec<PanelEntry>, query: &Pattern, show_hidden: bool, canceled: &AtomicBool) {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+    rows.retain_mut(|row| {
+        let Some(path) = &row.path else { return false; };
+        if canceled.load(Ordering::Relaxed) || !search_name_matches(query, path) {
+            return false;
+        }
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if !show_hidden && metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0 => false,
+            Ok(metadata) => {
+                *row = PanelEntry::with_metadata(path.clone(), metadata);
+                true
+            }
+            Err(error) => error.kind() != io::ErrorKind::NotFound,
+        }
+    });
+}
+
 impl PanelModel {
     pub(super) fn saved_location(&self) -> &PanelLocation {
         self.search_state.as_ref().map_or(&self.location, |s| s.origin.location())
@@ -184,7 +213,7 @@ impl PanelModel {
             Visit::from_panel(self)
         });
         self.location = PanelLocation::Filesystem(definition.roots[0].clone());
-        self.search_state = Some(SearchState { definition, query, origin, report: SearchReport::default() });
+        self.search_state = Some(SearchState { definition, query, origin, report: SearchReport::default(), recheck: false });
         self.marked.clear();
         self.range_selection = None;
         self.fallback_to_drives_on_load_error = false;
@@ -227,6 +256,28 @@ fn library_rows<T>(items: &[T], label: impl Fn(&T) -> &str) -> Vec<Entry> {
 }
 
 impl AppState {
+    // Refresh a panel whose items were removed, renamed or copied elsewhere.
+    // Search results need a new walk only when the added paths can belong to them.
+    pub(super) unsafe fn refresh_known_items(
+        &mut self,
+        index: usize,
+        preferred: Option<PathBuf>,
+        added: &[PathBuf],
+    ) -> io::Result<()> {
+        let panel = &mut self.panels[index];
+        if !panel.loading
+            && let Some(search) = &mut panel.search_state
+            && search.definition.recursive
+            && !search.report.truncated
+            && !added.iter().any(|path| search.definition.touches(path))
+        {
+            search.recheck = true;
+            self.request_panel_entries(index, preferred, true, None);
+            return Ok(());
+        }
+        self.refresh_panel_after_mutation(index, preferred)
+    }
+
     pub(super) unsafe fn show_wide_search(&mut self, panel: usize) {
         let initial = self.panels[panel].search_state.as_ref().map(|s| s.definition.clone())
             .unwrap_or_else(|| SearchDefinition {
@@ -648,6 +699,76 @@ mod tests {
         fs::rename(&file, root.join("moved.txt")).unwrap();
         assert!(definition.scan(&query, false, &cancel).0.is_empty());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn removing_and_renaming_results_does_not_walk_the_folders_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Zakres");
+        let folder = root.join("raporty");
+        fs::create_dir_all(&folder).unwrap();
+        let [first, second, third, nested] =
+            [root.join("raport 1.txt"), root.join("raport 2.txt"), root.join("raport 3.txt"), folder.join("raport 4.txt")];
+        for path in [&first, &second, &third, &nested] {
+            fs::write(path, b"abc").unwrap();
+        }
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        unsafe {
+            let parent = CreateWindowExW(0, wide("STATIC").as_ptr(), null(), 0, 0, 0, 800, 600,
+                null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            assert!(!parent.is_null());
+            app.hwnd = parent;
+            app.create_controls().unwrap();
+            let load = |app: &mut AppState| {
+                let start = Instant::now();
+                while app.panels[0].loading {
+                    assert!(start.elapsed() < Duration::from_secs(20));
+                    app.process_panel_load_messages();
+                    thread::sleep(Duration::from_millis(1));
+                }
+                app.panels[0].entries.iter().filter_map(|row| row.path.clone()).collect::<Vec<_>>()
+            };
+            let definition = SearchDefinition { pattern: "raport".into(), roots: vec![root.clone()], recursive: true };
+            app.panels[0].begin_search(definition.clone(), Pattern::filename("raport").unwrap());
+            app.start_panel_load(0, None);
+            assert_eq!(load(&mut app), [folder.clone(), first.clone(), second.clone(), third.clone(), nested.clone()]);
+
+            // Only a new walk can notice this file.
+            let unseen = root.join("raport 0.txt");
+            fs::write(&unseen, b"").unwrap();
+            fs::remove_file(&second).unwrap();
+            fs::write(&third, b"abcdef").unwrap();
+            app.panels[0].select_path(&second);
+            app.panels[0].marked.extend([first.clone(), second.clone()]);
+            app.refresh_after_deletion(0, &HashSet::from([second.clone()])).unwrap();
+            assert_eq!(load(&mut app), [folder.clone(), first.clone(), third.clone(), nested.clone()]);
+            assert_eq!(app.panels[0].selected_entry().unwrap().path.as_ref(), Some(&third));
+            assert_eq!(app.panels[0].selected_entry().unwrap().size_bytes, Some(6));
+            assert_eq!(app.panels[0].marked, HashSet::from([first.clone()]));
+
+            let renamed = root.join("raporty 2026");
+            fs::rename(&folder, &renamed).unwrap();
+            assert!(app.follow_panel_rename(0, &folder, &renamed));
+            let moved = renamed.join("raport 4.txt");
+            assert_eq!(load(&mut app), [renamed.clone(), first.clone(), third.clone(), moved.clone()]);
+            assert_eq!(app.panels[0].selected_entry().unwrap().path.as_ref(), Some(&renamed));
+
+            let outside = root.join("inny.txt");
+            fs::rename(&first, &outside).unwrap();
+            assert!(app.follow_panel_rename(0, &first, &outside));
+            assert_eq!(load(&mut app), [renamed.clone(), third.clone(), moved.clone()]);
+
+            app.refresh_known_items(0, None, &[dir.path().join("Kopie").join("raport 3.txt")]).unwrap();
+            assert_eq!(load(&mut app).len(), 3);
+            app.refresh_known_items(0, None, &[root.join("raport 3 kopia.txt")]).unwrap();
+            assert_eq!(load(&mut app), [renamed, unseen, third, moved]);
+            DestroyWindow(parent);
+        }
+        // Paths typed in another letter case and folders merged from above count too.
+        let definition = SearchDefinition { pattern: "*".into(), roots: vec![PathBuf::from(r"C:\A\B")], recursive: true };
+        assert!(definition.touches(Path::new(r"c:\a\b\plik.txt")));
+        assert!(definition.touches(Path::new(r"C:\A")));
+        assert!(!definition.touches(Path::new(r"C:\A\C")));
     }
 
     #[test]
