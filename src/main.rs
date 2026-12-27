@@ -22184,6 +22184,19 @@ fn summarize_path_with_cancel(path: &Path, canceled: &AtomicBool) -> io::Result<
     Ok(ItemCounts::default())
 }
 
+/// Uses the folder listing for ordinary files. Folders and reparse points are read
+/// again, because the caller decides on this basis whether to enter them.
+fn child_metadata(child: &fs::DirEntry) -> io::Result<fs::Metadata> {
+    let listed = child.metadata()?;
+    if listed.is_file()
+        && listed.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT == 0
+    {
+        Ok(listed)
+    } else {
+        fs::symlink_metadata(child.path())
+    }
+}
+
 fn check_summary_canceled(canceled: &AtomicBool) -> io::Result<()> {
     if canceled.load(Ordering::Relaxed) {
         Err(io::ErrorKind::Interrupted.into())
@@ -23704,18 +23717,29 @@ fn delete_local_path(
     progress: &mut Option<&mut ProgressReporter>,
     changed: &mut bool,
 ) -> io::Result<OperationResult> {
-    use std::os::windows::fs::FileTypeExt;
-
     if progress.as_ref().is_some_and(|reporter| reporter.is_canceled()) {
         return Ok(OperationResult::Canceled);
     }
-    let metadata = fs::symlink_metadata(path)?;
+    delete_local_entry(path, &fs::symlink_metadata(path)?, progress, changed)
+}
+
+fn delete_local_entry(
+    path: &Path,
+    metadata: &fs::Metadata,
+    progress: &mut Option<&mut ProgressReporter>,
+    changed: &mut bool,
+) -> io::Result<OperationResult> {
+    use std::os::windows::fs::FileTypeExt;
+
     let link_to_directory = metadata.file_type().is_symlink_dir();
     let directory = metadata.is_dir() && !link_to_directory;
     if directory {
         for child in fs::read_dir(path)? {
+            if progress.as_ref().is_some_and(|reporter| reporter.is_canceled()) {
+                return Ok(OperationResult::Canceled);
+            }
             let child = child?;
-            match delete_local_path(&child.path(), progress, changed)? {
+            match delete_local_entry(&child.path(), &child_metadata(&child)?, progress, changed)? {
                 OperationResult::Done | OperationResult::Skipped => {}
                 OperationResult::Canceled => return Ok(OperationResult::Canceled),
             }
@@ -24374,6 +24398,32 @@ mod tests {
         assert!(!first.exists());
         assert_eq!(fs::read(&locked).unwrap(), b"zachowaj");
         drop(handle);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn permanent_deletion_removes_a_junction_without_entering_it() {
+        let root = unique_temp_file_path("AmigaFmTests", "delete-junction").unwrap();
+        let outside = root.join("Poza usuwanym");
+        let folder = root.join("Usuwany");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(folder.join("Podfolder")).unwrap();
+        fs::write(outside.join("Zachowaj.txt"), b"zachowaj").unwrap();
+        fs::write(folder.join("Plik.txt"), b"1").unwrap();
+        fs::write(folder.join("Podfolder").join("Plik.txt"), b"22").unwrap();
+        let linked = Command::new("cmd").args(["/d", "/c", "mklink", "/J"])
+            .arg(folder.join("Powiązanie")).arg(&outside).output().unwrap();
+        assert!(linked.status.success());
+        let (sender, _events) = mpsc::channel();
+        let (_answers, replies) = mpsc::channel();
+        let mut progress = ProgressReporter::new(
+            sender, null_mut(), Arc::new(AtomicBool::new(false)), "test", ItemCounts::default(), replies,
+        );
+        let mut changed = false;
+        assert!(delete_local_path(&folder, &mut Some(&mut progress), &mut changed).unwrap() == OperationResult::Done);
+        assert!(changed && !folder.exists());
+        assert_eq!((progress.processed.files, progress.processed.directories, progress.processed.bytes), (3, 2, 3));
+        assert_eq!(fs::read(outside.join("Zachowaj.txt")).unwrap(), b"zachowaj");
         fs::remove_dir_all(&root).unwrap();
     }
 
