@@ -2,20 +2,23 @@ use std::io::{Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 
-use super::{AtomicBool, CREATE_NO_WINDOW_FLAG, Ordering, Path, document_preview, document_preview::escape, fs, io,
-    pdf_links, pdf_ocr, pdf_outline::{self, LinkTarget}, pdf_structure, pdf_text_layout, worker_process};
+use super::{AtomicBool, CREATE_NO_WINDOW_FLAG, Ordering, Path, PathBuf, document_preview, document_preview::escape, fs, io,
+    pdf_links, pdf_ocr, pdf_outline::{self, LinkTarget}, pdf_structure, pdf_text_layout, transfer_io::LocalPathState, worker_process};
 
 const WORKER: &str = "--amigafm-read-pdf";
 const INPUT_LIMIT: u64 = 64 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
 const WORKER_MEMORY: usize = 512 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(90);
+const SLOW_READ: Duration = Duration::from_secs(1);
+const KEEP_TEXT: Duration = Duration::from_secs(3 * 60);
 const NO_TEXT: &str = "OCR nie rozpoznał tekstu w tym pliku PDF.";
 const RECOGNIZED: &str = "Tekst rozpoznany automatycznie.";
 
@@ -130,10 +133,57 @@ fn read_pages(path: &Path) -> Result<PdfText, String> {
     Ok(PdfText { pages, notice, markup, bookmarks: order.bookmarks, tagged_anchors, has_page_links })
 }
 
-pub(super) fn extract(path: &Path, canceled: &AtomicBool) -> io::Result<PdfText> {
+struct Recent {
+    path: PathBuf,
+    state: LocalPathState,
+    text: Arc<PdfText>,
+}
+
+// Reading a scan and then converting it would otherwise recognize the same pages twice.
+static RECENT: Mutex<Option<Recent>> = Mutex::new(None);
+
+fn recent() -> MutexGuard<'static, Option<Recent>> {
+    RECENT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn recall(path: &Path, state: &LocalPathState) -> Option<Arc<PdfText>> {
+    recent().as_ref().filter(|recent| recent.path == path && &recent.state == state).map(|recent| recent.text.clone())
+}
+
+fn remember(path: &Path, state: LocalPathState, text: &Arc<PdfText>, time: Duration) {
+    let mut recent = recent();
+    let kept = Arc::downgrade(text);
+    // The lock is held until the text is stored, so even a short time cannot end too early.
+    let expiry = thread::Builder::new().spawn(move || {
+        thread::sleep(time);
+        self::recent().take_if(|recent| std::ptr::eq(Arc::as_ptr(&recent.text), kept.as_ptr()));
+    });
+    if expiry.is_ok() {
+        *recent = Some(Recent { path: path.to_path_buf(), state, text: text.clone() });
+    }
+}
+
+pub(super) fn extract(path: &Path, canceled: &AtomicBool) -> io::Result<Arc<PdfText>> {
     if canceled.load(Ordering::Acquire) {
         return Err(io::ErrorKind::Interrupted.into());
     }
+    let before = LocalPathState::read(path).ok().filter(LocalPathState::supports_undo);
+    if let Some(text) = before.as_ref().and_then(|state| recall(path, state)) {
+        return Ok(text);
+    }
+    let start = Instant::now();
+    let text = Arc::new(extract_in_worker(path, canceled)?);
+    if let Some(state) = before
+        && text.notice.is_none()
+        && start.elapsed() >= SLOW_READ
+        && LocalPathState::read(path).is_ok_and(|after| after == state)
+    {
+        remember(path, state, &text, KEEP_TEXT);
+    }
+    Ok(text)
+}
+
+fn extract_in_worker(path: &Path, canceled: &AtomicBool) -> io::Result<PdfText> {
     let job = worker_process::limit_job(WORKER_MEMORY)?;
     let mut child = Command::new(std::env::current_exe()?)
         .arg(WORKER).arg(path)
@@ -275,6 +325,33 @@ fn render_html(title: &str, document: &PdfText, navigation: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_result_is_reused_only_for_the_same_file_and_released() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Skan.pdf");
+        fs::write(&path, "first").unwrap();
+        let state = LocalPathState::read(&path).unwrap();
+        let text = Arc::new(PdfText {
+            pages: Vec::new(), notice: None, markup: None, bookmarks: Vec::new(),
+            tagged_anchors: HashSet::new(), has_page_links: false,
+        });
+        remember(&path, state, &text, Duration::from_secs(600));
+        let running = AtomicBool::new(false);
+        assert!(Arc::ptr_eq(&extract(&path, &running).unwrap(), &text));
+        assert!(extract(&path, &AtomicBool::new(true)).is_err());
+        assert!(recall(&folder.path().join("Inny.pdf"), &LocalPathState::read(&path).unwrap()).is_none());
+        fs::write(&path, "second version").unwrap();
+        assert!(recall(&path, &LocalPathState::read(&path).unwrap()).is_none());
+
+        remember(&path, LocalPathState::read(&path).unwrap(), &text, Duration::ZERO);
+        let start = Instant::now();
+        while recent().is_some() {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(Arc::strong_count(&text), 1);
+    }
 
     #[test]
     fn markdown_keeps_pdf_page_links_and_their_anchors_when_reopened() {
