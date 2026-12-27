@@ -681,7 +681,8 @@ fn transfer_reuses_the_connection_and_replaces_a_dropped_one() {
     assert_eq!(server.count("USER"), 3);
 
     progress.finish("", String::new(), WorkerOutcome::Success);
-    assert_eq!(server.count("QUIT"), 2);
+    // Only the canceled step says goodbye. An idle session is simply closed.
+    assert_eq!(server.count("QUIT"), 1);
     assert_eq!(server.files.lock().unwrap().len(), 5);
     fs::remove_dir_all(folder).unwrap();
 }

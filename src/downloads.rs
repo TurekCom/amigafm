@@ -183,6 +183,8 @@ pub(super) fn spawn(cmd: &mut Command) -> io::Result<(Child, OwnedHandle)> {
 }
 
 pub(super) fn ffmpeg() -> io::Result<PathBuf> {
+    // A separate stream player has no other source when only the downloaded pair exists.
+    let _ = media_update::verified_ffmpeg_directory();
     audio_conversion::Engine::discover()
         .map(|e| e.ffmpeg())
         .ok_or_else(|| io::Error::other("Brak FFmpeg. Zaktualizuj narzędzia multimedialne."))

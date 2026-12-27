@@ -10415,6 +10415,10 @@ impl AppState {
             Err(error) if is_canceled_io_error(&error) && deleted.changed => {
                 self.notify("Anulowano. Część pozycji usunięto z serwera");
             }
+            // A command stopped halfway does not say what it has removed.
+            Err(error) if is_canceled_io_error(&error) && deleted.uncertain => {
+                self.notify("Anulowano. Część pozycji mogła zostać usunięta z serwera");
+            }
             Err(error) if is_canceled_io_error(&error) => self.notify("anulowano"),
             Err(error) if deleted.changed => self.report_error(format!("Część pozycji usunięto z serwera. {error}")),
             Err(error) => self.report_error(error),
@@ -11055,6 +11059,10 @@ unsafe extern "system" fn main_window_proc(
 ) -> LRESULT {
     match msg {
         windows_sys::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU if lparam as u32 == u32::MAX => {
+            // The list keeps the focus until the dialog of a running operation appears.
+            if windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd) == 0 {
+                return 0;
+            }
             if let Some(app) = app_state_mut(hwnd)
                 && let Some(panel) = app.shortcut_panel(GetFocus())
                 && app.shortcut_panel(wparam as HWND) == Some(panel)
@@ -15945,6 +15953,7 @@ unsafe fn run_read_only_worker<T: Send + 'static>(
 
     let result = Arc::new(Mutex::new(None));
     let finished = result.clone();
+    let focus = GetFocus();
     let dialog = run_progress_dialog(
         owner,
         title,
@@ -15971,6 +15980,10 @@ unsafe fn run_read_only_worker<T: Send + 'static>(
             PostMessageW(hwnd, WM_PROGRESS_EVENT, 0, 0);
         },
     );
+    // The dialog returns to the list, but the user may have started in the filter field.
+    if !focus.is_null() && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(focus) != 0 {
+        SetFocus(focus);
+    }
     if !matches!(dialog, Ok(WorkerOutcome::Success)) {
         canceled.store(true, Ordering::Relaxed);
     }

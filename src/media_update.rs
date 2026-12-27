@@ -684,15 +684,20 @@ fn usable_pair(root: &Path, base: Version, rejected: &mut Option<String>) -> Opt
     if rejected.as_ref() == Some(&marker) {
         return None;
     }
-    let pair = saved_pair(root, base);
-    if pair.is_none() {
-        *rejected = Some(marker);
+    match saved_pair(root, base) {
+        Ok(pair) => Some(pair),
+        Err(error) => {
+            // A file that is only busy for now deserves another try.
+            if error.kind() == io::ErrorKind::InvalidData {
+                *rejected = Some(marker);
+            }
+            None
+        }
     }
-    pair
 }
 
-fn saved_pair(root: &Path, base: Version) -> Option<Active> {
-    Pair::load(root)?.open(root, base).ok()
+fn saved_pair(root: &Path, base: Version) -> io::Result<Active> {
+    Pair::load(root).ok_or_else(invalid)?.open(root, base)
 }
 
 fn install_pair(root: &Path, base: Version, release: &Release, bytes: &[u8]) -> io::Result<()> {
@@ -818,7 +823,7 @@ fn run(automatic: bool, interactive: bool) -> io::Result<String> {
     atomic_write(&root, "attempted", b"1")?;
     // The currently loaded pair is pinned. A newer verified pair may already
     // be staged for the next process and should not be downloaded twice.
-    if let Some(staged) = saved_pair(&root, base) {
+    if let Ok(staged) = saved_pair(&root, base) {
         base = staged.version;
     }
     let client = client()?;
@@ -1335,13 +1340,13 @@ mod tests {
         let root = temp.path();
         let older = (9, 0, 0);
         install_pair(root, older, &r, &bytes).unwrap();
-        assert!(saved_pair(root, (9, 1, 0)).is_none());
+        assert!(saved_pair(root, (9, 1, 0)).is_err());
         let active = saved_pair(root, older).unwrap();
         let probe = active.dir.join("ffprobe.exe");
         assert!(fs::write(&probe, b"altered").is_err());
         drop(active);
         fs::write(&probe, b"altered").unwrap();
-        assert!(saved_pair(root, older).is_none());
+        assert!(saved_pair(root, older).is_err());
         install_pair(root, older, &r, &bytes).unwrap();
         let recovered = saved_pair(root, older).unwrap();
         assert_ne!(recovered.dir, probe.parent().unwrap());

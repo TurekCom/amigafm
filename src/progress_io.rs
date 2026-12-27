@@ -103,7 +103,7 @@ pub(super) fn copy_to_sftp(
         let start = Instant::now();
         writer.write_all(&buffer[..count])?;
         bytes += count as u64;
-        packet = if start.elapsed() < Duration::from_secs(1) { LARGE } else { SMALL };
+        packet = if start.elapsed() < Duration::from_millis(250) { LARGE } else { SMALL };
     }
     writer.flush()?;
     confirm_size(bytes, expected)

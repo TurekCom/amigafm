@@ -31,7 +31,10 @@ impl RemoteConnections {
 
     pub(super) fn close(&mut self) {
         for (_, mut client) in self.0.drain(..) {
-            client.disconnect();
+            // An idle FTP session may be dead, and QUIT would wait for its reply.
+            if !matches!(client, RemoteClient::Ftp(_)) {
+                client.disconnect();
+            }
         }
     }
 }
