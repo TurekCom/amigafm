@@ -4,6 +4,8 @@ use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     E_ACCESSDENIED, ERROR_ALREADY_EXISTS, ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING, ERROR_FILE_EXISTS,
@@ -68,9 +70,40 @@ fn local_parent(path: &Path) -> Option<&Path> {
 }
 
 pub(super) fn available(targets: &[PathBuf]) -> bool {
-    if targets.is_empty() {
-        return false;
-    }
+    volumes_available(targets, has_bin)
+}
+
+// Windows counts everything in the bin to answer, so menus and shortcuts reuse
+// a recent answer. Deleting itself always asks again.
+pub(super) fn available_recently<'a>(targets: impl IntoIterator<Item = &'a PathBuf>) -> bool {
+    static KNOWN: Mutex<Vec<(Vec<u16>, Instant)>> = Mutex::new(Vec::new());
+    volumes_available(targets, |root| {
+        let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+        known.retain(|(_, asked)| asked.elapsed() < Duration::from_secs(60));
+        if known.iter().any(|(volume, _)| volume == root) {
+            return true;
+        }
+        let available = has_bin(root);
+        if available {
+            known.push((root.to_vec(), Instant::now()));
+        }
+        available
+    })
+}
+
+// The volume path ends with a zero.
+fn has_bin(root: &[u16]) -> bool {
+    let mut info = SHQUERYRBINFO {
+        cbSize: size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { SHQueryRecycleBinW(PCWSTR(root.as_ptr()), &mut info) }.is_ok()
+}
+
+fn volumes_available<'a>(
+    targets: impl IntoIterator<Item = &'a PathBuf>,
+    mut has_bin: impl FnMut(&[u16]) -> bool,
+) -> bool {
     let mut parents = HashSet::new();
     let mut volumes = HashSet::new();
     let mut root = vec![0u16; 32_768];
@@ -102,15 +135,11 @@ pub(super) fn available(targets: &[PathBuf]) -> bool {
         ) {
             return false;
         }
-        let mut info = SHQUERYRBINFO {
-            cbSize: size_of::<SHQUERYRBINFO>() as u32,
-            ..Default::default()
-        };
-        if unsafe { SHQueryRecycleBinW(PCWSTR(root.as_ptr()), &mut info) }.is_err() {
+        if !has_bin(&root[..=end]) {
             return false;
         }
     }
-    true
+    !volumes.is_empty()
 }
 
 pub(super) struct RecycleBin {

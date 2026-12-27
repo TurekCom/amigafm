@@ -728,14 +728,14 @@ impl AppState {
     }
 
     pub(super) fn selection_cloud_provider(&self, panel: usize) -> Option<Provider> {
-        let paths = self.system_context_targets(panel)?;
+        let paths = self.shared_folder_targets(panel)?;
         let provider = self.cloud_folders.registered_provider(paths.first()?)?;
         paths.iter().all(|path| self.cloud_folders.registered_provider(path) == Some(provider))
             .then_some(provider)
     }
 
     pub(super) fn cloud_link_provider(&self, panel: usize) -> Option<Provider> {
-        let paths = self.system_context_targets(panel)?;
+        let paths = self.shared_folder_targets(panel)?;
         let [path] = paths.as_slice() else { return None };
         self.cloud_folders.registered_provider(path)
     }

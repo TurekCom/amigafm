@@ -218,16 +218,28 @@ impl Drop for ShareSession {
 }
 
 impl AppState {
-    pub(super) fn windows_path_targets(&self, panel_index: usize) -> Option<Vec<PathBuf>> {
+    // Unsorted, for checks only.
+    pub(super) fn windows_target_paths(&self, panel_index: usize) -> Option<Vec<&PathBuf>> {
         if matches!(
             self.panels[panel_index].location,
             PanelLocation::Remote(_) | PanelLocation::Archive(_)
         ) {
             return None;
         }
-        self.current_targets(panel_index)
-            .ok()
-            .filter(|paths| paths.iter().all(|path| path.is_absolute()))
+        let paths = self.target_paths(panel_index).ok()?.collect::<Vec<_>>();
+        paths.iter().all(|path| path.is_absolute()).then_some(paths)
+    }
+
+    // Unsorted, for checks only.
+    pub(super) fn shared_folder_targets(&self, panel_index: usize) -> Option<Vec<&PathBuf>> {
+        self.windows_target_paths(panel_index).filter(|paths| {
+            paths.iter().all(|path| path.parent() == paths[0].parent())
+        })
+    }
+
+    pub(super) fn windows_path_targets(&self, panel_index: usize) -> Option<Vec<PathBuf>> {
+        self.windows_target_paths(panel_index)?;
+        self.current_targets(panel_index).ok()
     }
 
     pub(super) unsafe fn copy_path_text(&mut self, panel_index: usize) {
@@ -252,11 +264,8 @@ impl AppState {
     }
 
     pub(super) fn system_context_targets(&self, panel_index: usize) -> Option<Vec<PathBuf>> {
-        self.windows_path_targets(panel_index).filter(|paths| {
-            paths
-                .first()
-                .is_some_and(|first| paths.iter().all(|path| path.parent() == first.parent()))
-        })
+        self.shared_folder_targets(panel_index)?;
+        self.current_targets(panel_index).ok()
     }
 
     pub(super) fn explorer_selection_targets(&self, panel_index: usize) -> Option<Vec<PathBuf>> {
@@ -264,7 +273,7 @@ impl AppState {
     }
 
     pub(super) fn explorer_selection_unavailable(&self, panel_index: usize) -> Option<&'static str> {
-        if self.explorer_selection_targets(panel_index).is_none() {
+        if self.shared_folder_targets(panel_index).is_none_or(|paths| paths[0].parent().is_none()) {
             Some(EXPLORER_SELECTION_REQUIRED)
         } else if !system_dialog_desktop_available() {
             Some(EXPLORER_DESKTOP_REQUIRED)

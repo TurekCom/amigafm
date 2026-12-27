@@ -4804,8 +4804,8 @@ impl AppState {
     unsafe fn show_context_menu(&mut self, panel_index: usize) {
         self.activate_panel(panel_index, false);
         self.refresh_cloud_folders();
+        // TrackPopupMenu sends WM_INITMENUPOPUP, which enables the right commands.
         let menu = self.create_panel_context_menu(panel_index);
-        self.refresh_command_menu(menu);
         let mut rect: RECT = std::mem::zeroed();
         GetWindowRect(self.panels[panel_index].list_hwnd, &mut rect);
         let x = rect.left + 24;
@@ -6659,19 +6659,19 @@ impl AppState {
         self.announce_mark_change(format!("Zaznaczono {}", pluralized_elements(matched)));
     }
 
-    fn current_targets(&self, panel_index: usize) -> Result<Vec<PathBuf>, String> {
+    // Operation targets in list order. Checks that only need to look at them
+    // use this directly; operations take the sorted copy below.
+    fn target_paths(&self, panel_index: usize) -> Result<impl Iterator<Item = &PathBuf>, String> {
         let panel = &self.panels[panel_index];
         if matches!(panel.location, PanelLocation::Media(_)) {
             return Err("Pobierz multimedia klawiszem F5.".into());
         }
-        let mut items = panel.visible_entries()
+        let mut marked = panel.visible_entries()
             .filter_map(|entry| entry.path.as_ref())
             .filter(|path| panel.marked.contains(*path))
-            .cloned()
-            .collect::<Vec<_>>();
-        if !items.is_empty() {
-            items.sort();
-            return Ok(items);
+            .peekable();
+        if marked.peek().is_some() {
+            return Ok(marked.chain(None));
         }
         if panel.only_hidden_marks() {
             return Err(panel_filter::HIDDEN_MARKS_MESSAGE.to_string());
@@ -6683,11 +6683,18 @@ impl AppState {
         if !entry.is_operable() {
             return Err("wybierz plik lub katalog".to_string());
         }
-        entry
-            .path
-            .clone()
-            .map(|path| vec![path])
-            .ok_or_else(|| "nie można wykonać operacji".to_string())
+        let path = entry.path.as_ref().ok_or_else(|| "nie można wykonać operacji".to_string())?;
+        Ok(marked.chain(Some(path)))
+    }
+
+    fn has_targets(&self, panel_index: usize) -> bool {
+        self.target_paths(panel_index).is_ok()
+    }
+
+    fn current_targets(&self, panel_index: usize) -> Result<Vec<PathBuf>, String> {
+        let mut items = self.target_paths(panel_index)?.cloned().collect::<Vec<_>>();
+        items.sort();
+        Ok(items)
     }
 
     fn recursive_targets(&self, panel_index: usize) -> Result<Vec<PathBuf>, String> {
@@ -6899,10 +6906,10 @@ impl AppState {
     }
 
     fn current_single_target(&self, panel_index: usize) -> Result<PathBuf, String> {
-        let targets = self.current_targets(panel_index)?;
-        match targets.as_slice() {
-            [single] => Ok(single.clone()),
-            [] => Err("brak elementów".to_string()),
+        let mut targets = self.target_paths(panel_index)?;
+        match (targets.next(), targets.next()) {
+            (Some(single), None) => Ok(single.clone()),
+            (None, _) => Err("brak elementów".to_string()),
             _ => Err("ta funkcja działa dla jednego elementu".to_string()),
         }
     }
@@ -8909,6 +8916,15 @@ impl AppState {
         }
     }
 
+    fn has_archive_to_extract(&self, panel_index: usize) -> bool {
+        match &self.panels[panel_index].location {
+            PanelLocation::Archive(_) => self.has_targets(panel_index),
+            PanelLocation::Filesystem(_) => self.target_paths(panel_index)
+                .is_ok_and(|mut paths| paths.any(|path| is_archive_file_path(path))),
+            _ => false,
+        }
+    }
+
     fn archive_extract_jobs(
         &self,
         panel_index: usize,
@@ -9932,8 +9948,8 @@ impl AppState {
             &self.panels[panel_index].location,
             PanelLocation::Filesystem(_)
         ) && self
-            .current_targets(panel_index)
-            .is_ok_and(|paths| recycle_bin::available(&paths))
+            .target_paths(panel_index)
+            .is_ok_and(|paths| recycle_bin::available_recently(paths))
     }
 
     unsafe fn refresh_after_deletion(

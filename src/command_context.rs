@@ -355,7 +355,7 @@ impl AppState {
         if matches!(panel.location, PanelLocation::Media(_)) {
             return downloads::unavailable(panel, other, action);
         }
-        let targets = || self.current_targets(panel_index).is_ok();
+        let targets = || self.has_targets(panel_index);
         let entry = panel.selected_entry();
         let has_item = || entry.is_some_and(|entry| entry.is_operable());
         let has_rows = || panel.visible_entries().any(|entry| entry.is_markable());
@@ -419,7 +419,7 @@ impl AppState {
                 Some("Drugi panel musi wskazywać lokalny folder")
             }
             PanelAction::ExtractArchive if !self.archive_extract_destination(panel_index, ExtractMode::OtherPanel)
-                .is_ok_and(|folder| self.archive_extract_jobs(panel_index, ExtractMode::OtherPanel, &folder).is_ok_and(|jobs| !jobs.is_empty())) => {
+                .is_ok_and(|_| self.has_archive_to_extract(panel_index)) => {
                 Some("Wskaż lokalne archiwum lub pozycje wewnątrz archiwum")
             }
             PanelAction::CreateArchive | PanelAction::ExtractArchive if seven_zip_executable().is_err() => {
@@ -638,13 +638,13 @@ impl AppState {
                 Some("Wybierz lokalny folder z możliwością zapisu")
             }
             PanelAction::SystemContextMenu
-                if self.system_context_targets(panel_index).is_none() =>
+                if self.shared_folder_targets(panel_index).is_none() =>
             {
                 Some(
                     "Wybierz plik lub folder dostępny dla Windows albo kilka pozycji z tego samego katalogu",
                 )
             }
-            PanelAction::CopyPath if self.windows_path_targets(panel_index).is_none() => {
+            PanelAction::CopyPath if self.windows_target_paths(panel_index).is_none() => {
                 Some("Wybierz pliki lub foldery dostępne dla Windows")
             }
             PanelAction::MediaPreview
@@ -729,12 +729,12 @@ impl AppState {
                 } else {
                     self.remote_location_for_panel(panel_index)
                         .is_some_and(|remote| remote.resource.protocol == NetworkProtocol::Sftp)
-                        && self.current_targets(panel_index).is_ok()
+                        && self.has_targets(panel_index)
                 }
             }
             IDM_ADD_TO_FAVORITES => {
                 (local || self.can_favorite_current_folder(panel_index))
-                    && self.current_targets(panel_index).is_ok_and(|paths| paths.len() > 1)
+                    && self.target_paths(panel_index).is_ok_and(|paths| paths.take(2).count() > 1)
             }
             IDM_EDIT_NETWORK_CONNECTION | IDM_REMOVE_NETWORK_CONNECTION => {
                 self.selected_network_resource(panel_index).is_some()
@@ -748,14 +748,10 @@ impl AppState {
                 seven_zip_executable().is_ok()
                     && self
                         .archive_extract_destination(panel_index, mode)
-                        .ok()
-                        .is_some_and(|path| {
-                            self.archive_extract_jobs(panel_index, mode, &path)
-                                .is_ok_and(|jobs| !jobs.is_empty())
-                        })
+                        .is_ok_and(|_| self.has_archive_to_extract(panel_index))
             }
             IDM_CHECKSUM_CREATE => {
-                panel.current_dir().is_some() && self.current_targets(panel_index).is_ok()
+                panel.current_dir().is_some() && self.has_targets(panel_index)
             }
             IDM_CHECKSUM_VERIFY => {
                 panel.current_dir().is_some() && self.current_single_target(panel_index).is_ok()
@@ -763,8 +759,8 @@ impl AppState {
             IDM_JOIN_SPLIT_ARCHIVE => {
                 panel.current_dir().is_some()
                     && self
-                        .current_targets(panel_index)
-                        .is_ok_and(|paths| paths.len() > 1)
+                        .target_paths(panel_index)
+                        .is_ok_and(|paths| paths.take(2).count() > 1)
             }
             _ => true,
         }
@@ -1384,6 +1380,63 @@ mod tests {
         unsafe {
             DeleteObject(app.font as _);
             DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
+    fn context_menu_enables_commands_before_it_is_shown() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EndMenu, GetMenuState, KillTimer, SetTimer, WM_ENTERIDLE, WM_INITMENUPOPUP, WM_TIMER,
+        };
+        use std::cell::Cell;
+        thread_local! {
+            static APP: Cell<*mut AppState> = const { Cell::new(null_mut()) };
+            static MENU: Cell<HMENU> = const { Cell::new(null_mut()) };
+            static STATES: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+        }
+        unsafe extern "system" fn probe(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            unsafe {
+                match msg {
+                    WM_INITMENUPOPUP if hiword(l as u32) == 0 && MENU.get().is_null() => {
+                        MENU.set(w as HMENU);
+                        (*APP.get()).refresh_command_menu(w as HMENU);
+                        return 0;
+                    }
+                    WM_ENTERIDLE | WM_TIMER => {
+                        if STATES.get().is_none() && !MENU.get().is_null() {
+                            let state = |id: u16| GetMenuState(MENU.get(), u32::from(id), MF_BYCOMMAND) & MF_GRAYED;
+                            STATES.set(Some((state(IDM_RENAME), state(IDM_COPY))));
+                        }
+                        EndMenu();
+                    }
+                    _ => {}
+                }
+                DefWindowProcW(hwnd, msg, w, l)
+            }
+        }
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.nvda = NvdaController::silent();
+        unsafe {
+            let class = "AmigaContextMenuTest";
+            register_class(class, Some(probe)).unwrap();
+            app.hwnd = CreateWindowExW(0, wide(class).as_ptr(), wide("Test menu").as_ptr(), WS_OVERLAPPEDWINDOW,
+                0, 0, 400, 300, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            assert!(!app.hwnd.is_null());
+            app.create_controls().unwrap();
+            app.panels[0].location = PanelLocation::Filesystem(PathBuf::from(r"C:\Test"));
+            app.panels[0].entries = vec![PanelEntry {
+                name: "Plik.txt".into(), kind: EntryKind::File, path: Some(PathBuf::from(r"C:\Test\Plik.txt")),
+                ..PanelEntry::loading()
+            }];
+            app.panels[0].loading = false;
+            app.panels[1].location = PanelLocation::Drives;
+            APP.set(&mut app);
+            SetTimer(app.hwnd, 1, 3000, None);
+            app.show_context_menu(0);
+            KillTimer(app.hwnd, 1);
+            // Copying needs a folder in the other panel, renaming does not.
+            assert_eq!(STATES.get(), Some((0, MF_GRAYED)));
+            DestroyWindow(app.hwnd);
         }
     }
 
