@@ -1455,7 +1455,9 @@ fn zip_round_trip_uses_staging_and_keeps_unrelated_files() {
         &source,
         &AtomicBool::new(false),
     ).unwrap();
-    let rows = read_archive_entries(&ArchiveLocation::root(archive.clone())).unwrap();
+    let rows = read_archive_entries(
+        &ArchiveLocation::root(archive.clone()), &archive_listing::Cache::default(), &AtomicBool::new(false),
+    ).unwrap();
     let archived_path = rows
         .iter()
         .find(|row| row.name == "Zażółć.txt")

@@ -12,6 +12,7 @@ mod audio_conversion;
 mod audio_summary;
 mod archive_edit;
 mod archive_incoming;
+mod archive_listing;
 mod archive_move;
 mod cloud_folders;
 mod changed_files;
@@ -2185,6 +2186,7 @@ struct PanelModel {
     filter_hwnd: HWND,
     loading: bool,
     remote_listing: Option<RemoteListing>,
+    archive_listing: archive_listing::PanelListing,
     partition_status: Option<partition_browser::Status>,
     load_generation: u64,
     load_cancel: Arc<panel_watch::LoadToken>,
@@ -2225,6 +2227,7 @@ impl PanelModel {
             filter_hwnd: null_mut(),
             loading: false,
             remote_listing: None,
+            archive_listing: archive_listing::PanelListing::default(),
             partition_status: None,
             load_generation: 0,
             load_cancel: Arc::new(panel_watch::LoadToken::new(PanelSort::default())),
@@ -5066,6 +5069,7 @@ impl AppState {
                 std::mem::take(&mut panel.entries)
             }
         });
+        let archive_listing = panel.archive_listing.for_load(&location);
         panel.loading = true;
         panel.partition_status = None;
         panel.search_in_progress = search.is_some();
@@ -5128,7 +5132,7 @@ impl AppState {
                             matches!(location, PanelLocation::FavoriteDirectories),
                         ))
                     }
-                    PanelLocation::Archive(archive) => read_archive_entries(archive),
+                    PanelLocation::Archive(archive) => read_archive_entries(archive, &archive_listing, cancel),
                     PanelLocation::Partition(folder) => folder.read().map(|(status, rows)| {
                         partition_status = Some(status);
                         rows
@@ -8776,7 +8780,11 @@ impl AppState {
         let mut counts = ItemCounts::default();
         let mut job_summaries = Vec::new();
         for job in &jobs {
-            match archive_extract_counts(&job.archive_path, &job.items) {
+            let listing = match self.panels[panel_index].archive_listing.current(&job.archive_path) {
+                Some(listing) => Ok(listing),
+                None => parse_archive_list(&job.archive_path).map(Arc::new),
+            };
+            match listing.map(|listing| archive_extract_counts(&listing, &job.items)) {
                 Ok(summary) => {
                     counts.add(summary);
                     job_summaries.push((job.clone(), summary));
@@ -20563,6 +20571,10 @@ fn parse_archive_list(archive: &Path) -> io::Result<Vec<ArchiveListItem>> {
 }
 
 fn parse_archive_list_with_cancel(archive: &Path, cancel: Option<&AtomicBool>) -> io::Result<Vec<ArchiveListItem>> {
+    list_archive(archive, cancel).map(|(items, _)| items)
+}
+
+fn list_archive(archive: &Path, cancel: Option<&AtomicBool>) -> io::Result<(Vec<ArchiveListItem>, bool)> {
     let list = |option: &str| {
         let args = [OsStr::new("l"), OsStr::new(option), OsStr::new("--"), archive.as_os_str()];
         if let Some(cancel) = cancel {
@@ -20649,7 +20661,7 @@ fn parse_archive_list_with_cancel(archive: &Path, cancel: Option<&AtomicBool>) -
             created_label: None,
         });
     }
-    Ok(items)
+    Ok((items, archive_listing::is_single_file(&output)))
 }
 
 fn archive_entry_is_directory(folder: Option<&str>, attributes: Option<&str>) -> bool {
@@ -20692,20 +20704,24 @@ fn unnamed_archive_path(listing: &str) -> Option<PathBuf> {
         .then(|| path.to_path_buf())
 }
 
-fn read_archive_entries(archive: &ArchiveLocation) -> io::Result<Vec<PanelEntry>> {
+fn read_archive_entries(
+    archive: &ArchiveLocation,
+    listing: &archive_listing::Cache,
+    cancel: &AtomicBool,
+) -> io::Result<Vec<PanelEntry>> {
     let inside = normalize_archive_inner_path(&archive.inside_path);
     let prefix = archive_inner_to_7z_arg(&inside);
     let prefix = prefix.trim_matches('/').to_string();
+    let wanted_prefix = format!("{prefix}/");
     let mut direct = HashMap::<String, ArchiveListItem>::new();
 
-    for item in parse_archive_list(&archive.archive_path)? {
+    for item in listing.read(&archive.archive_path, cancel)?.iter() {
         let item_text = archive_inner_to_7z_arg(&item.path);
         let item_text = item_text.trim_matches('/').to_string();
         if !prefix.is_empty() {
             if item_text == prefix {
                 continue;
             }
-            let wanted_prefix = format!("{prefix}/");
             if !item_text.starts_with(&wanted_prefix) {
                 continue;
             }
@@ -20741,7 +20757,7 @@ fn read_archive_entries(archive: &ArchiveLocation) -> io::Result<Vec<PanelEntry>
                 item_text.clone(),
                 ArchiveListItem {
                     path: PathBuf::from(item_text),
-                    ..item
+                    ..item.clone()
                 },
             );
         }
@@ -20791,12 +20807,9 @@ fn archive_item_matches_selection(item_path: &Path, selected_items: &[PathBuf]) 
     })
 }
 
-fn archive_extract_counts(
-    archive_path: &Path,
-    selected_items: &[PathBuf],
-) -> io::Result<ItemCounts> {
+fn archive_extract_counts(listing: &[ArchiveListItem], selected_items: &[PathBuf]) -> ItemCounts {
     let mut counts = ItemCounts::default();
-    for item in parse_archive_list(archive_path)? {
+    for item in listing {
         if !archive_item_matches_selection(&item.path, selected_items) {
             continue;
         }
@@ -20807,7 +20820,7 @@ fn archive_extract_counts(
             counts.bytes = counts.bytes.saturating_add(item.size.unwrap_or(0));
         }
     }
-    Ok(counts)
+    counts
 }
 
 fn download_remote_application_payload(
