@@ -206,7 +206,8 @@ impl AudioPipe {
         }
     }
 
-    pub(super) unsafe fn pump(&mut self, stream: BassHandle) {
+    /// Feeds the stream and returns how long the caller can wait before the next call.
+    pub(super) unsafe fn pump(&mut self, stream: BassHandle) -> Duration {
         while !self.ended && (self.put)(stream, null(), 0) < 96000 {
             match self.pcm.try_recv() {
                 Ok(data) => {
@@ -221,7 +222,13 @@ impl AudioPipe {
                 }
             }
         }
+        pump_delay((self.put)(stream, null(), 0))
     }
+}
+
+// A quarter of the queued sound (48 kHz, stereo, 16 bits) leaves room for a late wake-up.
+fn pump_delay(queued: u32) -> Duration {
+    Duration::from_millis(u64::from(queued / 192 / 4).clamp(25, 100))
 }
 
 enum Event {
@@ -283,7 +290,14 @@ fn recorder(folder: PathBuf, mut tag: String, rx: Receiver<Event>, tx: Sender<No
     let mut ext = "ts";
     let mut carry = Vec::new();
     loop {
-        let event = rx.recv_timeout(Duration::from_millis(100));
+        // Only a recording with a time limit has to wake up without an event.
+        let left = state.as_ref().and_then(|s| {
+            Some(s.duration?.saturating_sub(s.started?.elapsed()))
+        });
+        let event = match left {
+            Some(left) => rx.recv_timeout(left),
+            None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
         if state.as_ref().is_some_and(|s| {
             s.started
                 .zip(s.duration)
@@ -517,8 +531,8 @@ fn listen(
     let _ = tx.send(Notice::Info("Odtwarzanie strumienia.".into()));
     let mut muted = false;
     while !cancel.load(Ordering::Acquire) {
-        unsafe {
-            pipe.pump(stream);
+        let delay = unsafe {
+            let delay = pipe.pump(stream);
             if bass.is_stream_stopped(stream) {
                 break;
             }
@@ -527,8 +541,9 @@ fn listen(
                 set(stream, 2, if next { 0.0 } else { 1.0 });
                 muted = next;
             }
-        }
-        thread::sleep(Duration::from_millis(25));
+            delay
+        };
+        thread::sleep(delay);
     }
     unsafe {
         bass.stop_stream(stream);
@@ -730,6 +745,7 @@ pub(super) fn run() -> io::Result<()> {
         thread::spawn(move || {
             let end = listen(request.source, out.clone(), notices.clone(), &stop, &silent);
             let _ = out.send(Event::Stop);
+            let _ = out.send(Event::Close);
             let _ = notices.send(Notice::End(match end {
                 Err(e) => format!("Błąd odtwarzania: {e}"),
                 Ok(()) => "Strumień zakończony.".into(),
@@ -741,7 +757,16 @@ pub(super) fn run() -> io::Result<()> {
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             if msg.message == WM_TIMER && msg.hwnd == hwnd {
-                for notice in updates.try_iter() {
+                loop {
+                    let notice = match updates.try_recv() {
+                        Ok(notice) => notice,
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            // The stream and the recorder have ended and nothing more can arrive.
+                            KillTimer(hwnd, 1);
+                            break;
+                        }
+                    };
                     let text = match notice {
                         Notice::Info(text) => text,
                         Notice::Recording(active, text) => {
@@ -935,6 +960,38 @@ mod tests {
         assert!(files.iter().all(
             |p| p.extension() == Some(OsStr::new("mp3")) && fs::metadata(p).unwrap().len() > 0
         ));
+    }
+
+    #[test]
+    fn playback_sleeps_longer_only_with_enough_queued_sound() {
+        assert_eq!(pump_delay(0), Duration::from_millis(25));
+        assert_eq!(pump_delay(48_000), Duration::from_millis(62));
+        assert_eq!(pump_delay(96_000), Duration::from_millis(100));
+        assert_eq!(pump_delay(u32::MAX), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn recording_limit_ends_without_more_data_and_close_releases_the_notices() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().to_owned();
+        let (tx, rx) = mpsc::sync_channel(8);
+        let (status, notices) = mpsc::channel();
+        let writer = thread::spawn(move || recorder(folder, "Radio".into(), rx, status));
+        tx.send(Event::Format("mp3")).unwrap();
+        tx.send(Event::Start(Some(Duration::from_millis(150)), false)).unwrap();
+        tx.send(Event::Data(b"abc".to_vec())).unwrap();
+        let mut active = Vec::new();
+        for _ in 0..3 {
+            let Ok(Notice::Recording(on, _)) = notices.recv_timeout(Duration::from_secs(10)) else {
+                panic!("missing recording notice");
+            };
+            active.push(on);
+        }
+        assert_eq!(active, [true, true, false]);
+        tx.send(Event::Stop).unwrap();
+        tx.send(Event::Close).unwrap();
+        writer.join().unwrap();
+        assert!(matches!(notices.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
     }
 
     #[test]
