@@ -1596,6 +1596,15 @@ impl RemoteClient {
         self.stat(path)
     }
 
+    fn stat_for_copy(&mut self, path: &Path) -> io::Result<RemoteFile> {
+        // One STAT is enough for a file, also behind a link. Folders and errors need
+        // the parent listing, which tells a folder from a link to it.
+        if matches!(self, Self::Sftp(_)) && let Ok(file) = self.stat(path) && file.is_file() {
+            return Ok(file);
+        }
+        self.stat_for_tree(path)
+    }
+
     fn exists(&mut self, path: &Path) -> io::Result<bool> {
         match self {
             Self::Ftp(client) => client.exists(path).map_err(remote_error_to_io),
@@ -1684,6 +1693,11 @@ impl RemoteClient {
                     .stream()
                     .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "Brak połączenia FTP."))?;
                 let sent = send_ftp_payload(connection, path, reader, metadata.size)?;
+                // FTP stat downloads the listing of the whole folder. Use it only when
+                // the server does not support SIZE or reports a different size.
+                if connection.size(remote_shell_path(path)).is_ok_and(|size| size as u64 == sent) {
+                    return Ok(sent);
+                }
                 let saved = client.stat(path).map_err(remote_error_to_io)?.metadata().size;
                 if saved != sent {
                     return Err(io::Error::new(
@@ -23545,7 +23559,7 @@ unsafe fn copy_remote_to_local_with_client(
     _summary: ItemCounts,
     progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
-    let entry = client.stat_for_tree(source)?;
+    let entry = client.stat_for_copy(source)?;
     transfer_io::stage_local_item(destination, progress, |temporary, progress| {
         copy_remote_local_payload(client, entry, temporary, destination, progress)
     })

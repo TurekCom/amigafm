@@ -490,6 +490,131 @@ fn sudo_sftp_move_across_mounts_preserves_source_changed_during_publication() {
     );
 }
 
+/// A minimal FTP server with a single root folder. It records every command.
+struct FtpFixture {
+    resource: NetworkResource,
+    files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    commands: Arc<Mutex<Vec<String>>>,
+}
+
+impl FtpFixture {
+    fn new(supports_size: bool) -> Self {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = server.local_addr().unwrap().to_string();
+        let files = Arc::new(Mutex::new(HashMap::new()));
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let state = (files.clone(), commands.clone());
+        thread::spawn(move || {
+            for connection in server.incoming() {
+                let (files, commands) = state.clone();
+                thread::spawn(move || Self::serve(connection.unwrap(), supports_size, &files, &commands));
+            }
+        });
+        let resource = NetworkResource {
+            host,
+            protocol: NetworkProtocol::Ftp,
+            anonymous: true,
+            ..Default::default()
+        };
+        Self { resource, files, commands }
+    }
+
+    fn serve(
+        mut control: TcpStream,
+        supports_size: bool,
+        files: &Mutex<HashMap<String, Vec<u8>>>,
+        commands: &Mutex<Vec<String>>,
+    ) {
+        let mut passive = None;
+        let mut renamed = String::new();
+        control.write_all(b"220 ready\r\n").unwrap();
+        for line in BufReader::new(control.try_clone().unwrap()).lines() {
+            let Ok(line) = line else { return };
+            let (command, argument) = line.split_once(' ').unwrap_or((&line, ""));
+            let name = argument.rsplit('/').next().unwrap().to_string();
+            commands.lock().unwrap().push(command.to_string());
+            let reply = match command {
+                "USER" => "331 password".to_string(),
+                "PASS" => "230 welcome".into(),
+                "TYPE" => "200 binary".into(),
+                "PWD" => "257 \"/\"".into(),
+                "PASV" => {
+                    let data = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let port = data.local_addr().unwrap().port();
+                    passive = Some(data);
+                    format!("227 Entering Passive Mode (127,0,0,1,{},{})", port >> 8, port & 255)
+                }
+                "LIST" | "RETR" | "STOR" => {
+                    control.write_all(b"150 data\r\n").unwrap();
+                    let (mut data, _) = passive.take().unwrap().accept().unwrap();
+                    match command {
+                        "LIST" => {
+                            for (name, content) in &*files.lock().unwrap() {
+                                write!(data, "-rw-r--r-- 1 u g {} Jan 01 2020 {name}\r\n", content.len()).unwrap();
+                            }
+                        }
+                        "RETR" => data.write_all(&files.lock().unwrap()[&name]).unwrap(),
+                        _ => {
+                            let mut content = Vec::new();
+                            data.read_to_end(&mut content).unwrap();
+                            files.lock().unwrap().insert(name, content);
+                        }
+                    }
+                    "226 done".into()
+                }
+                "SIZE" if supports_size => format!("213 {}", files.lock().unwrap()[&name].len()),
+                "RNFR" => {
+                    renamed = name;
+                    "350 ready".into()
+                }
+                "RNTO" => {
+                    let mut files = files.lock().unwrap();
+                    let content = files.remove(&renamed).unwrap();
+                    files.insert(name, content);
+                    "250 renamed".into()
+                }
+                "QUIT" => "221 bye".into(),
+                _ => "502 unsupported".into(),
+            };
+            control.write_all(format!("{reply}\r\n").as_bytes()).unwrap();
+        }
+    }
+
+    fn count(&self, command: &str) -> usize {
+        self.commands.lock().unwrap().iter().filter(|name| *name == command).count()
+    }
+}
+
+#[test]
+fn ftp_upload_is_confirmed_without_listing_the_folder_when_the_server_reports_size() {
+    for (supports_size, listings) in [(true, 0), (false, 1)] {
+        let server = FtpFixture::new(supports_size);
+        let mut client = connect_remote_client(&server.resource).unwrap();
+        let metadata = RemoteMetadata { size: 5, ..Default::default() };
+        let sent = client.create_file(Path::new("/plik.bin"), &metadata, Box::new(&b"12345"[..])).unwrap();
+        assert_eq!((sent, server.count("SIZE"), server.count("LIST")), (5, 1, listings));
+        client.disconnect();
+    }
+}
+
+#[test]
+fn ftp_move_source_reads_each_folder_listing_once() {
+    let server = FtpFixture::new(true);
+    for name in ["a", "b", "c"] {
+        server.files.lock().unwrap().insert(name.into(), name.into());
+    }
+    let location = RemoteLocation {
+        resource: server.resource.clone(),
+        original_resource: server.resource.clone(),
+        path: PathBuf::from("/"),
+        sftp_privilege_mode: SftpPrivilegeMode::Normal,
+    };
+    let source = transfer_io::RemoteMoveSource::capture(&location, Path::new("/")).unwrap();
+    assert_eq!(server.count("LIST"), 1);
+    server.files.lock().unwrap().insert("c".into(), b"longer".to_vec());
+    assert!(source != transfer_io::RemoteMoveSource::capture(&location, Path::new("/")).unwrap());
+}
+
 fn round_trip_to_loopback(protocol: NetworkProtocol) {
     let resource = loopback_resource(protocol);
     let mut client = connect_remote_client(&resource).expect("connect to loopback fixture");
@@ -1003,6 +1128,40 @@ fn loopback_remote_move_source_records_nested_changes() {
     client.remove_file(&child).unwrap();
     client.remove_dir(&source).unwrap();
     client.disconnect();
+}
+
+#[test]
+#[ignore = "wymaga serwera SFTP na pętli lokalnej, który pozwala tworzyć dowiązania"]
+fn loopback_sftp_copy_follows_file_links_and_refuses_folder_links() {
+    let resource = loopback_resource(NetworkProtocol::Sftp);
+    let server = PathBuf::from(std::env::var_os("AMIGAFM_TEST_SFTP_FS").unwrap()).join("dowiązania");
+    fs::create_dir_all(server.join("folder")).unwrap();
+    fs::write(server.join("plik.txt"), b"tresc").unwrap();
+    std::os::windows::fs::symlink_file("plik.txt", server.join("do pliku")).unwrap();
+    std::os::windows::fs::symlink_dir("folder", server.join("do folderu")).unwrap();
+    std::os::windows::fs::symlink_file("brak", server.join("uszkodzone")).unwrap();
+    let local = unique_temp_file_path("AmigaFmTests", "sftp-links").unwrap();
+    fs::create_dir(&local).unwrap();
+    let mut client = connect_remote_client(&resource).unwrap();
+    for (name, expected) in [
+        ("plik.txt", None),
+        ("do pliku", None),
+        ("do folderu", Some(io::ErrorKind::Unsupported)),
+        ("uszkodzone", Some(io::ErrorKind::InvalidData)),
+    ] {
+        let source = remote_child_path(Path::new("/dowiązania"), name);
+        let (mut progress, summary) = network_transfer_progress(None, 5);
+        let result = unsafe {
+            copy_remote_to_local_with_client(&mut client, &source, &local.join(name), summary, &mut progress)
+        };
+        assert_eq!(result.as_ref().err().map(io::Error::kind), expected, "{name}");
+        if expected.is_none() {
+            assert_eq!(fs::read(local.join(name)).unwrap(), b"tresc");
+        }
+    }
+    client.disconnect();
+    fs::remove_dir_all(local).unwrap();
+    fs::remove_dir_all(server).unwrap();
 }
 
 #[test]

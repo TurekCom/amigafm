@@ -1405,7 +1405,8 @@ impl RemoteMoveSource {
                 return Err(io::Error::other("Serwer podał nieprawidłową ścieżkę w folderze źródłowym."));
             }
             let child_path = remote_child_path(path, &name);
-            let entry = if matches!(client, RemoteClient::Sftp(_)) || child.is_symlink() {
+            // FTP stat would read this same listing again for each child.
+            let entry = if matches!(client, RemoteClient::Sftp(_) | RemoteClient::Ftp(_)) || child.is_symlink() {
                 child
             } else {
                 client.stat(&child_path)?
