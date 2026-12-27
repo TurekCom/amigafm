@@ -9001,16 +9001,9 @@ impl AppState {
             return;
         };
         let output_path = archive_output_path(&base_dir, &options);
-        let mut source_counts = ItemCounts::default();
-        for target in &targets {
-            match summarize_path(target) {
-                Ok(summary) => source_counts.add(summary),
-                Err(error) => {
-                    self.report_error(error);
-                    return;
-                }
-            }
-        }
+        let Some(source_counts) = self.count_local_items("Sprawdzanie pozycji do archiwum", &targets) else {
+            return;
+        };
         let progress_total = archive_create_progress_total(source_counts, options.format);
         let accepted = show_operation_prompt(
             self.hwnd,
@@ -10155,22 +10148,16 @@ impl AppState {
             }
         };
 
-        let mut counts = ItemCounts::default();
-        for target in &targets {
-            match summarize_path(target) {
-                Ok(summary) => counts.add(summary),
-                Err(error) => {
-                    self.report_error(error);
-                    return;
-                }
-            }
-        }
+        let selection = self.operation_selection(panel_index, &targets);
+        let Some(counts) = self.count_local_items("Sprawdzanie pozycji do usunięcia", &targets) else {
+            return;
+        };
 
         let accepted = !self.view_options.confirm_permanent_delete || confirm_permanent_deletion(
             self.hwnd,
             "Usuń trwale",
             vec![
-                format!("Elementy: {}", self.operation_selection(panel_index, &targets)),
+                format!("Elementy: {selection}"),
                 format!("Obiekty: {}", counts_description(counts)),
                 format!("Rozmiar: {}", format_bytes(counts.bytes)),
             ],

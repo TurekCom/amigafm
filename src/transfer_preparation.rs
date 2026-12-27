@@ -104,6 +104,26 @@ impl AppState {
         }
     }
 
+    /// Returns None when the user cancels or after an error has been reported.
+    pub(super) unsafe fn count_local_items(&mut self, title: &str, targets: &[PathBuf]) -> Option<ItemCounts> {
+        let lines = vec![format!("Elementy: {}", summarize_targets(targets))];
+        let targets = targets.to_vec();
+        match run_read_only_worker(self.hwnd, title, lines, &self.nvda, move |canceled| {
+            let mut counts = ItemCounts::default();
+            for target in &targets {
+                counts.add(summarize_path_with_cancel(target, canceled)?);
+            }
+            Ok::<_, io::Error>(counts)
+        }) {
+            Ok(Some(Ok(counts))) => Some(counts),
+            Ok(None) => None,
+            Ok(Some(Err(error))) | Err(error) => {
+                self.report_error(error);
+                None
+            }
+        }
+    }
+
     pub(super) unsafe fn check_local_transfer_targets(&mut self, sources: &[PathBuf], destination: &Path) -> bool {
         let sources = sources.to_vec();
         let lines = vec![destination.display().to_string()];
