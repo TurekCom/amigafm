@@ -402,6 +402,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
                 Ok(r) => r,
             };
             (*ptr).rx = None;
+            KillTimer(h, 1);
             match reply {
                 Reply::Loaded(Ok(doc)) => {
                     for (i, s) in doc.values.iter().enumerate() {
@@ -455,6 +456,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
     let values = std::array::from_fn(|i| text(h, i as i32 + 10));
     if !clear && values == doc.values {
         EndDialog(h, 2);
+        return 1;
+    }
+    if SetTimer(h, 1, 35, None) == 0 {
+        (*ptr).doc = Some(doc);
+        MessageBoxW(
+            h,
+            w(WRITE).as_ptr(),
+            w("Edycja tagów").as_ptr(),
+            MB_OK | MB_ICONWARNING,
+        );
         return 1;
     }
     busy(h, true);
@@ -560,6 +571,42 @@ mod tests {
             assert_eq!(fields(&parse(&p).unwrap()), Fields::default());
             assert_eq!(fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
             assert_eq!(digest(&p).unwrap(), audio);
+        }
+    }
+    #[test]
+    fn timer_runs_only_while_waiting_for_a_result() {
+        let (tx, rx) = channel();
+        let mut session = Session {
+            doc: None,
+            rx: Some(rx),
+            saved: None,
+        };
+        let state: *mut Session = &mut session;
+        let tpl = template();
+        unsafe {
+            let h = CreateDialogIndirectParamW(
+                GetModuleHandleW(null()),
+                tpl.as_ptr().cast(),
+                null_mut(),
+                Some(proc),
+                state as isize,
+            );
+            assert!(!h.is_null());
+            assert_ne!(KillTimer(h, 1), 0);
+            assert_ne!(SetTimer(h, 1, 35, None), 0);
+            let _ = tx.send(Reply::Loaded(Ok(Document {
+                path: PathBuf::from("missing.mp3"),
+                stamp: (0, 0),
+                values: ["Próba".into(), String::new(), String::new()],
+            })));
+            SendMessageW(h, WM_TIMER, 1, 0);
+            assert_eq!(text(h, 10), "Próba");
+            assert_eq!(KillTimer(h, 1), 0);
+            SetDlgItemTextW(h, 10, w("Zmiana").as_ptr());
+            SendMessageW(h, WM_COMMAND, 1, 0);
+            assert!((*state).rx.is_some());
+            assert_ne!(KillTimer(h, 1), 0);
+            DestroyWindow(h);
         }
     }
     #[test]
