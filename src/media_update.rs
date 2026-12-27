@@ -43,6 +43,107 @@ fn generation_dir(root: &Path, stem: &str, generation: u16) -> PathBuf {
     }
 }
 
+const PAIR_FILES: &[&str] = &["ffmpeg.exe", "ffprobe.exe", "README.txt", "LICENSE"];
+
+/// Remove versions replaced at least a day ago and stages of interrupted updates.
+/// Call it with the update lock and YT_LOCK held, before downloading anything.
+fn remove_unused(root: &Path) {
+    let bass: Vec<_> = BASS.iter().map(|name| format!("{name}.dll")).collect();
+    let mut families: Vec<(String, PathBuf, Vec<&str>)> = Vec::new();
+    // Another instance could still be opening the version from a marker changed lately.
+    // Without a readable marker nobody knows what is in use, so keep everything.
+    let settled = |marker: &str| unchanged_for_a_day(&root.join(marker));
+    if settled("ffmpeg.active")
+        && let Some(dir) = Pair::load(root).and_then(|pair| pair.dir(root).ok())
+    {
+        families.push(("ffmpeg-".into(), dir, PAIR_FILES.to_vec()));
+    }
+    if settled("yt-dlp.active")
+        && let Some(dir) = Downloader::load(root).and_then(|tool| tool.dir(root).ok())
+    {
+        families.push(("yt-dlp-".into(), dir, vec!["yt-dlp.exe"]));
+    }
+    for (name, file) in BASS.iter().zip(&bass) {
+        if settled(&format!("{name}.version"))
+            && let Some((_, dir)) = marked_bass(root, name)
+        {
+            families.push((format!("{name}-"), dir, vec![file]));
+        }
+    }
+    families.retain(|(_, current, _)| current.is_dir());
+
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let files = if name.strip_prefix(".tmp").is_some_and(|id| {
+            id.len() == 6 && id.bytes().all(|c| c.is_ascii_alphanumeric())
+        }) {
+            let mut files = [PAIR_FILES, &["yt-dlp.exe"]].concat();
+            files.extend(bass.iter().map(String::as_str));
+            files
+        } else if let Some((_, current, files)) = families
+            .iter()
+            .find(|(prefix, ..)| is_generation(name, prefix))
+            && !current
+                .file_name()
+                .is_some_and(|current| current.eq_ignore_ascii_case(name))
+        {
+            files.clone()
+        } else {
+            continue;
+        };
+        let dir = entry.path();
+        if unchanged_for_a_day(&dir) {
+            let _ = remove_known(&dir, &files);
+        }
+    }
+}
+
+fn unchanged_for_a_day(path: &Path) -> bool {
+    let old = |time: io::Result<std::time::SystemTime>| {
+        time.is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= DAY))
+    };
+    fs::symlink_metadata(path).is_ok_and(|m| old(m.created()) && old(m.modified()))
+}
+
+// The names made by generation_dir. BASS is named after its version, the others after a hash.
+fn is_generation(name: &str, prefix: &str) -> bool {
+    let Some(id) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    let id = match id.split_once("-repair-") {
+        Some((id, n)) if n.parse::<u16>().is_ok_and(|n| n > 0) => id,
+        Some(_) => return false,
+        None => id,
+    };
+    if BASS.contains(&prefix.trim_end_matches('-')) {
+        id.parse::<u64>().is_ok()
+    } else {
+        id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit())
+    }
+}
+
+// A directory with anything unexpected stays. The first file in use also stops it.
+fn remove_known(dir: &Path, files: &[&str]) -> io::Result<()> {
+    if !fs::symlink_metadata(dir)?.is_dir() || is_link(dir) {
+        return Err(invalid());
+    }
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let known = files.iter().position(|file| entry.file_name() == *file);
+        let (Some(known), true) = (known, entry.metadata()?.is_file()) else {
+            return Err(invalid());
+        };
+        found.push((known, entry.path()));
+    }
+    found.sort_unstable();
+    for (_, path) in found {
+        fs::remove_file(path)?;
+    }
+    fs::remove_dir(dir)
+}
+
 fn publish_verified(
     root: &Path,
     stem: &str,
@@ -234,16 +335,21 @@ fn verified_bass(path: &Path, name: &str) -> Option<(u64, File)> {
     Some((version, guard))
 }
 
-fn active_bass(root: &Path, name: &str, minimum: u64) -> Option<(PathBuf, File, u64)> {
+fn marked_bass(root: &Path, name: &str) -> Option<(u64, PathBuf)> {
     let marker = read_small(&root.join(format!("{name}.version")))?;
     let (version, generation) = match marker.split_once('+') {
         Some((version, n)) => (version.parse::<u64>().ok()?, n.parse::<u16>().ok()?),
         None => (marker.parse::<u64>().ok()?, 0),
     };
+    let dir = generation_dir(root, &format!("{name}-{version}"), generation);
+    Some((version, dir))
+}
+
+fn active_bass(root: &Path, name: &str, minimum: u64) -> Option<(PathBuf, File, u64)> {
+    let (version, dir) = marked_bass(root, name)?;
     if version <= minimum {
         return None;
     }
-    let dir = generation_dir(root, &format!("{name}-{version}"), generation);
     if is_link(&dir) || fs::read_dir(&dir).ok()?.count() != 1 {
         return None;
     }
@@ -465,13 +571,16 @@ impl Downloader {
         serde_json::from_str(&text).ok()
     }
 
-    fn open(&self, root: &Path) -> io::Result<(PathBuf, File)> {
+    fn dir(&self, root: &Path) -> io::Result<PathBuf> {
         if version(&self.tag).is_none() || self.hash.len() != 64
             || !self.hash.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err(invalid());
         }
-        let dir = generation_dir(root, &format!("yt-dlp-{}", self.hash), self.generation);
-        self.verify(&dir)
+        Ok(generation_dir(root, &format!("yt-dlp-{}", self.hash), self.generation))
+    }
+
+    fn open(&self, root: &Path) -> io::Result<(PathBuf, File)> {
+        self.verify(&self.dir(root)?)
     }
 
     fn verify(&self, dir: &Path) -> io::Result<(PathBuf, File)> {
@@ -529,6 +638,11 @@ pub(super) fn downloader() -> io::Result<(PathBuf, File)> {
 }
 
 impl Pair {
+    fn load(root: &Path) -> Option<Self> {
+        let data = unprotect_secret(&read_small(&root.join("ffmpeg.active"))?)?;
+        serde_json::from_str(&data).ok()
+    }
+
     fn dir(&self, root: &Path) -> io::Result<PathBuf> {
         if self.digest.len() != 64 || !self.digest.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err(invalid());
@@ -578,9 +692,7 @@ fn usable_pair(root: &Path, base: Version, rejected: &mut Option<String>) -> Opt
 }
 
 fn saved_pair(root: &Path, base: Version) -> Option<Active> {
-    let data = unprotect_secret(&read_small(&root.join("ffmpeg.active"))?)?;
-    let pair: Pair = serde_json::from_str(&data).ok()?;
-    pair.open(root, base).ok()
+    Pair::load(root)?.open(root, base).ok()
 }
 
 fn install_pair(root: &Path, base: Version, release: &Release, bytes: &[u8]) -> io::Result<()> {
@@ -713,6 +825,7 @@ fn run(automatic: bool, interactive: bool) -> io::Result<String> {
     let mut message = String::new();
     let mut failed = false;
     if let Ok(_guard) = YT_LOCK.try_lock() {
+        remove_unused(&root);
         match update_downloader(&client, &root) {
             Ok(true) => message.push_str("Pobrano yt-dlp. "),
             Ok(false) => (),
@@ -988,6 +1101,120 @@ mod tests {
         assert!(seen_bass(root, "bass", 4).is_none());
         atomic_write(root, "bass.source", b"5\nzepsuty\nzapis").unwrap();
         assert!(seen_bass(root, "bass", 5).is_none());
+    }
+
+    #[test]
+    fn only_recognized_old_versions_not_in_use_are_removed() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{Foundation::FILETIME, Storage::FileSystem::SetFileTime};
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let age = |name: &str| {
+            let file = OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(root.join(name))
+                .unwrap();
+            // The year 2020.
+            let time = 132_223_104_000_000_000_u64;
+            let time = FILETIME {
+                dwLowDateTime: time as u32,
+                dwHighDateTime: (time >> 32) as u32,
+            };
+            assert_ne!(
+                unsafe { SetFileTime(file.as_raw_handle(), &time, std::ptr::null(), &time) },
+                0
+            );
+        };
+        let make = |name: &str, files: &[&str]| {
+            fs::create_dir(root.join(name)).unwrap();
+            for file in files {
+                fs::write(root.join(name).join(file), b"x").unwrap();
+            }
+            age(name);
+        };
+        let hash = |c: &str| c.repeat(64);
+        let ffmpeg = |c: &str| format!("ffmpeg-{}", hash(c));
+        let yt = |c: &str| format!("yt-dlp-{}", hash(c));
+
+        let removed = [
+            ffmpeg("a"),
+            format!("{}-repair-2", ffmpeg("b")),
+            "bass-1".into(),
+            "bass-2-repair-1".into(),
+            ".tmpAb12Cd".into(),
+        ];
+        make(&removed[0], PAIR_FILES);
+        make(&removed[1], &["ffprobe.exe"]);
+        make(&removed[2], &["bass.dll"]);
+        make(&removed[3], &["bass.dll"]);
+        make(&removed[4], &["ffmpeg.exe"]);
+
+        let pinned = ffmpeg("c");
+        make(&pinned, PAIR_FILES);
+        let _pinned = locked(&root.join(&pinned).join("ffmpeg.exe"), MIB).unwrap();
+        // A library loaded by another instance.
+        let loaded = "bass-3".to_owned();
+        make(&loaded, &[]);
+        let dll = root.join(&loaded).join("bass.dll");
+        fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("x64/bass.dll"), &dll).unwrap();
+        age(&loaded);
+        let library = unsafe { Library::new(&dll).unwrap() };
+        let foreign = ffmpeg("d");
+        make(&foreign, &["ffmpeg.exe", "notatki.txt"]);
+        let current = format!("{}-repair-1", ffmpeg("a"));
+        make(&current, PAIR_FILES);
+        make("bass-2", &["bass.dll"]);
+        // No marker, so nobody knows which one is in use.
+        make(&yt("a"), &["yt-dlp.exe"]);
+        make("bassopus-1", &["bassopus.dll"]);
+        make("bass-kopia", &["bass.dll"]);
+        make("ffmpeg-moje", PAIR_FILES);
+        make(".tmp", &["ffmpeg.exe"]);
+        let fresh = ffmpeg("e");
+        fs::create_dir(root.join(&fresh)).unwrap();
+
+        let pair = Pair {
+            generation: 1,
+            tag: "9.2".into(),
+            digest: hash("a"),
+            ffmpeg: String::new(),
+            ffprobe: String::new(),
+        };
+        let marker = protect_secret(&serde_json::to_string(&pair).unwrap()).unwrap();
+        atomic_write(root, "ffmpeg.active", marker.as_bytes()).unwrap();
+        atomic_write(root, "bass.version", b"2").unwrap();
+        let names = || {
+            fs::read_dir(root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = names();
+
+        // A marker changed lately protects the whole family.
+        remove_unused(root);
+        assert_eq!(names().len(), before.len() - 1);
+        assert!(!names().contains(&removed[4]));
+
+        age("ffmpeg.active");
+        age("bass.version");
+        remove_unused(root);
+        let mut expected = before;
+        for name in &removed {
+            expected.remove(name);
+        }
+        assert_eq!(names(), expected);
+        assert_eq!(fs::read_dir(root.join(&pinned)).unwrap().count(), 4);
+        assert_eq!(fs::read_dir(root.join(&foreign)).unwrap().count(), 2);
+        assert!(dll.is_file());
+
+        drop(library);
+        remove_unused(root);
+        assert!(!root.join(&loaded).exists());
     }
 
     #[test]
