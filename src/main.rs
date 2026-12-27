@@ -22334,8 +22334,9 @@ fn walk_entries_skipping(
             let item = match item {
                 Ok(item) => item,
                 Err(error) => {
+                    // The listing repeats the same error forever, for example after a drive is unplugged.
                     skipped(&dir, &error);
-                    continue;
+                    break;
                 }
             };
             let metadata = match item.metadata() {

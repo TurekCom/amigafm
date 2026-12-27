@@ -1,4 +1,7 @@
+use std::cell::RefCell;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Prefix};
+use std::sync::atomic::AtomicUsize;
 
 use super::command_picker::{self, Entry, Mode, Target};
 use super::panel_navigation::Visit;
@@ -10,6 +13,8 @@ use windows::Win32::UI::Shell::FOLDERID_Profile;
 const SCOPE_LIMIT: usize = 8;
 const RESULT_LIMIT: usize = 2000;
 const OMISSION_LIMIT: usize = 20;
+const SSD_READERS: usize = 4;
+const FOLDER_BATCH: usize = 512;
 const HISTORY_LIMIT: usize = 30;
 const SAVED_LIMIT: usize = 50;
 
@@ -127,29 +132,41 @@ impl SearchDefinition {
     pub(super) fn scan(&self, query: &Pattern, show_hidden: bool, canceled: &AtomicBool)
         -> (Vec<PanelEntry>, SearchReport)
     {
+        self.scan_with(query, show_hidden, canceled, |root| if self.recursive && on_local_ssd(root) { SSD_READERS } else { 1 })
+    }
+
+    // Folders are read in batches, possibly by several threads, and merged in
+    // breadth-first order, so the results do not depend on the thread count.
+    fn scan_with(&self, query: &Pattern, show_hidden: bool, canceled: &AtomicBool, readers: impl Fn(&Path) -> usize)
+        -> (Vec<PanelEntry>, SearchReport)
+    {
         let mut report = SearchReport::default();
         let mut rows = Vec::new();
         let mut seen = HashSet::new();
-        for root in &self.roots {
+        'roots: for root in &self.roots {
             if canceled.load(Ordering::Relaxed) { break; }
-            let mut truncated = false;
-            let walked = walk_filesystem_entries(root, self.recursive, show_hidden, canceled,
-                |path, metadata| {
-                    if search_name_matches(query, &path) && seen.insert(path.clone()) {
-                        if rows.len() == RESULT_LIMIT {
-                            truncated = true;
-                            return false;
+            let readers = readers(root);
+            let mut pending = VecDeque::from([root.clone()]);
+            // Paths below one root are distinct, so this many more must exceed the limit.
+            let mut remaining = RESULT_LIMIT;
+            while !pending.is_empty() && !canceled.load(Ordering::Relaxed) {
+                let batch: Vec<_> = pending.drain(..pending.len().min(FOLDER_BATCH)).collect();
+                for folder in read_folders(&batch, query, self.recursive, show_hidden, canceled, readers, remaining) {
+                    remaining = remaining.saturating_sub(folder.matches);
+                    for found in folder.found {
+                        match found {
+                            Found::Skipped(path, error) => report.skip(&path, &error),
+                            Found::Match(path, metadata) => if seen.insert(path.clone()) {
+                                if rows.len() == RESULT_LIMIT {
+                                    report.truncated = true;
+                                    break 'roots;
+                                }
+                                rows.push(PanelEntry::with_metadata(path, metadata));
+                            },
                         }
-                        rows.push(PanelEntry::with_metadata(path, metadata));
                     }
-                    true
-                },
-                |path, error| report.skip(path, error),
-            );
-            if let Err(error) = walked { report.skip(root, &error); }
-            if truncated {
-                report.truncated = true;
-                break;
+                    pending.extend(folder.subfolders);
+                }
             }
         }
         if canceled.load(Ordering::Relaxed) { rows.clear(); }
@@ -171,6 +188,126 @@ impl SearchDefinition {
             });
             (rank, entry.kind != EntryKind::Directory, entry.name.to_lowercase(), entry.path.clone())
         });
+    }
+}
+
+enum Found {
+    Match(PathBuf, fs::Metadata),
+    Skipped(PathBuf, io::Error),
+}
+
+struct FolderScan {
+    found: Vec<Found>,
+    subfolders: Vec<PathBuf>,
+    matches: usize,
+}
+
+fn read_folder(folder: &Path, query: &Pattern, recursive: bool, show_hidden: bool, canceled: &AtomicBool, limit: usize)
+    -> FolderScan
+{
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    let found = RefCell::new(Vec::new());
+    let mut subfolders = Vec::new();
+    let mut matches = 0;
+    let read = walk_filesystem_entries(folder, false, show_hidden, canceled,
+        |path, metadata| {
+            if recursive && metadata.is_dir() {
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                    subfolders.push(path.clone());
+                } else {
+                    let error = io::Error::new(io::ErrorKind::Unsupported, "powiązany folder");
+                    found.borrow_mut().push(Found::Skipped(path.clone(), error));
+                }
+            }
+            if search_name_matches(query, &path) {
+                found.borrow_mut().push(Found::Match(path, metadata));
+                matches += 1;
+            }
+            // One more than the limit is enough to know that it was exceeded.
+            matches <= limit
+        },
+        |path, error| found.borrow_mut().push(Found::Skipped(path.to_owned(), io::Error::from(error.kind()))),
+    );
+    let mut found = found.into_inner();
+    if let Err(error) = read { found.push(Found::Skipped(folder.to_owned(), error)); }
+    FolderScan { found, subfolders, matches }
+}
+
+// Returns the read folders in the given order. Stops early after a cancellation
+// or once the folders read so far have more matches than the limit.
+fn read_folders(
+    folders: &[PathBuf],
+    query: &Pattern,
+    recursive: bool,
+    show_hidden: bool,
+    canceled: &AtomicBool,
+    readers: usize,
+    limit: usize,
+) -> Vec<FolderScan> {
+    let (next, matches) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let work = || {
+        let mut done = Vec::new();
+        while !canceled.load(Ordering::Relaxed) && matches.load(Ordering::Relaxed) <= limit {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(folder) = folders.get(index) else { break; };
+            let scan = read_folder(folder, query, recursive, show_hidden, canceled, limit);
+            matches.fetch_add(scan.matches, Ordering::Relaxed);
+            done.push((index, scan));
+        }
+        done
+    };
+    let mut done = thread::scope(|scope| {
+        // Starting threads for a few folders costs more than reading them.
+        let extra = if folders.len() < 8 { 0 } else { readers.saturating_sub(1) };
+        let helpers: Vec<_> = (0..extra)
+            .filter_map(|_| thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        let mut done = work();
+        for helper in helpers {
+            done.extend(helper.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        }
+        done
+    });
+    done.sort_unstable_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, scan)| scan).collect()
+}
+
+// Parallel reads help on an SSD, but can slow down a hard disk or load a server.
+fn on_local_ssd(path: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+        STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+    };
+    const DRIVE_FIXED: u32 = 3;
+    if is_network_path(path) { return false; }
+    let path = path_wide(path);
+    let mut root = vec![0u16; path.len().max(260) + 1];
+    let mut volume = [0u16; 64];
+    unsafe {
+        if GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), root.len() as u32) == 0
+            || GetDriveTypeW(root.as_ptr()) != DRIVE_FIXED
+            || GetVolumeNameForVolumeMountPointW(root.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) == 0
+        {
+            return false;
+        }
+        // Without the trailing backslash the name opens the volume, not its root folder.
+        let name = String::from_utf16_lossy(&volume);
+        let name = name.trim_end_matches('\0').trim_end_matches('\\');
+        let Ok(device) = fs::OpenOptions::new().access_mode(0).share_mode(7).open(name) else { return false; };
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceSeekPenaltyProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut answer: DEVICE_SEEK_PENALTY_DESCRIPTOR = std::mem::zeroed();
+        let mut read = 0;
+        DeviceIoControl(device.as_raw_handle() as _, IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(), size_of_val(&query) as u32,
+            (&raw mut answer).cast(), size_of_val(&answer) as u32, &mut read, null_mut()) != 0
+            && read as usize >= size_of_val(&answer)
+            && answer.IncursSeekPenalty == 0
     }
 }
 
@@ -677,6 +814,110 @@ mod tests {
         unsafe {
             DeleteObject(app.font as _);
             DeleteObject(app.background_brush as _);
+        }
+    }
+
+    // The original search loop. Parallel reading must give exactly the same answer.
+    fn scan_one_by_one(definition: &SearchDefinition, query: &Pattern, show_hidden: bool) -> (Vec<PathBuf>, SearchReport) {
+        let mut report = SearchReport::default();
+        let mut rows = Vec::new();
+        let mut seen = HashSet::new();
+        for root in &definition.roots {
+            let mut truncated = false;
+            let walked = walk_filesystem_entries(root, definition.recursive, show_hidden, &AtomicBool::new(false),
+                |path, _| {
+                    if search_name_matches(query, &path) && seen.insert(path.clone()) {
+                        if rows.len() == RESULT_LIMIT {
+                            truncated = true;
+                            return false;
+                        }
+                        rows.push(path);
+                    }
+                    true
+                },
+                |path, error| report.skip(path, error),
+            );
+            if let Err(error) = walked { report.skip(root, &error); }
+            if truncated {
+                report.truncated = true;
+                break;
+            }
+        }
+        (rows, report)
+    }
+
+    fn assert_same_search(definition: &SearchDefinition, query: &Pattern, show_hidden: bool) -> (usize, bool) {
+        let (expected, expected_report) = scan_one_by_one(definition, query, show_hidden);
+        for readers in [1, 2, 4, 9] {
+            let (rows, report) = definition.scan_with(query, show_hidden, &AtomicBool::new(false), |_| readers);
+            let paths: Vec<_> = rows.into_iter().map(|row| row.path.unwrap()).collect();
+            assert!(paths == expected, "{readers}: {} / {}", paths.len(), expected.len());
+            assert_eq!(report.skipped, expected_report.skipped);
+            assert_eq!(report.omission_count, expected_report.omission_count);
+            assert_eq!(report.truncated, expected_report.truncated);
+        }
+        (expected.len(), expected_report.truncated)
+    }
+
+    #[test]
+    fn parallel_search_matches_the_sequential_order_omissions_and_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Zakres");
+        // More folders than one batch, uneven sizes, two levels below the root.
+        for i in 0..700 {
+            let folder = root.join(format!("f{:02}", i % 30)).join(format!("g{i:03}"));
+            fs::create_dir_all(&folder).unwrap();
+            for j in 0..i % 9 { fs::write(folder.join(format!("raport {j}.txt")), b"").unwrap(); }
+        }
+        let crowded = root.join("tłok");
+        fs::create_dir(&crowded).unwrap();
+        for i in 0..RESULT_LIMIT + 5 { fs::write(crowded.join(format!("dużo {i}.txt")), b"").unwrap(); }
+        let link = root.join("f03").join("powiązany raport");
+        let linked = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&crowded)
+            .creation_flags(0x0800_0000).output().unwrap();
+        assert!(linked.status.success());
+        let mut definition = SearchDefinition {
+            pattern: String::new(),
+            roots: vec![root.join("f05"), root.join("brak"), root.clone(), crowded],
+            recursive: true,
+        };
+        let same = |definition: &SearchDefinition, pattern: &str| {
+            assert_same_search(definition, &Pattern::filename(pattern).unwrap(), true)
+        };
+        let some = same(&definition, "raport 7");
+        assert!(some.0 > 50 && !some.1);
+        assert_eq!(same(&definition, "raport"), (RESULT_LIMIT, true));
+        assert_eq!(same(&definition, "dużo"), (RESULT_LIMIT, true));
+        assert_eq!(same(&definition, "*"), (RESULT_LIMIT, true));
+        assert_eq!(same(&definition, "nie ma"), (0, false));
+        definition.recursive = false;
+        same(&definition, "*");
+        let canceled = AtomicBool::new(true);
+        assert!(definition.scan_with(&Pattern::filename("*").unwrap(), true, &canceled, |_| 4).0.is_empty());
+        fs::remove_dir(&link).unwrap();
+    }
+
+    #[test]
+    fn only_local_drives_without_seek_penalty_are_read_in_parallel() {
+        assert!(!on_local_ssd(Path::new(r"\\serwer.invalid\udział\folder")));
+        assert!(!on_local_ssd(Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\folder")));
+    }
+
+    #[test]
+    #[ignore = "reads the folders listed in AMIGAFM_SEARCH_ROOTS"]
+    fn search_real_folders() {
+        for root in std::env::split_paths(&std::env::var_os("AMIGAFM_SEARCH_ROOTS").unwrap()) {
+            let definition = SearchDefinition { pattern: "readme".into(), roots: vec![root.clone()], recursive: true };
+            let query = Pattern::filename("readme").unwrap();
+            let timed = |readers: usize| {
+                let start = Instant::now();
+                let count = definition.scan_with(&query, false, &AtomicBool::new(false), |_| readers).0.len();
+                (count, start.elapsed())
+            };
+            timed(1);
+            eprintln!("{} ssd={}: 1 {:?}, 4 {:?}, 1 {:?}, 4 {:?}", root.display(), on_local_ssd(&root),
+                timed(1), timed(4), timed(1), timed(4));
+            assert_same_search(&definition, &query, false);
         }
     }
 
