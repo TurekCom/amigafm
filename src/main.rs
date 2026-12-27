@@ -9392,8 +9392,8 @@ impl AppState {
                 format!("Plik: {}", checksum_file.display()),
             ],
             Some(&self.nvda),
-            move |_| {
-                let report = verify_sha256_file(&worker_file)?;
+            move |cancel| {
+                let report = verify_sha256_file(&worker_file, cancel)?;
                 if let Ok(mut slot) = worker_report.lock() {
                     *slot = Some(report);
                 }
@@ -20416,22 +20416,35 @@ fn resolve_checksum_file_for_target(target: &Path) -> Result<PathBuf, String> {
     }
 }
 
-fn collect_checksum_files(path: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+fn collect_checksum_files(path: &Path, out: &mut Vec<PathBuf>, cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     let metadata = fs::metadata(path)?;
     if metadata.is_file() {
         out.push(path.to_path_buf());
     } else if metadata.is_dir() {
         for child in fs::read_dir(path)? {
-            collect_checksum_files(&child?.path(), out)?;
+            collect_checksum_files(&child?.path(), out, cancel)?;
         }
     }
     Ok(())
 }
 
-fn compute_sha256(path: &Path) -> io::Result<String> {
+fn compute_sha256(path: &Path, buffer: &mut [u8], cancel: &AtomicBool) -> io::Result<String> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    io::copy(&mut fs::File::open(path)?, &mut hash)?;
+    let mut file = fs::File::open(path)?;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let read = file.read(buffer)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
     Ok(format!("{:x}", hash.finalize()))
 }
 
@@ -20453,7 +20466,7 @@ fn create_sha256_file(
 ) -> io::Result<()> {
     let mut files = Vec::new();
     for target in targets {
-        collect_checksum_files(target, &mut files)?;
+        collect_checksum_files(target, &mut files, cancel)?;
     }
     if files.is_empty() {
         return Err(io::Error::other("brak plików do policzenia sumy"));
@@ -20463,11 +20476,9 @@ fn create_sha256_file(
     }
     let base = output.parent().unwrap_or_else(|| Path::new("."));
     let mut contents = String::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
     for file in files {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        let hash = compute_sha256(&file)?;
+        let hash = compute_sha256(&file, &mut buffer, cancel)?;
         let name = file
             .strip_prefix(base)
             .unwrap_or(file.as_path())
@@ -20486,7 +20497,7 @@ fn create_sha256_file(
     })
 }
 
-fn verify_sha256_file(checksum_file: &Path) -> io::Result<ChecksumVerifyReport> {
+fn verify_sha256_file(checksum_file: &Path, cancel: &AtomicBool) -> io::Result<ChecksumVerifyReport> {
     let contents = fs::read_to_string(checksum_file).map_err(|error| {
         io::Error::other(format!(
             "Nie można odczytać pliku sumy kontrolnej {}: {error}",
@@ -20498,7 +20509,11 @@ fn verify_sha256_file(checksum_file: &Path) -> io::Result<ChecksumVerifyReport> 
     let mut failed = Vec::new();
     let mut missing = Vec::new();
     let mut unreadable = Vec::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
     for line in contents.lines() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -20514,8 +20529,9 @@ fn verify_sha256_file(checksum_file: &Path) -> io::Result<ChecksumVerifyReport> 
             missing.push(name.to_string());
             continue;
         }
-        let actual = match compute_sha256(&path) {
+        let actual = match compute_sha256(&path, &mut buffer, cancel) {
             Ok(hash) => hash,
+            Err(error) if is_canceled_io_error(&error) => return Err(error),
             Err(error) => {
                 unreadable.push(format!("{name}: {error}"));
                 continue;
@@ -24410,15 +24426,36 @@ mod tests {
         assert!(create_sha256_file(&targets, &current, existing(), &cancel).is_err());
         assert_eq!(fs::read(&current).unwrap(), b"previous contents");
         create_sha256_file(&targets, &alternative, None, &cancel).unwrap();
-        verify_sha256_file(&alternative).unwrap();
+        verify_sha256_file(&alternative, &cancel).unwrap();
 
         let previous = existing();
         fs::write(&current, b"a different version created while the prompt was open").unwrap();
         assert!(create_sha256_file(&[first.clone()], &current, previous, &cancel).is_err());
         assert_eq!(fs::read(&current).unwrap(), b"a different version created while the prompt was open");
         create_sha256_file(&[first], &current, existing(), &cancel).unwrap();
-        verify_sha256_file(&current).unwrap();
+        verify_sha256_file(&current, &cancel).unwrap();
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 3);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn canceled_checksum_work_stops_inside_a_file_and_is_not_reported_as_correct() {
+        let directory = unique_temp_file_path("AmigaFmTests", "checksum-cancel").unwrap();
+        fs::create_dir(&directory).unwrap();
+        let file = directory.join("Nagranie.bin");
+        let sums = directory.join("Nagranie.bin.sha256");
+        fs::write(&file, b"sample").unwrap();
+        create_sha256_file(&[file.clone()], &sums, None, &AtomicBool::new(false)).unwrap();
+
+        let canceled = AtomicBool::new(true);
+        let interrupted = |result: io::Result<()>| assert!(is_canceled_io_error(&result.unwrap_err()));
+        interrupted(compute_sha256(&file, &mut [0; 4], &canceled).map(|_| ()));
+        interrupted(verify_sha256_file(&sums, &canceled).map(|_| ()));
+        interrupted(collect_checksum_files(&directory, &mut Vec::new(), &canceled));
+        assert_eq!(
+            compute_sha256(&file, &mut [0; 4], &AtomicBool::new(false)).unwrap(),
+            "af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf",
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 
