@@ -4,7 +4,12 @@ use super::{
     AppState, Library, admin_launch, application_update, audio_conversion, exe_details, protect_secret,
     unprotect_secret,
 };
-use reqwest::{blocking::Client, redirect::Policy};
+use reqwest::{
+    StatusCode,
+    blocking::Client,
+    header::{HeaderValue, IF_MODIFIED_SINCE, LAST_MODIFIED},
+    redirect::Policy,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -146,7 +151,23 @@ fn client() -> io::Result<Client> {
 }
 
 fn download(client: &Client, url: &str, limit: u64) -> io::Result<Vec<u8>> {
+    download_newer(client, url, limit, None)?
+        .map(|(bytes, _)| bytes)
+        .ok_or_else(invalid)
+}
+
+/// None when the file has not changed since the given date.
+fn download_newer(
+    client: &Client,
+    url: &str,
+    limit: u64,
+    since: Option<HeaderValue>,
+) -> io::Result<Option<(Vec<u8>, Option<HeaderValue>)>> {
     let mut request = client.get(url);
+    let conditional = since.is_some();
+    if let Some(date) = since {
+        request = request.header(IF_MODIFIED_SINCE, date);
+    }
     if limit <= 8 * MIB {
         request = request.timeout(Duration::from_secs(18));
     }
@@ -154,15 +175,19 @@ fn download(client: &Client, url: &str, limit: u64) -> io::Result<Vec<u8>> {
         .send()
         .and_then(|r| r.error_for_status())
         .map_err(io::Error::other)?;
+    if conditional && response.status() == StatusCode::NOT_MODIFIED {
+        return Ok(None);
+    }
     if response.content_length().is_some_and(|n| n > limit) {
         return Err(invalid());
     }
+    let modified = response.headers().get(LAST_MODIFIED).cloned();
     let mut bytes = Vec::new();
     response.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.is_empty() || bytes.len() as u64 > limit {
         return Err(invalid());
     }
-    Ok(bytes)
+    Ok(Some((bytes, modified)))
 }
 
 type Archive<'a> = zip::ZipArchive<Cursor<&'a [u8]>>;
@@ -283,12 +308,44 @@ fn update_bass(client: &Client, root: &Path, installed: &Path, name: &str) -> io
         return Ok(false);
     }
     let (base, _) = verified_bass(&path, name).ok_or_else(invalid)?;
-    let bytes = download(
+    let Some((bytes, modified)) = download_newer(
         client,
         &format!("https://www.un4seen.com/files/{name}24.zip"),
         8 * MIB,
-    )?;
-    install_bass(root, name, base, &bytes)
+        seen_bass(root, name, base),
+    )?
+    else {
+        return Ok(false);
+    };
+    let updated = install_bass(root, name, base, &bytes)?;
+    if let Some(modified) = modified.as_ref().and_then(|date| date.to_str().ok()) {
+        let _ = remember_bass(root, name, base, modified);
+    }
+    Ok(updated)
+}
+
+fn usable_bass(root: &Path, name: &str, base: u64) -> u64 {
+    active_bass(root, name, base).map_or(base, |(_, _, version)| version)
+}
+
+// The date of the last checked archive, with the version that was at least as new.
+fn remember_bass(root: &Path, name: &str, base: u64, modified: &str) -> io::Result<()> {
+    let version = usable_bass(root, name, base);
+    atomic_write(
+        root,
+        &format!("{name}.source"),
+        format!("{version}\n{modified}").as_bytes(),
+    )
+}
+
+// A damaged copy or an older program needs the archive again, even an unchanged one.
+fn seen_bass(root: &Path, name: &str, base: u64) -> Option<HeaderValue> {
+    let source = read_small(&root.join(format!("{name}.source")))?;
+    let (version, modified) = source.split_once('\n')?;
+    if version.parse::<u64>().ok()? > usable_bass(root, name, base) {
+        return None;
+    }
+    HeaderValue::from_str(modified).ok()
 }
 
 #[derive(Deserialize)]
@@ -889,6 +946,48 @@ mod tests {
         fs::rename(&dir, pair.dir(root).unwrap()).unwrap();
         save(&pair);
         assert!(usable_pair(root, (9, 1, 0), &mut rejected).is_some());
+    }
+
+    #[test]
+    fn unchanged_archive_is_not_downloaded_again() {
+        const DATE: &str = "Fri, 16 Jan 2026 16:23:10 GMT";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/bass24.zip", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                let request = String::from_utf8(request).unwrap().to_lowercase();
+                let known = format!("if-modified-since: {}\r\n", DATE.to_lowercase());
+                let answer = if request.contains(&known) {
+                    "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".to_owned()
+                } else {
+                    format!("HTTP/1.1 200 OK\r\nLast-Modified: {DATE}\r\nContent-Length: 3\r\nConnection: close\r\n\r\nzip")
+                };
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let client = Client::builder().no_proxy().build().unwrap();
+        assert!(seen_bass(root, "bass", 5).is_none());
+        let (bytes, modified) = download_newer(&client, &url, MIB, None).unwrap().unwrap();
+        assert_eq!(bytes, b"zip");
+        remember_bass(root, "bass", 5, modified.unwrap().to_str().unwrap()).unwrap();
+        let since = seen_bass(root, "bass", 5);
+        assert!(since.is_some());
+        assert!(download_newer(&client, &url, MIB, since).unwrap().is_none());
+        server.join().unwrap();
+
+        // The usable copy is older than the one compared with the archive.
+        assert!(seen_bass(root, "bass", 4).is_none());
+        atomic_write(root, "bass.source", b"5\nzepsuty\nzapis").unwrap();
+        assert!(seen_bass(root, "bass", 5).is_none());
     }
 
     #[test]
