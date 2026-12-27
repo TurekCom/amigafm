@@ -495,6 +495,7 @@ pub(super) struct FtpFixture {
     resource: NetworkResource,
     pub(super) files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     commands: Arc<Mutex<Vec<String>>>,
+    connections: Arc<Mutex<Vec<TcpStream>>>,
 }
 
 impl FtpFixture {
@@ -503,11 +504,15 @@ impl FtpFixture {
         let host = server.local_addr().unwrap().to_string();
         let files = Arc::new(Mutex::new(HashMap::new()));
         let commands = Arc::new(Mutex::new(Vec::new()));
+        let connections = Arc::new(Mutex::new(Vec::new()));
         let state = (files.clone(), commands.clone());
+        let opened = connections.clone();
         thread::spawn(move || {
             for connection in server.incoming() {
                 let (files, commands) = state.clone();
-                thread::spawn(move || Self::serve(connection.unwrap(), supports_size, &files, &commands));
+                let connection = connection.unwrap();
+                opened.lock().unwrap().push(connection.try_clone().unwrap());
+                thread::spawn(move || Self::serve(connection, supports_size, &files, &commands));
             }
         });
         let resource = NetworkResource {
@@ -516,7 +521,7 @@ impl FtpFixture {
             anonymous: true,
             ..Default::default()
         };
-        Self { resource, files, commands }
+        Self { resource, files, commands, connections }
     }
 
     fn serve(
@@ -576,7 +581,15 @@ impl FtpFixture {
                 "QUIT" => "221 bye".into(),
                 _ => "502 unsupported".into(),
             };
-            control.write_all(format!("{reply}\r\n").as_bytes()).unwrap();
+            if control.write_all(format!("{reply}\r\n").as_bytes()).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn drop_connections(&self) {
+        for connection in self.connections.lock().unwrap().drain(..) {
+            connection.shutdown(std::net::Shutdown::Both).unwrap();
         }
     }
 
@@ -613,10 +626,55 @@ fn ftp_move_source_reads_each_folder_listing_once() {
         server.files.lock().unwrap().insert(name.into(), name.into());
     }
     let location = server.location();
-    let source = transfer_io::RemoteMoveSource::capture(&location, Path::new("/")).unwrap();
+    let source = transfer_io::RemoteMoveSource::capture(&location, Path::new("/"), &mut Default::default()).unwrap();
     assert_eq!(server.count("LIST"), 1);
     server.files.lock().unwrap().insert("c".into(), b"longer".to_vec());
-    assert!(source != transfer_io::RemoteMoveSource::capture(&location, Path::new("/")).unwrap());
+    assert!(source != transfer_io::RemoteMoveSource::capture(&location, Path::new("/"), &mut Default::default()).unwrap());
+}
+
+#[test]
+fn transfer_reuses_the_connection_and_replaces_a_dropped_one() {
+    let server = FtpFixture::new(true);
+    let location = server.location();
+    let folder = unique_temp_file_path("AmigaFmTests", "reused-connection").unwrap();
+    fs::create_dir(&folder).unwrap();
+    let (mut progress, summary) = network_transfer_progress(None, 5);
+    let upload = |name: &str, progress: &mut ProgressReporter| {
+        let local = folder.join(name);
+        fs::write(&local, b"12345").unwrap();
+        unsafe {
+            copy_local_to_remote_with_sftp_fallback(
+                &location, None, &local, &remote_child_path(Path::new("/"), name), summary, progress,
+            )
+        }
+    };
+    for name in ["a", "b", "c"] {
+        assert!(upload(name, &mut progress).unwrap() == OperationResult::Done);
+    }
+    let received = folder.join("odebrany");
+    let copied = unsafe {
+        copy_remote_to_local_with_sftp_fallback(
+            &location, None, Path::new("/a"), &received, summary, &mut progress,
+        )
+    };
+    assert!(copied.unwrap() == OperationResult::Done);
+    assert_eq!(fs::read(&received).unwrap(), b"12345");
+    assert_eq!(server.count("USER"), 1);
+
+    server.drop_connections();
+    assert!(upload("d", &mut progress).unwrap() == OperationResult::Done);
+    assert_eq!(server.count("USER"), 2);
+
+    progress.cancel_flag.store(true, Ordering::Relaxed);
+    assert!(upload("e", &mut progress).unwrap() == OperationResult::Canceled);
+    progress.cancel_flag.store(false, Ordering::Relaxed);
+    assert!(upload("e", &mut progress).unwrap() == OperationResult::Done);
+    assert_eq!(server.count("USER"), 3);
+
+    progress.finish("", String::new(), WorkerOutcome::Success);
+    assert_eq!(server.count("QUIT"), 2);
+    assert_eq!(server.files.lock().unwrap().len(), 5);
+    fs::remove_dir_all(folder).unwrap();
 }
 
 fn round_trip_to_loopback(protocol: NetworkProtocol) {
@@ -1125,10 +1183,10 @@ fn loopback_remote_move_source_records_nested_changes() {
         client.create_file(&child, &metadata, Box::new(io::Cursor::new(data))).unwrap();
     };
     write(&mut client, b"pierwotne dane");
-    let before = transfer_io::RemoteMoveSource::capture(&location, &source).unwrap();
-    assert!(transfer_io::RemoteMoveSource::capture(&location, &source).unwrap() == before);
+    let before = transfer_io::RemoteMoveSource::capture(&location, &source, &mut Default::default()).unwrap();
+    assert!(transfer_io::RemoteMoveSource::capture(&location, &source, &mut Default::default()).unwrap() == before);
     write(&mut client, b"zmieniona i dluzsza zawartosc");
-    assert!(transfer_io::RemoteMoveSource::capture(&location, &source).unwrap() != before);
+    assert!(transfer_io::RemoteMoveSource::capture(&location, &source, &mut Default::default()).unwrap() != before);
     client.remove_file(&child).unwrap();
     client.remove_dir(&source).unwrap();
     client.disconnect();

@@ -64,6 +64,7 @@ mod progress_io;
 mod ntfs_streams;
 mod preferences;
 mod recent_files;
+mod remote_connections;
 mod remote_edit;
 mod indexed_recent;
 mod image_conversion;
@@ -3361,6 +3362,7 @@ struct ProgressReporter {
     transfer_roots: cloud_folders::Snapshot,
     partial_move_destination: Option<PathBuf>,
     replacement_requires_bin: bool,
+    connections: remote_connections::RemoteConnections,
     conflict_response_receiver: Receiver<ConflictChoice>,
 }
 
@@ -7321,7 +7323,12 @@ impl AppState {
                                     Some(target),
                                     Some(&destination),
                                 );
-                                Some(transfer_io::MoveSourceSnapshot::capture(verification_remote, target)?)
+                                Some(match verification_remote {
+                                    Some(remote) => transfer_io::MoveSourceSnapshot::capture_remote(
+                                        remote, target, &mut progress.connections,
+                                    )?,
+                                    None => transfer_io::MoveSourceSnapshot::capture(None, target)?,
+                                })
                             } else {
                                 None
                             };
@@ -15482,6 +15489,7 @@ impl ProgressReporter {
             transfer_roots: cloud_folders::Snapshot::default(),
             partial_move_destination: None,
             replacement_requires_bin: false,
+            connections: remote_connections::RemoteConnections::default(),
             conflict_response_receiver,
         }
     }
@@ -15598,6 +15606,8 @@ impl ProgressReporter {
     }
 
     fn finish(&mut self, status: &str, mut speech: String, outcome: WorkerOutcome) {
+        // The panel reads the server again as soon as the transfer ends.
+        self.connections.close();
         let mut measured = self.measurements();
         if self.report_saved_counts {
             measured.transferred = measured.saved;
@@ -23117,10 +23127,10 @@ unsafe fn copy_local_to_remote_with_sftp_fallback(
         return sftp_sudo_transfer::copy_local_to_remote(remote, source, destination, progress);
     }
 
-    let mut client = connect_remote_client(&remote.resource)?;
+    let mut client = progress.connections.take(&remote.resource)?;
     let result =
         copy_local_to_remote_with_client(&mut client, source, destination, summary, progress);
-    client.disconnect();
+    progress.connections.give_back(&remote.resource, client, remote_connections::item_finished(&result));
     match result {
         Err(error) if is_sftp_retry_error(&error) => {
             if let Some(fallback) = fallback {
@@ -23150,10 +23160,10 @@ unsafe fn copy_remote_to_local_with_sftp_fallback(
         return copy_remote_to_local_via_sudo(remote, source, destination, summary, progress);
     }
 
-    let mut client = connect_remote_client(&remote.resource)?;
+    let mut client = progress.connections.take(&remote.resource)?;
     let result =
         copy_remote_to_local_with_client(&mut client, source, destination, summary, progress);
-    client.disconnect();
+    progress.connections.give_back(&remote.resource, client, remote_connections::item_finished(&result));
     match result {
         Err(error) if is_sftp_retry_error(&error) => {
             if let Some(fallback) = fallback {
@@ -23184,7 +23194,7 @@ unsafe fn move_remote_with_sftp_fallback(
         return sftp_sudo_transfer::move_on_server(remote, source, destination, summary, progress);
     }
 
-    let mut client = connect_remote_client(&remote.resource)?;
+    let mut client = progress.connections.take(&remote.resource)?;
     let result = (|| {
         let webdav_file = remote.resource.protocol == NetworkProtocol::WebDav
             && summary.files == 1 && summary.directories == 0 && !client.exists(destination)?;
@@ -23205,7 +23215,7 @@ unsafe fn move_remote_with_sftp_fallback(
             move_remote_with_client(&mut client, source, destination, summary, progress)
         }
     })();
-    client.disconnect();
+    progress.connections.give_back(&remote.resource, client, remote_connections::item_finished(&result));
     match result {
         Err(error) if is_sftp_retry_error(&error) => {
             if let Some(fallback) = fallback {
@@ -23267,9 +23277,9 @@ fn finish_remote_move_from_copy(
 ) -> io::Result<()> {
     progress.update("Sprawdzanie źródła przed usunięciem.", Some(source), Some(destination));
     let result = (|| {
-        let mut client = connect_remote_client(&remote.resource)?;
+        let mut client = progress.connections.take(&remote.resource)?;
         let result = before.remove_remote_after_copy(&mut client, source, progress);
-        client.disconnect();
+        progress.connections.give_back(&remote.resource, client, result.is_ok());
         result
     })();
     result.map_err(|error| incomplete_remote_move(destination, progress, error))
@@ -23322,8 +23332,8 @@ unsafe fn copy_remote_to_remote_with_sftp_fallback(
         });
     }
 
-    let mut source_client = connect_remote_client(&source_remote.resource)?;
-    let mut destination_client = connect_remote_client(&destination_remote.resource)?;
+    let mut source_client = progress.connections.take(&source_remote.resource)?;
+    let mut destination_client = progress.connections.take(&destination_remote.resource)?;
     let result = copy_remote_to_remote_with_clients(
         &mut source_client,
         &mut destination_client,
@@ -23332,8 +23342,9 @@ unsafe fn copy_remote_to_remote_with_sftp_fallback(
         summary,
         progress,
     );
-    destination_client.disconnect();
-    source_client.disconnect();
+    let finished = remote_connections::item_finished(&result);
+    progress.connections.give_back(&destination_remote.resource, destination_client, finished);
+    progress.connections.give_back(&source_remote.resource, source_client, finished);
     match result {
         Err(error)
             if is_sftp_retry_error(&error)

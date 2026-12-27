@@ -11,6 +11,7 @@ use std::os::windows::{
     fs::OpenOptionsExt,
     io::AsRawHandle,
 };
+use super::remote_connections::RemoteConnections;
 use std::{borrow::Cow, collections::BTreeMap, ffi::OsString, mem::size_of};
 use windows_sys::Win32::Storage::FileSystem::{
     CopyFileExW,
@@ -1254,24 +1255,32 @@ pub(super) struct MoveSourceSnapshot(MoveSourceState);
 impl MoveSourceSnapshot {
     pub(super) fn capture(remote: Option<&RemoteLocation>, path: &Path) -> io::Result<Self> {
         if let Some(remote) = remote {
-            let source = if remote.uses_sftp_sudo() {
-                sftp_sudo_transfer::capture_source_tree(remote, path).map(MoveSourceState::Sudo)
-            } else {
-                RemoteMoveSource::capture(remote, path).map(MoveSourceState::Remote)
-            };
-            let source = source.map_err(|error| {
-                if remote.resource.protocol == NetworkProtocol::Sftp {
-                    io::Error::new(error.kind(), format!("źródło SFTP: {error}"))
-                } else {
-                    error
-                }
-            })?;
-            Ok(Self(source))
+            Self::capture_remote(remote, path, &mut RemoteConnections::default())
         } else {
             let mut entries = HashMap::new();
             read_local_move_source(path, Path::new(""), &mut entries)?;
             Ok(Self(MoveSourceState::Local(entries)))
         }
+    }
+
+    pub(super) fn capture_remote(
+        remote: &RemoteLocation,
+        path: &Path,
+        connections: &mut RemoteConnections,
+    ) -> io::Result<Self> {
+        let source = if remote.uses_sftp_sudo() {
+            sftp_sudo_transfer::capture_source_tree(remote, path).map(MoveSourceState::Sudo)
+        } else {
+            RemoteMoveSource::capture(remote, path, connections).map(MoveSourceState::Remote)
+        };
+        let source = source.map_err(|error| {
+            if remote.resource.protocol == NetworkProtocol::Sftp {
+                io::Error::new(error.kind(), format!("źródło SFTP: {error}"))
+            } else {
+                error
+            }
+        })?;
+        Ok(Self(source))
     }
 
     pub(super) fn sudo_tree(&self) -> Option<&sftp_sudo_transfer::SourceTree> {
@@ -1375,10 +1384,14 @@ fn read_local_move_source(
 }
 
 impl RemoteMoveSource {
-    pub(super) fn capture(remote: &RemoteLocation, path: &Path) -> io::Result<Self> {
-        let mut client = connect_remote_client(&remote.resource)?;
+    pub(super) fn capture(
+        remote: &RemoteLocation,
+        path: &Path,
+        connections: &mut RemoteConnections,
+    ) -> io::Result<Self> {
+        let mut client = connections.take(&remote.resource)?;
         let result = Self::read(&mut client, path);
-        client.disconnect();
+        connections.give_back(&remote.resource, client, result.is_ok());
         result
     }
 
