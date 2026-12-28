@@ -100,28 +100,24 @@ fn in_one_tree(source: &Path, destination: &Path) -> bool {
 }
 
 pub(crate) fn details(source: Option<&Path>, destination: &Path) -> Vec<String> {
-    let mut fields = Vec::new();
-    for (title, file) in [
-        ("Źródło", source),
-        ("W folderze docelowym", Some(destination)),
-    ] {
-        let Some(info) = file.and_then(|path| fs::symlink_metadata(path).ok()) else {
-            continue;
-        };
-        let size = if info.is_dir() {
-            "folder".to_owned()
-        } else {
-            format_bytes(info.len()).replace('.', ",")
-        };
-        let date = info
-            .modified()
-            .ok()
-            .and_then(format_system_time_label)
-            .map(|s| format!(", {s}"))
-            .unwrap_or_default();
-        fields.push(format!("{title}, {size}{date}"));
-    }
-    fields
+    source.and_then(|path| local_version("Źródło", path)).into_iter()
+        .chain(local_version("W folderze docelowym", destination)).collect()
+}
+
+pub(crate) fn local_version(title: &str, path: &Path) -> Option<String> {
+    let info = fs::symlink_metadata(path).ok()?;
+    let date = info.modified().ok().and_then(format_system_time_label);
+    Some(version(title, info.is_dir(), info.len(), date))
+}
+
+pub(crate) fn version(title: &str, is_folder: bool, size: u64, date: Option<String>) -> String {
+    let size = if is_folder {
+        "folder".to_owned()
+    } else {
+        format_bytes(size).replace('.', ",")
+    };
+    let date = date.map(|date| format!(", {date}")).unwrap_or_default();
+    format!("{title}, {size}{date}")
 }
 
 fn changed() -> io::Error {
@@ -513,6 +509,7 @@ fn move_checked(
                 Ok(())
             }
             ConflictChoice::Replace => replace(source, destination, &incoming, &old, progress),
+            ConflictChoice::Merge => Err(transfer_merge::unexpected_conflict_choice()),
         }
     } else {
         retry_busy(&cancel, || {

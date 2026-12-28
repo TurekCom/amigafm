@@ -23,6 +23,7 @@ mod document_conversion;
 mod deferred_files;
 mod document_preview;
 mod document_window;
+mod elevated_transfer;
 mod error_text;
 mod exe_details;
 mod favorites;
@@ -31,6 +32,7 @@ mod file_creation;
 mod file_details;
 mod detail_order;
 mod file_results;
+mod failed_items;
 mod file_undo;
 mod legacy_word_preview;
 mod media_window;
@@ -71,6 +73,8 @@ mod recent_files;
 mod remote_connections;
 mod remote_edit;
 mod indexed_recent;
+mod free_space;
+mod ftp_lookup;
 mod image_conversion;
 mod search_pattern;
 mod recycle_bin;
@@ -81,6 +85,7 @@ mod smb_login;
 mod temp_cleanup;
 mod transfer_destinations;
 mod transfer_io;
+mod transfer_merge;
 mod transfer_preparation;
 mod windows_actions;
 mod worker_process;
@@ -341,6 +346,7 @@ const ID_DIALOG_REPLACE: i32 = 3007;
 const ID_DIALOG_SKIP: i32 = 3008;
 const ID_DIALOG_KEEP_BOTH: i32 = 3085;
 const ID_DIALOG_CONFLICT_ALL: i32 = 3698;
+const ID_DIALOG_MERGE: i32 = 3699;
 const ID_DIALOG_SEARCH_LOCAL: i32 = 3009;
 const ID_DIALOG_SEARCH_RECURSIVE: i32 = 3010;
 const ID_DIALOG_SEARCH_SCOPE: i32 = 3086;
@@ -1616,7 +1622,11 @@ impl RemoteClient {
                 .find(|entry| entry.path().file_name() == Some(name))
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound));
         }
-        self.stat(path)
+        match self.stat(path) {
+            Err(error) if is_not_found_error(&error) && let Self::Ftp(client) = self =>
+                ftp_lookup::hidden_entry(client, path)?.ok_or(error),
+            result => result,
+        }
     }
 
     fn stat_for_copy(&mut self, path: &Path) -> io::Result<RemoteFile> {
@@ -1630,7 +1640,8 @@ impl RemoteClient {
 
     fn exists(&mut self, path: &Path) -> io::Result<bool> {
         match self {
-            Self::Ftp(client) => client.exists(path).map_err(remote_error_to_io),
+            Self::Ftp(client) => Ok(client.exists(path).map_err(remote_error_to_io)?
+                || ftp_lookup::hidden_entry(client, path)?.is_some()),
             Self::Sftp(client) => client.exists(path).map_err(remote_error_to_io),
             Self::WebDav(client, _) => client.exists(&encoded_webdav_path(path)).map_err(remote_error_to_io),
             Self::Http(client) => client.exists(path),
@@ -3205,7 +3216,6 @@ struct ProgressDialogState {
     cancel_flag: Arc<AtomicBool>,
     receiver: Receiver<ProgressEvent>,
     conflict_response_sender: Sender<ConflictChoice>,
-    conflict_policy: Option<ConflictPolicy>,
     shared_outcome: Arc<Mutex<WorkerOutcome>>,
     info_hwnd: HWND,
     action_hwnd: HWND,
@@ -3396,6 +3406,11 @@ struct ProgressReporter {
     local_transfer_source: Option<PathBuf>,
     transfer_roots: cloud_folders::Snapshot,
     partial_move_destination: Option<PathBuf>,
+    failed: Option<PathBuf>,
+    problems: Vec<String>,
+    conflict_answers: transfer_merge::SharedAnswers,
+    preset_conflict: Option<(PathBuf, ConflictChoice)>,
+    undo_unavailable: bool,
     replacement_requires_bin: bool,
     connections: remote_connections::RemoteConnections,
     conflict_response_receiver: Receiver<ConflictChoice>,
@@ -3412,6 +3427,7 @@ enum ProgressEvent {
         destination: PathBuf,
         can_keep_both: bool,
         backup: ConflictBackup,
+        answers: transfer_merge::SharedAnswers,
     },
     Finished {
         lines: Vec<String>,
@@ -3420,9 +3436,17 @@ enum ProgressEvent {
     },
 }
 
+/// What the window promises about the existing item. An answer "Replace all" covers only
+/// later conflicts with at least as good a backup.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ConflictBackup {
-    None,
+    /// A folder on both sides. It can be joined, never replaced.
+    Merge,
+    /// A folder is in the way and can be neither joined nor replaced.
+    Folder,
+    Server,
+    /// Without the Recycle Bin: other volumes, shares, downloads and administrator rights.
+    Permanent,
     Cloud,
     Recycled,
     Undoable,
@@ -3431,7 +3455,10 @@ enum ConflictBackup {
 impl ConflictBackup {
     fn description(self) -> Option<&'static str> {
         match self {
-            Self::None => None,
+            Self::Merge => Some("Połączenie zachowa pozycje, które są tylko w folderze docelowym. O zajęte nazwy plików w środku program zapyta."),
+            Self::Folder => Some("Tego folderu nie można zastąpić, bo zniknęłaby jego zawartość."),
+            Self::Server => Some("Po wybraniu Zastąp poprzednia wersja zostanie trwale usunięta z serwera. Nie będzie można jej przywrócić."),
+            Self::Permanent => Some("Po wybraniu Zastąp poprzednia wersja zostanie trwale usunięta, bez Kosza Windows. Ctrl+Z jej nie przywróci."),
             Self::Cloud => Some("Po zastąpieniu pliku Amiga spróbuje przenieść poprzednią wersję do Kosza. Jeśli się nie uda, zachowa ją obok pod inną nazwą."),
             Self::Recycled => Some("Po wybraniu Zastąp poprzednia wersja trafi do Kosza Windows."),
             Self::Undoable => Some("Po wybraniu Zastąp poprzednia wersja trafi do Kosza Windows. Ctrl+Z może ją przywrócić."),
@@ -3451,6 +3478,14 @@ struct PermanentDeletion {
     removed: HashSet<PathBuf>,
     changed: bool,
     uncertain: bool,
+    #[serde(skip)]
+    failed: Option<PathBuf>,
+    /// Items left out because another program uses them, with the reason.
+    #[serde(skip)]
+    busy: Vec<(PathBuf, String)>,
+    /// The message contains names of files, so it cannot tell why the deletion stopped.
+    #[serde(skip)]
+    access_refused: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3466,8 +3501,7 @@ enum ElevatedLocalOperation {
         targets: Vec<PathBuf>,
     },
     CopyMove {
-        sources: Vec<PathBuf>,
-        destination_dir: PathBuf,
+        items: Vec<elevated_transfer::Item>,
         move_mode: bool,
     },
 }
@@ -3479,6 +3513,8 @@ struct ElevatedLocalRequestFile {
     error: Option<String>,
     #[serde(default)]
     deletion: PermanentDeletion,
+    #[serde(default)]
+    transferred: Vec<(PathBuf, PathBuf)>,
 }
 
 impl MediaPreviewSource {
@@ -7287,6 +7323,12 @@ impl AppState {
             }
         }
 
+        if destination_remote.is_none()
+            && !self.confirm_free_space(&target_summaries, &operation_directory, move_mode && source_remote.is_none())
+        {
+            return HashSet::new();
+        }
+
         let move_on_same_server = move_mode
             && source_remote
                 .as_ref()
@@ -7301,7 +7343,12 @@ impl AppState {
         let undo_records = Arc::new(Mutex::new(Vec::new()));
         let local_moves = Arc::new(Mutex::new(Vec::new()));
         let partial_destination = Arc::new(Mutex::new(None::<PathBuf>));
+        let failed_items = Arc::new(Mutex::new(Vec::<(PathBuf, String)>::new()));
+        let merges = Arc::new(Mutex::new(transfer_merge::MergeState::default()));
+        let conflict_answers = transfer_merge::SharedAnswers::default();
         let failed_reversible_replacement = Arc::new(AtomicBool::new(false));
+        // The message contains names of files, so it cannot tell why the operation stopped.
+        let access_refused = Arc::new(AtomicBool::new(false));
         let initial_lines = vec![
             "Sprawdzam foldery źródłowe i docelowe.".to_owned(),
             format!("Do {}: {}", if move_mode { "przeniesienia" } else { "skopiowania" }, counts_description(counts)),
@@ -7320,7 +7367,12 @@ impl AppState {
             let progress_undo = undo_records.clone();
             let progress_local_moves = local_moves.clone();
             let progress_partial_destination = partial_destination.clone();
+            let progress_failed_items = failed_items.clone();
+            let progress_merges = merges.clone();
+            let progress_answers = conflict_answers.clone();
             let progress_failed_replacement = failed_reversible_replacement.clone();
+            let progress_access_refused = access_refused.clone();
+            access_refused.store(false, Ordering::Relaxed);
             let assigned = self.settings.assigned_cloud_folders.clone();
             let outcome = match run_progress_dialog(
                 self.hwnd,
@@ -7346,6 +7398,9 @@ impl AppState {
                         conflict_receiver,
                     );
                     progress.report_saved_counts = true;
+                    progress_failed_items.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+                    progress.problems = progress_merges.lock().unwrap_or_else(std::sync::PoisonError::into_inner).restart();
+                    progress.conflict_answers = progress_answers;
                     // Request real cloud attributes on this worker only. This
                     // also keeps the origin, conflict and final snapshot consistent.
                     let _cloud_metadata = transfer_io::cloud_move::visible_metadata();
@@ -7359,7 +7414,8 @@ impl AppState {
                             return;
                         }
                         if let Some(saved) = progress_settled.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(target).copied() {
-                            if !saved {
+                            let partial = progress_merges.lock().unwrap_or_else(std::sync::PoisonError::into_inner).partial.contains(target);
+                            if !saved && !partial {
                                 progress.publication.skipped.add(*summary);
                             }
                             progress.add_counts(*summary, "Wznawiam pracę na pozostałych pozycjach.", None, None);
@@ -7388,17 +7444,20 @@ impl AppState {
                         } else {
                             progress_source_remote.as_ref()
                         };
-                        progress.replacement_requires_bin = false;
+                        progress.failed = None;
                         let local = source_remote.is_none() && destination_remote.is_none();
-                        progress.local_transfer_source = local.then(|| target.clone());
-                        let previous_numbered_copies = progress.numbered_copies.len();
-                        let result = (|| -> io::Result<OperationResult> {
+                        // Runs once for the selected item or for each entry of a joined folder.
+                        let mut transfer_item = |target: &Path, destination: &Path, summary: ItemCounts, progress: &mut ProgressReporter| -> io::Result<OperationResult> {
+                            progress.replacement_requires_bin = false;
+                            // A copy that passes through a working file has no local original to describe.
+                            progress.local_transfer_source = source_remote.is_none().then(|| target.to_path_buf());
+                            let previous_numbered_copies = progress.numbered_copies.len();
                             let verification_remote = source_fallback.or(source_remote);
                             let source_before = if copy_then_remove {
                                 progress.update(
                                     "Sprawdzanie stanu źródła przed przeniesieniem.",
                                     Some(target),
-                                    Some(&destination),
+                                    Some(destination),
                                 );
                                 Some(match verification_remote {
                                     Some(remote) => transfer_io::MoveSourceSnapshot::capture_remote(
@@ -7412,14 +7471,18 @@ impl AppState {
                             let result = match (source_remote, destination_remote) {
                                 (None, None) if move_mode => {
                                     let mut undo = None;
-                                    let result = move_item(target, &destination, *summary, &mut progress, Some(&mut undo));
+                                    let result = move_item(target, destination, summary, progress, Some(&mut undo));
                                     if let Some(step) = undo {
                                         progress_undo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(step);
                                     }
                                     result
                                 }
                                 (None, None) => {
-                                    let (result, undo) = copy_item(target, &destination, &progress_displayed_parent, *summary, &mut progress)?;
+                                    let displayed_parent = destination.parent()
+                                        .and_then(|parent| parent.strip_prefix(&progress_destination).ok())
+                                        .filter(|inside| !inside.as_os_str().is_empty())
+                                        .map_or_else(|| progress_displayed_parent.clone(), |inside| progress_displayed_parent.join(inside));
+                                    let (result, undo) = copy_item(target, destination, &displayed_parent, summary, progress)?;
                                     if let Some(step) = undo {
                                         progress_undo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(step);
                                     }
@@ -7429,17 +7492,17 @@ impl AppState {
                                     remote,
                                     destination_fallback,
                                     target,
-                                    &destination,
-                                    *summary,
-                                    &mut progress,
+                                    destination,
+                                    summary,
+                                    progress,
                                 ),
                                 (Some(remote), None) => copy_remote_to_local_with_sftp_fallback(
                                     remote,
                                     source_fallback,
                                     target,
-                                    &destination,
-                                    *summary,
-                                    &mut progress,
+                                    destination,
+                                    summary,
+                                    progress,
                                 ),
                                 (Some(source), Some(target_server)) if move_on_same_server => {
                                     let remote = if target_server.uses_sftp_sudo() {
@@ -7452,9 +7515,9 @@ impl AppState {
                                         remote,
                                         source_fallback.or(destination_fallback),
                                         target,
-                                        &destination,
-                                        *summary,
-                                        &mut progress,
+                                        destination,
+                                        summary,
+                                        progress,
                                         &mut undo,
                                     );
                                     if let Some(step) = undo {
@@ -7468,37 +7531,66 @@ impl AppState {
                                     source_fallback,
                                     destination_fallback,
                                     target,
-                                    &destination,
-                                    *summary,
-                                    &mut progress,
+                                    destination,
+                                    summary,
+                                    progress,
                                 ),
                             }?;
                             if let Some(before) = source_before.as_ref().filter(|_| result == OperationResult::Done) {
-                                let saved = progress.copied_destination(&destination, previous_numbered_copies);
+                                let saved = progress.copied_destination(destination, previous_numbered_copies);
                                 if let Some(remote) = verification_remote {
                                     if let Some(tree) = before.sudo_tree() {
                                         if let Err(error) = verify_network_move_source(
-                                            remote, before, target, &saved, &mut progress,
+                                            remote, before, target, &saved, progress,
                                         ) {
                                             progress.partial_move_destination = Some(saved);
                                             return Err(error);
                                         }
-                                        sftp_sudo_transfer::remove_copied_source(remote, target, &saved, tree, &mut progress)?;
+                                        sftp_sudo_transfer::remove_copied_source(remote, target, &saved, tree, progress)?;
                                     } else {
-                                        finish_remote_move_from_copy(remote, target, &saved, before, &mut progress)?;
+                                        finish_remote_move_from_copy(remote, target, &saved, before, progress)?;
                                     }
                                 } else {
-                                    finish_local_move_from_copy(target, &saved, before, &mut progress)?;
+                                    finish_local_move_from_copy(target, &saved, before, progress)?;
                                 }
                             }
+                            if result == OperationResult::Done && move_mode && local {
+                                let saved = progress.copied_destination(destination, previous_numbered_copies);
+                                progress_local_moves.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .push((target.to_path_buf(), saved));
+                            }
                             Ok(result)
-                        })();
-                        let result = if local {
-                            result.map_err(|error| {
-                                let reason = transfer_io::cloud_move::reason(&error);
-                                io::Error::new(error.kind(), format!("{}. {reason}", display_name(target)))
-                            })
-                        } else { result };
+                        };
+                        let result = transfer_merge::Job {
+                            source: source_remote.map_or(transfer_merge::Place::Local,
+                                |remote| transfer_merge::Place::Remote(remote, source_fallback)),
+                            destination: destination_remote.map_or(transfer_merge::Place::Local,
+                                |remote| transfer_merge::Place::Remote(remote, destination_fallback)),
+                            move_mode,
+                            state: &progress_merges,
+                        }.run(target, &destination, *summary, &mut progress, &mut transfer_item);
+                        // Nothing of a busy item was saved, so the other items can still follow.
+                        let busy = progress_targets.len() > 1 && progress.partial_move_destination.is_none()
+                            && result.as_ref().is_err_and(transfer_io::cloud_move::is_busy);
+                        let failed = progress.failed.take();
+                        let result = result.map_err(|error| {
+                            let text = error.to_string();
+                            let refused = is_sftp_retry_error(&error);
+                            progress_access_refused.store(refused && !busy, Ordering::Relaxed);
+                            // The sudo retry recognizes the beginning of the server error.
+                            let text = if local || !refused {
+                                failed_items::describe(target, failed.as_deref(), &error)
+                            } else {
+                                format!("{}. Dotyczy: {}", text.trim_end_matches('.'), failed_items::label(target, failed.as_deref()))
+                            };
+                            io::Error::new(error.kind(), text)
+                        });
+                        if busy && let Err(error) = &result {
+                            progress.problems.push(error.to_string());
+                            progress_failed_items.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push((target.clone(), error.to_string()));
+                            continue;
+                        }
                         if result.is_err() && progress.replacement_requires_bin {
                             progress_failed_replacement.store(true, Ordering::Relaxed);
                         }
@@ -7507,16 +7599,20 @@ impl AppState {
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
                         }
+                        use transfer_merge::{Joined, Outcome};
                         match result {
-                            Ok(OperationResult::Done) => {
+                            Ok(Outcome::Single(OperationResult::Done) | Outcome::Joined(Joined::Complete)) => {
                                 progress_settled.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(target.clone(), true);
-                                if move_mode && source_remote.is_none() && destination_remote.is_none() {
-                                    let saved = progress.copied_destination(&destination, previous_numbered_copies);
-                                    progress_local_moves.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .push((target.clone(), saved));
+                            }
+                            // The copy is as complete as the user wanted. A moved folder stays with the skipped entries.
+                            Ok(Outcome::Joined(joined @ (Joined::Skipped | Joined::Failed))) => {
+                                let done = joined == Joined::Skipped && !move_mode;
+                                progress_settled.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(target.clone(), done);
+                                if !done {
+                                    progress_merges.lock().unwrap_or_else(std::sync::PoisonError::into_inner).partial.insert(target.clone());
                                 }
                             }
-                            Ok(OperationResult::Skipped) => {
+                            Ok(Outcome::Single(OperationResult::Skipped)) => {
                                 progress_settled.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(target.clone(), false);
                                 progress.publication.skipped.add(*summary);
                                 progress.add_counts(
@@ -7526,7 +7622,7 @@ impl AppState {
                                     Some(&destination),
                                 );
                             }
-                            Ok(OperationResult::Canceled) => {
+                            Ok(Outcome::Single(OperationResult::Canceled) | Outcome::Joined(Joined::Canceled)) => {
                                 progress.finish(
                                     "Operacja anulowana.",
                                     String::new(),
@@ -7550,6 +7646,15 @@ impl AppState {
                         }
                     }
 
+                    if !progress.problems.is_empty() {
+                        let summary = failed_items::summary(&progress.problems);
+                        progress.finish(
+                            if move_mode { "Przenoszenie ukończone częściowo." } else { "Kopiowanie ukończone częściowo." },
+                            String::new(),
+                            WorkerOutcome::Error(summary),
+                        );
+                        return;
+                    }
                     progress.finish(
                         if move_mode {
                             "Przenoszenie ukończone."
@@ -7568,6 +7673,7 @@ impl AppState {
             let closes_for_retry = progress_options.closes_for_sftp_retry(&outcome);
             let mut retry_remote = false;
             if closes_for_retry
+                && access_refused.load(Ordering::Relaxed)
                 && let WorkerOutcome::Error(message) = &outcome
             {
                 if is_sftp_source_retry_message(message) {
@@ -7642,12 +7748,19 @@ impl AppState {
             break (outcome, !closes_for_retry);
         };
 
-        let settled = settled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut settled = settled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut merges = std::mem::take(&mut *merges.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let partial_destination = partial_destination.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let mut committed: HashSet<_> = settled.iter().filter(|(_, done)| **done).map(|(path, _)| path.clone()).collect();
         let mut local_moves = std::mem::take(&mut *local_moves.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let failed_items = std::mem::take(&mut *failed_items.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let problems: Vec<_> = failed_items.iter().map(|(_, problem)| problem.clone())
+            .chain(merges.problems.values().cloned()).collect();
+        if source_remote.is_none() && destination_remote.is_none() {
+            local_moves.append(&mut merges.emptied);
+        }
+        let mut renamed_copies = Vec::new();
         let canceled = outcome == WorkerOutcome::Canceled;
-        let skipped = settled.values().filter(|done| !**done).count();
         let finished = match outcome {
             WorkerOutcome::Success => true,
             WorkerOutcome::Canceled => false,
@@ -7656,9 +7769,12 @@ impl AppState {
                     && !failed_reversible_replacement.load(Ordering::Relaxed)
                     && source_remote.is_none()
                     && destination_remote.is_none()
+                    && access_refused.load(Ordering::Relaxed)
                     && is_permission_denied_message(&message) =>
             {
-                let remaining: Vec<_> = targets.iter().filter(|path| !settled.contains_key(*path)).cloned().collect();
+                let remaining: Vec<_> = targets.iter()
+                    .filter(|path| !settled.contains_key(*path) && failed_items.iter().all(|(failed, _)| failed != *path))
+                    .cloned().collect();
                 if !self.confirm_elevated_operation(
                     if move_mode {
                         "przenoszenie"
@@ -7674,21 +7790,35 @@ impl AppState {
                     self.notify("anulowano");
                     false
                 } else {
-                    match run_elevated_local_operation(ElevatedLocalOperation::CopyMove {
-                        sources: remaining.clone(),
-                        destination_dir: destination_dir.clone(),
-                        move_mode,
-                    }) {
-                        Ok(()) => {
-                            if move_mode {
-                                local_moves.extend(remaining.iter().filter_map(|source| {
-                                    source.file_name().map(|name| (source.clone(), destination_dir.join(name)))
-                                }));
+                    match self.finish_transfer_elevated(&remaining, &operation_directory, move_mode, &merges, &conflict_answers) {
+                        Ok(Some(elevated)) => {
+                            for (target, plan) in &elevated.targets {
+                                match plan {
+                                    elevated_transfer::Plan::Complete => { committed.insert(target.clone()); }
+                                    elevated_transfer::Plan::Skipped => { settled.insert(target.clone(), false); }
+                                    _ => { merges.partial.insert(target.clone()); }
+                                }
                             }
-                            committed.extend(remaining);
-                            true
+                            renamed_copies = elevated.renamed_copies;
+                            // These entries have no undo records.
+                            merges.units += elevated.done.len();
+                            merges.settled.extend(elevated.done.iter().map(|(source, _)| (source.clone(), true)));
+                            merges.approved.extend(targets.iter()
+                                .filter(|target| elevated.done.iter().any(|(source, _)| source != *target && source.starts_with(target))).cloned());
+                            if move_mode {
+                                local_moves.extend(elevated.done);
+                            }
+                            match elevated.error {
+                                Some(error) => { self.report_error(error); false }
+                                None => {
+                                    if !problems.is_empty() {
+                                        self.report_error(failed_items::summary(&problems));
+                                    }
+                                    true
+                                }
+                            }
                         }
-                        Err(error) if is_uac_canceled_error(&error) => {
+                        Ok(None) => {
                             self.notify("anulowano");
                             false
                         }
@@ -7710,11 +7840,20 @@ impl AppState {
                 false
             }
         };
+        let skipped = settled.iter().filter(|(path, done)| !**done && !merges.partial.contains(*path)).count();
         drop(settled);
         let entries = std::mem::take(&mut *undo_records.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let undo_kind = if move_mode { file_undo::Kind::Move } else { file_undo::Kind::Copy };
-        let undoable = entries.len() == committed.len();
-        self.file_undo.record(undo_kind, entries, committed.len());
+        // Each entry of a joined folder has its own undo record.
+        let recorded = committed.iter().filter(|path| !merges.approved.contains(*path)).count() + merges.units;
+        let joined_move = move_mode && !merges.approved.is_empty() && merges.units > 0;
+        let undoable = !joined_move && entries.len() == recorded;
+        if joined_move {
+            self.file_undo.record_joined_move();
+        } else {
+            self.file_undo.record(undo_kind, entries, recorded);
+        }
+        transfer_merge::keep_outermost_moves(&mut local_moves);
         let mut moved_paths = file_undo::Changes::default();
         for (from, to) in &local_moves {
             moved_paths.record_move(from, to);
@@ -7722,8 +7861,22 @@ impl AppState {
         let reloaded = self.retarget_local_panels(&moved_paths);
         self.update_local_file_references(&local_moves, undoable);
 
-        let summary = partial_transfer_summary(move_mode, canceled, committed.len(), skipped, targets.len());
+        let accounted = targets.iter().filter(|path| merges.partial.contains(*path)).count();
+        let summary = partial_transfer_summary(move_mode, canceled, committed.len(), skipped, failed_items.len(), targets.len() - accounted);
+        let renamed = (!renamed_copies.is_empty()).then(|| format!("Zapisano jako {}", renamed_copies.join(", ")));
+        let notes: Vec<_> = summary.into_iter().chain(merges.note(move_mode, &committed)).chain(renamed).collect();
+        let summary = (!notes.is_empty()).then(|| notes.join(". "));
         if committed.is_empty() {
+            // A joined folder can be changed on both sides even when it was not finished.
+            if merges.units > 0 {
+                for index in [source_panel_index.filter(|_| move_mode), destination_panel_index].into_iter().flatten() {
+                    if !reloaded[index]
+                        && let Err(error) = self.refresh_panel_after_mutation(index, None)
+                    {
+                        self.report_error(error);
+                    }
+                }
+            }
             if let Some(path) = partial_destination
                 && let Some(panel_index) = destination_panel_index
                 && let Err(error) = self.refresh_panel_after_mutation(panel_index, Some(path))
@@ -7777,7 +7930,7 @@ impl AppState {
             }
         }
         if let Some(destination_panel_index) = destination_panel_index {
-            let focus_target = partial_destination.or_else(|| local_moves.first()
+            let focus_target = partial_destination.or_else(|| local_moves.iter().find(|(source, _)| targets.contains(source))
                 .and_then(|(_, destination)| destination.file_name()).map(|name| destination_dir.join(name)))
                 .or_else(|| targets.iter()
                 .filter(|path| committed.contains(*path))
@@ -7799,6 +7952,64 @@ impl AppState {
             self.notify_result(summary);
         }
         committed
+    }
+
+    /// Asks about the remaining conflicts and finishes the transfer in the elevated process.
+    /// Returns None when the user cancels.
+    unsafe fn finish_transfer_elevated(
+        &mut self,
+        targets: &[PathBuf],
+        directory: &Path,
+        move_mode: bool,
+        merges: &transfer_merge::MergeState,
+        answers: &transfer_merge::SharedAnswers,
+    ) -> io::Result<Option<elevated_transfer::Finished>> {
+        let pairs: Vec<_> = targets.iter().filter_map(|target| Some((target.clone(), directory.join(target.file_name()?)))).collect();
+        let state = merges.clone();
+        // Joined folders can hold thousands of files, so they are read outside the window thread.
+        let found = match run_read_only_worker(self.hwnd, "Sprawdzanie pozostałych pozycji",
+            vec![directory.display().to_string()], &self.nvda,
+            move |canceled| pairs.iter().map(|(source, destination)| elevated_transfer::scan(source, destination, &state, canceled))
+                .collect::<io::Result<Vec<_>>>())?
+        {
+            Some(found) => found?,
+            None => return Ok(None),
+        };
+        let mut items = Vec::new();
+        let mut plans = Vec::new();
+        let (owner, nvda) = (self.hwnd, &self.nvda);
+        let mut ask = |source: &Path, destination: &Path, backup| {
+            let given = answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).already_given(destination, backup);
+            if let Some(choice) = given {
+                return choice;
+            }
+            let details = transfer_io::cloud_move::details(Some(source), destination);
+            let (choice, for_all) = choose_transfer_conflict(owner, destination, true, backup, details, Some(nvda));
+            if for_all {
+                answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remember_for_all(ConflictPolicy { choice, backup });
+            }
+            choice
+        };
+        for entry in &found {
+            let target = &entry.source;
+            let first = items.len();
+            let plan = elevated_transfer::plan(entry, merges.approved.contains(target), move_mode, &mut ask, &mut items)?;
+            if plan == elevated_transfer::Plan::Canceled {
+                return Ok(None);
+            }
+            plans.push((target.clone(), plan, first..items.len()));
+        }
+        if items.is_empty() {
+            return Ok(Some(elevated_transfer::Finished::new(plans, &items, Vec::new(), None)));
+        }
+        match run_elevated_local_request(ElevatedLocalOperation::CopyMove { items: items.clone(), move_mode }) {
+            Ok(mut response) => {
+                let done = response.as_mut().map(|response| std::mem::take(&mut response.transferred)).unwrap_or_default();
+                Ok(Some(elevated_transfer::Finished::new(plans, &items, done, elevated_result(response).err())))
+            }
+            Err(error) if is_uac_canceled_error(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     unsafe fn refresh_favorite_panels(&mut self) {
@@ -10396,7 +10607,7 @@ impl AppState {
                 let mut deleted = PermanentDeletion::default();
                 let mut outcome = WorkerOutcome::Success;
                 for target in &progress_targets {
-                    match delete_local_path(target, &mut Some(&mut progress), &mut deleted.changed) {
+                    match delete_local_path(target, &mut Some(&mut progress), &mut deleted) {
                         Ok(OperationResult::Done) => { deleted.removed.insert(target.clone()); }
                         Ok(OperationResult::Skipped) => {}
                         Ok(OperationResult::Canceled) => {
@@ -10404,12 +10615,24 @@ impl AppState {
                             break;
                         }
                         Err(error) => {
-                            outcome = WorkerOutcome::Error(error.to_string());
+                            let problem = failed_items::describe(target, deleted.failed.as_deref(), &error);
+                            if progress_targets.len() > 1 && transfer_io::cloud_move::is_busy(&error) {
+                                progress.problems.push(problem.clone());
+                                deleted.busy.push((target.clone(), problem));
+                                continue;
+                            }
+                            deleted.access_refused = is_permission_denied_error(&error);
+                            outcome = WorkerOutcome::Error(problem);
                             break;
                         }
                     }
                 }
                 let (status, speech) = match &outcome {
+                    WorkerOutcome::Success if !progress.problems.is_empty() => {
+                        outcome = WorkerOutcome::Error(failed_items::summary(&progress.problems));
+                        ("Usuwanie ukończone częściowo.".to_owned(),
+                            if deleted.changed { "Część pozycji usunięto trwale".to_owned() } else { String::new() })
+                    }
                     WorkerOutcome::Success => ("Usuwanie ukończone.".to_owned(), String::new()),
                     WorkerOutcome::Canceled => ("Usuwanie anulowane.".to_owned(), String::new()),
                     WorkerOutcome::Error(error) if deleted.changed => {
@@ -10427,8 +10650,10 @@ impl AppState {
         let finished = match outcome {
             Ok(WorkerOutcome::Success) => Some(Ok(true)),
             Ok(WorkerOutcome::Canceled) => Some(Ok(false)),
-            Ok(WorkerOutcome::Error(message)) if is_permission_denied_message(&message) => {
-                let pending = targets.iter().filter(|target| !deleted.removed.contains(*target)).cloned().collect();
+            Ok(WorkerOutcome::Error(_)) if deleted.access_refused => {
+                let pending = targets.iter().filter(|target| {
+                    !deleted.removed.contains(*target) && deleted.busy.iter().all(|(busy, _)| busy != *target)
+                }).cloned().collect();
                 Some(self.retry_permanent_local_deletion(pending, &mut deleted))
             }
             Ok(WorkerOutcome::Error(message)) => {
@@ -10442,6 +10667,10 @@ impl AppState {
             return;
         }
         match finished {
+            Some(Ok(true)) if !deleted.busy.is_empty() => {
+                let problems: Vec<_> = deleted.busy.iter().map(|(_, problem)| problem.clone()).collect();
+                self.report_error(failed_items::summary(&problems));
+            }
             Some(Ok(true)) => {
                 if let Err(error) = targets.iter().try_for_each(|target| validate_path_removed(target)) {
                     self.report_error(error);
@@ -14108,8 +14337,9 @@ unsafe extern "system" fn progress_dialog_proc(
                             SetFocus(state.action_hwnd);
                         }
                     }
-                    ProgressEvent::Conflict { destination, can_keep_both, backup, details } => {
-                        if let Some(choice) = state.conflict_policy.and_then(|policy| policy.for_conflict(can_keep_both, backup)) {
+                    ProgressEvent::Conflict { destination, can_keep_both, backup, details, answers } => {
+                        let for_all = answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).for_all(can_keep_both, backup);
+                        if let Some(choice) = for_all {
                             let _ = state.conflict_response_sender.send(choice);
                             continue;
                         }
@@ -14120,7 +14350,8 @@ unsafe extern "system" fn progress_dialog_proc(
                         let nvda = app_state_mut(state.owner).map(|app| &app.nvda);
                         let (choice, apply_to_all) = choose_transfer_conflict(hwnd, &destination, can_keep_both, backup, details, nvda);
                         if apply_to_all {
-                            state.conflict_policy = Some(ConflictPolicy { choice, backup });
+                            answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remember_for_all(ConflictPolicy { choice, backup });
                         }
                         let _ = state.conflict_response_sender.send(choice);
                         if !hidden {
@@ -15564,6 +15795,7 @@ impl ConflictPolicy {
                 && (backup == ConflictBackup::Cloud || self.backup == ConflictBackup::Cloud) => None,
             ConflictChoice::Replace if backup >= self.backup => Some(self.choice),
             ConflictChoice::Skip => Some(self.choice),
+            ConflictChoice::Merge if backup == ConflictBackup::Merge => Some(self.choice),
             _ => None,
         }
     }
@@ -15577,19 +15809,23 @@ unsafe fn choose_transfer_conflict(
     details: Vec<String>,
     nvda: Option<&NvdaController>,
 ) -> (ConflictChoice, bool) {
-    let mut lines = vec![format!("Już istnieje plik lub folder {}.", display_name(destination))];
+    let merge = backup == ConflictBackup::Merge;
+    let mut lines = vec![format!("Już istnieje {} {}.",
+        if merge || backup == ConflictBackup::Folder { "folder" } else { "plik lub folder" }, display_name(destination))];
     lines.extend(details);
     lines.push(destination.display().to_string());
     if let Some(description) = backup.description() {
         lines.push(description.to_owned());
     }
-    lines.push("Wybierz działanie dla tego pliku albo otwórz Wykonaj dla wszystkich.".to_owned());
+    lines.push(format!("Wybierz działanie dla {} albo otwórz Wykonaj dla wszystkich.",
+        if merge { "tego folderu" } else { "tej pozycji" }));
     loop {
-        let result = show_choice_prompt(owner, "Konflikt nazw", lines.clone(), conflict_buttons(can_keep_both, false), nvda);
+        let result = show_choice_prompt(owner, "Konflikt nazw", lines.clone(), conflict_buttons(can_keep_both, backup, false), nvda);
         if result == ID_DIALOG_CONFLICT_ALL {
             let result = show_choice_prompt(owner, "Wykonaj dla wszystkich",
-                vec!["Wybór dotyczy tego i kolejnych konfliktów w tej operacji.".to_owned()],
-                conflict_buttons(can_keep_both, true), nvda);
+                vec![if merge { "Wybór dotyczy tego i kolejnych istniejących folderów w tej operacji." }
+                    else { "Wybór dotyczy tego i kolejnych konfliktów w tej operacji. O łączenie folderów program pyta osobno." }.to_owned()],
+                conflict_buttons(can_keep_both, backup, true), nvda);
             if result == ID_DIALOG_CANCEL {
                 continue;
             }
@@ -15603,12 +15839,13 @@ fn conflict_choice(result: i32) -> ConflictChoice {
     match result {
         ID_DIALOG_KEEP_BOTH => ConflictChoice::KeepBoth,
         ID_DIALOG_REPLACE => ConflictChoice::Replace,
+        ID_DIALOG_MERGE => ConflictChoice::Merge,
         ID_DIALOG_SKIP => ConflictChoice::Skip,
         _ => ConflictChoice::Cancel,
     }
 }
 
-fn conflict_buttons(can_keep_both: bool, applying_to_all: bool) -> Vec<DialogButton> {
+fn conflict_buttons(can_keep_both: bool, backup: ConflictBackup, applying_to_all: bool) -> Vec<DialogButton> {
     let mut buttons = Vec::new();
     if can_keep_both {
         buttons.push(DialogButton {
@@ -15617,16 +15854,24 @@ fn conflict_buttons(can_keep_both: bool, applying_to_all: bool) -> Vec<DialogBut
             is_default: !applying_to_all,
         });
     }
-    buttons.extend([
-        DialogButton {
+    match backup {
+        ConflictBackup::Merge => buttons.push(DialogButton {
+            id: ID_DIALOG_MERGE,
+            label: if applying_to_all { "Połącz wszystkie &foldery" } else { "Połącz &foldery" },
+            is_default: false,
+        }),
+        ConflictBackup::Folder => {}
+        _ => buttons.push(DialogButton {
             id: ID_DIALOG_REPLACE,
             label: if applying_to_all { "&Zastąp wszystkie" } else { "&Zastąp" },
-            is_default: !applying_to_all && !can_keep_both,
-        },
+            is_default: false,
+        }),
+    }
+    buttons.extend([
         DialogButton {
             id: ID_DIALOG_SKIP,
             label: if applying_to_all { "&Pomiń wszystkie" } else { "&Pomiń" },
-            is_default: applying_to_all,
+            is_default: applying_to_all || !can_keep_both,
         },
         DialogButton {
             id: ID_DIALOG_CANCEL,
@@ -15647,17 +15892,50 @@ mod conflict_policy_tests {
     #[test]
     fn batch_choice_respects_available_actions_and_backup_strength() {
         let skip = ConflictPolicy { choice: ConflictChoice::Skip, backup: ConflictBackup::Undoable };
-        assert!(skip.for_conflict(false, ConflictBackup::None) == Some(ConflictChoice::Skip));
-        let keep = ConflictPolicy { choice: ConflictChoice::KeepBoth, backup: ConflictBackup::None };
+        assert!(skip.for_conflict(false, ConflictBackup::Permanent) == Some(ConflictChoice::Skip));
+        let keep = ConflictPolicy { choice: ConflictChoice::KeepBoth, backup: ConflictBackup::Permanent };
         assert!(keep.for_conflict(true, ConflictBackup::Recycled) == Some(ConflictChoice::KeepBoth));
-        assert!(keep.for_conflict(false, ConflictBackup::None).is_none());
+        assert!(keep.for_conflict(false, ConflictBackup::Permanent).is_none());
         let replace = ConflictPolicy { choice: ConflictChoice::Replace, backup: ConflictBackup::Recycled };
         assert!(replace.for_conflict(false, ConflictBackup::Undoable) == Some(ConflictChoice::Replace));
-        assert!(replace.for_conflict(true, ConflictBackup::None).is_none());
         assert!(replace.for_conflict(true, ConflictBackup::Cloud).is_none());
         let cloud = ConflictPolicy { choice: ConflictChoice::Replace, backup: ConflictBackup::Cloud };
         assert!(cloud.for_conflict(true, ConflictBackup::Undoable).is_none());
         assert!(cloud.for_conflict(true, ConflictBackup::Cloud) == Some(ConflictChoice::Replace));
+        let server = ConflictPolicy { choice: ConflictChoice::Replace, backup: ConflictBackup::Server };
+        assert!(server.for_conflict(false, ConflictBackup::Server) == Some(ConflictChoice::Replace));
+        for policy in [server, replace, cloud] {
+            assert!(policy.for_conflict(true, ConflictBackup::Folder).is_none());
+        }
+        assert!(replace.for_conflict(true, ConflictBackup::Permanent).is_none());
+    }
+
+    #[test]
+    fn answers_for_files_and_for_joined_folders_are_separate() {
+        let mut answers = transfer_merge::ConflictAnswers::default();
+        answers.remember_for_all(ConflictPolicy { choice: ConflictChoice::Skip, backup: ConflictBackup::Server });
+        assert!(answers.for_all(false, ConflictBackup::Server) == Some(ConflictChoice::Skip));
+        assert!(answers.for_all(false, ConflictBackup::Merge).is_none());
+        answers.remember_for_all(ConflictPolicy { choice: ConflictChoice::Merge, backup: ConflictBackup::Merge });
+        assert!(answers.for_all(false, ConflictBackup::Merge) == Some(ConflictChoice::Merge));
+        assert!(answers.for_all(false, ConflictBackup::Server) == Some(ConflictChoice::Skip));
+    }
+
+    #[test]
+    fn the_default_button_never_replaces_or_joins() {
+        use ConflictBackup::*;
+        for backup in [Merge, Folder, Server, Permanent, Cloud, Recycled, Undoable] {
+            for (can_keep_both, applying_to_all) in [(true, false), (false, false), (true, true), (false, true)] {
+                let buttons = conflict_buttons(can_keep_both, backup, applying_to_all);
+                let defaults: Vec<_> = buttons.iter().filter(|button| button.is_default).map(|button| button.id).collect();
+                assert_eq!(defaults, [if can_keep_both && !applying_to_all { ID_DIALOG_KEEP_BOTH } else { ID_DIALOG_SKIP }]);
+                let offered = |id| buttons.iter().any(|button| button.id == id);
+                assert_eq!(offered(ID_DIALOG_REPLACE), !matches!(backup, Merge | Folder));
+                assert!(backup.description().is_some_and(|text| !offered(ID_DIALOG_REPLACE) || text.contains("poprzedni")));
+                assert_eq!(offered(ID_DIALOG_MERGE), backup == Merge);
+            }
+        }
+        assert!(Server.description().unwrap().contains("trwale usunięta z serwera"));
     }
 }
 
@@ -15724,6 +16002,11 @@ impl ProgressReporter {
             local_transfer_source: None,
             transfer_roots: cloud_folders::Snapshot::default(),
             partial_move_destination: None,
+            failed: None,
+            problems: Vec::new(),
+            conflict_answers: transfer_merge::SharedAnswers::default(),
+            preset_conflict: None,
+            undo_unavailable: false,
             replacement_requires_bin: false,
             connections: remote_connections::RemoteConnections::default(),
             conflict_response_receiver,
@@ -15791,23 +16074,51 @@ impl ProgressReporter {
         false
     }
 
-    fn ask_conflict(&mut self, destination: &Path, can_keep_both: bool) -> io::Result<ConflictChoice> {
-        self.request_conflict(destination, can_keep_both, ConflictBackup::None)
+    /// The details describe both versions as far as they are already known.
+    fn ask_server_conflict(&mut self, destination: &Path, is_folder: bool, details: Vec<String>) -> io::Result<ConflictChoice> {
+        self.request_conflict(destination, false, if is_folder { ConflictBackup::Folder } else { ConflictBackup::Server }, details)
     }
 
     fn ask_local_conflict(&mut self, destination: &Path, backup: ConflictBackup) -> io::Result<ConflictChoice> {
-        self.request_conflict(destination, true, backup)
+        let details = self.local_conflict_details(destination);
+        self.request_conflict(destination, true, backup, details)
     }
 
-    fn request_conflict(&mut self, destination: &Path, can_keep_both: bool, backup: ConflictBackup) -> io::Result<ConflictChoice> {
-        let details = if self.local_transfer_source.is_some() {
-            transfer_io::cloud_move::details(self.local_transfer_source.as_deref(), destination)
-        } else { Vec::new() };
+    fn ask_merge(&mut self, destination: &Path, can_keep_both: bool, warn_about_undo: bool) -> io::Result<ConflictChoice> {
+        // Without "keep both" the target is on a server.
+        let mut details = if can_keep_both { self.local_conflict_details(destination) } else { Vec::new() };
+        if warn_about_undo {
+            details.push("Po połączeniu nie można cofnąć całej tej operacji przez Ctrl+Z.".to_owned());
+        }
+        self.request_conflict(destination, can_keep_both, ConflictBackup::Merge, details)
+    }
+
+    fn local_conflict_details(&self, destination: &Path) -> Vec<String> {
+        transfer_io::cloud_move::details(self.local_transfer_source.as_deref(), destination)
+    }
+
+    fn request_conflict(
+        &mut self, destination: &Path, can_keep_both: bool, backup: ConflictBackup, details: Vec<String>,
+    ) -> io::Result<ConflictChoice> {
+        let version = transfer_io::LocalPathState::read(destination).ok();
+        let choice = match self.preset_conflict.take_if(|(path, _)| path == destination) {
+            Some((_, choice)) => choice,
+            None => self.wait_for_conflict_choice(destination, can_keep_both, backup, details)?,
+        };
+        self.conflict_answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last =
+            Some(transfer_merge::Answer { destination: destination.to_path_buf(), version, policy: ConflictPolicy { choice, backup } });
+        Ok(choice)
+    }
+
+    fn wait_for_conflict_choice(
+        &mut self, destination: &Path, can_keep_both: bool, backup: ConflictBackup, details: Vec<String>,
+    ) -> io::Result<ConflictChoice> {
         let _ = self.sender.send(ProgressEvent::Conflict {
             details,
             destination: destination.to_path_buf(),
             can_keep_both,
             backup,
+            answers: self.conflict_answers.clone(),
         });
         unsafe {
             PostMessageW(self.notify_hwnd, WM_PROGRESS_EVENT, 0, 0);
@@ -15870,6 +16181,10 @@ impl ProgressReporter {
             [path] => announce(&format!("Zapisano jako {}", display_name(path))),
             copies => announce(&format!("Liczba pozycji zapisanych pod nową nazwą: {}", copies.len())),
         }
+        if !self.problems.is_empty() {
+            announce(&failed_items::summary(&self.problems));
+        }
+        lines.extend(self.problems.iter().map(|problem| format!("Pominięto z powodu błędu: {problem}")));
         lines.extend(self.numbered_copies.iter().map(|path| format!("Zapisano jako: {}", display_name(path))));
         for path in &self.retained_versions {
             let warning = format!("Poprzednia wersja pozostała w pliku {}", path.display());
@@ -16001,7 +16316,6 @@ where
         cancel_flag: cancel_flag.clone(),
         receiver,
         conflict_response_sender,
-        conflict_policy: None,
         shared_outcome: shared_outcome.clone(),
         info_hwnd: null_mut(),
         action_hwnd: null_mut(),
@@ -22735,14 +23049,14 @@ fn after_result(result: Option<String>, message: &str) -> String {
 
 // Complete transfers are confirmed separately. This tells what a canceled,
 // failed or partly skipped one has done.
-fn partial_transfer_summary(move_mode: bool, canceled: bool, done: usize, skipped: usize, total: usize) -> Option<String> {
+fn partial_transfer_summary(move_mode: bool, canceled: bool, done: usize, skipped: usize, failed: usize, total: usize) -> Option<String> {
     if done == total {
         return None;
     }
     let mut parts = Vec::new();
     if canceled {
         parts.push("Anulowano".to_owned());
-    } else if done > 0 && done + skipped < total {
+    } else if done > 0 && done + skipped + failed < total {
         parts.push("Przerwano przez błąd".to_owned());
     }
     if done > 0 {
@@ -22750,6 +23064,9 @@ fn partial_transfer_summary(move_mode: bool, canceled: bool, done: usize, skippe
     }
     if skipped > 0 {
         parts.push(format!("Pominięto {}", pluralized_elements(skipped)));
+    }
+    if failed > 0 {
+        parts.push(format!("Z powodu błędu pominięto {}", pluralized_elements(failed)));
     }
     (!parts.is_empty()).then(|| parts.join(". "))
 }
@@ -22787,6 +23104,7 @@ fn pluralized_directories(count: usize) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConflictChoice {
     Replace,
+    Merge,
     KeepBoth,
     Skip,
     Cancel,
@@ -22868,7 +23186,8 @@ unsafe fn copy_local_entry(
             let name = child.file_name();
             let child_destination = destination.join(&name);
             let metadata = child_metadata(&child)?;
-            match copy_local_entry(&child_source, &metadata, &temporary.join(name), &child_destination, progress)? {
+            match copy_local_entry(&child_source, &metadata, &temporary.join(name), &child_destination, progress)
+                .inspect_err(|_| progress.note_failure(&child_source))? {
                 OperationResult::Done | OperationResult::Skipped => {}
                 OperationResult::Canceled => return Ok(OperationResult::Canceled),
             }
@@ -23160,11 +23479,12 @@ fn current_unix_timestamp() -> u64 {
         .as_secs()
 }
 
-fn copy_local_item_plain(source: &Path, destination: &Path) -> io::Result<()> {
-    copy_local_item(source, destination, None)
-}
-
-fn copy_local_item(source: &Path, destination: &Path, cancel: Option<&AtomicBool>) -> io::Result<()> {
+fn copy_local_item(
+    source: &Path,
+    destination: &Path,
+    cancel: Option<&AtomicBool>,
+    failed: &mut Option<PathBuf>,
+) -> io::Result<()> {
     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return Err(io::ErrorKind::Interrupted.into());
     }
@@ -23174,7 +23494,7 @@ fn copy_local_item(source: &Path, destination: &Path, cancel: Option<&AtomicBool
     {
         fs::create_dir_all(parent)?;
     }
-    copy_local_item_entry(source, &metadata, destination, cancel)
+    copy_local_item_entry(source, &metadata, destination, cancel, failed)
 }
 
 fn copy_local_item_entry(
@@ -23182,6 +23502,7 @@ fn copy_local_item_entry(
     metadata: &fs::Metadata,
     destination: &Path,
     cancel: Option<&AtomicBool>,
+    failed: &mut Option<PathBuf>,
 ) -> io::Result<()> {
     if metadata.file_type().is_symlink() || metadata.is_file() {
         return match cancel {
@@ -23199,7 +23520,9 @@ fn copy_local_item_entry(
             }
             let child = child?;
             let child_destination = destination.join(child.file_name());
-            copy_local_item_entry(&child.path(), &child_metadata(&child)?, &child_destination, cancel)?;
+            let path = child.path();
+            copy_local_item_entry(&path, &child_metadata(&child)?, &child_destination, cancel, failed)
+                .inspect_err(|_| { failed.get_or_insert(path); })?;
         }
         return Ok(());
     }
@@ -23207,16 +23530,11 @@ fn copy_local_item_entry(
     Err(io::Error::other("nieobsługiwany typ elementu"))
 }
 
-fn move_local_item_plain(source: &Path, destination: &Path) -> io::Result<()> {
-    if !transfer_io::path_exists(destination)? && transfer_io::rename_new(source, destination).is_ok() {
-        return Ok(());
-    }
-    let before = transfer_io::MoveSourceSnapshot::capture(None, source)?;
-    transfer_io::stage_elevated_replacement(destination, |staged| copy_local_item_plain(source, staged))?;
-    remove_local_source_after_copy(source, &before, &AtomicBool::new(false))
-}
-
-fn execute_elevated_local_operation(operation: ElevatedLocalOperation, deleted: &mut PermanentDeletion) -> io::Result<()> {
+fn execute_elevated_local_operation(
+    operation: ElevatedLocalOperation,
+    deleted: &mut PermanentDeletion,
+    transferred: &mut Vec<(PathBuf, PathBuf)>,
+) -> io::Result<()> {
     match operation {
         ElevatedLocalOperation::Rename {
             source,
@@ -23224,33 +23542,20 @@ fn execute_elevated_local_operation(operation: ElevatedLocalOperation, deleted: 
         } => transfer_io::rename_new(&source, &destination),
         ElevatedLocalOperation::CreateDir { path } => fs::create_dir_all(path),
         ElevatedLocalOperation::DeleteTargets { targets } => {
+            let mut problems = Vec::new();
             for target in targets {
-                if transfer_io::path_exists(&target)? {
-                    delete_local_path(&target, &mut None, &mut deleted.changed)?;
+                if transfer_io::path_exists(&target)?
+                    && let Err(error) = delete_local_path(&target, &mut None, deleted)
+                {
+                    problems.push(failed_items::describe(&target, deleted.failed.as_deref(), &error));
+                    if transfer_io::cloud_move::is_busy(&error) { continue; }
+                    break;
                 }
                 deleted.removed.insert(target);
             }
-            Ok(())
+            if problems.is_empty() { Ok(()) } else { Err(io::Error::other(problems.join(" "))) }
         }
-        ElevatedLocalOperation::CopyMove {
-            sources,
-            destination_dir,
-            move_mode,
-        } => {
-            for source in sources {
-                transfer_io::validate_local_destination(&source, &destination_dir).map_err(io::Error::other)?;
-                let Some(file_name) = source.file_name() else {
-                    continue;
-                };
-                let destination = destination_dir.join(file_name);
-                if move_mode {
-                    move_local_item_plain(&source, &destination)?;
-                } else {
-                    transfer_io::stage_elevated_replacement(&destination, |staged| copy_local_item_plain(&source, staged))?;
-                }
-            }
-            Ok(())
-        }
+        ElevatedLocalOperation::CopyMove { items, move_mode } => elevated_transfer::run(items, move_mode, transferred),
     }
 }
 
@@ -23270,7 +23575,7 @@ fn maybe_handle_elevated_local_request() -> Option<i32> {
         None => return Some(1),
     };
 
-    match execute_elevated_local_operation(request.operation.clone(), &mut request.deletion) {
+    match execute_elevated_local_operation(request.operation.clone(), &mut request.deletion, &mut request.transferred) {
         Ok(()) => {
             request.success = Some(true);
             request.error = None;
@@ -23298,6 +23603,7 @@ unsafe fn run_elevated_local_request(operation: ElevatedLocalOperation) -> io::R
         success: None,
         error: None,
         deletion: PermanentDeletion::default(),
+        transferred: Vec::new(),
     };
     let contents = serde_json::to_string_pretty(&request)
         .map_err(|error| io::Error::other(error.to_string()))?;
@@ -23361,24 +23667,31 @@ fn summarize_sudo_path_with_cancel(
     canceled: &AtomicBool,
 ) -> io::Result<ItemCounts> {
     check_summary_canceled(canceled)?;
-    let (kind, size) = stat_sftp_path_via_sudo(remote, path)?;
-    if kind != SudoItemKind::Directory {
-        return Ok(ItemCounts {
-            files: 1,
-            directories: 0,
-            bytes: size,
-        });
-    }
-    let mut counts = ItemCounts {
-        files: 0,
-        directories: 1,
-        bytes: 0,
-    };
+    // One command for the whole tree. A separate connection for each entry took minutes.
+    let each = format!("for f do {SUDO_ITEM_METADATA}; printf '%s %s\\n' \"$kind\" \"$size\" || exit 1; done");
+    let output = exec_long_sftp_sudo_command(&remote.resource, &format!(
+        "f={}; if [ -e \"$f\" ] || [ -L \"$f\" ]; then find \"$f\" -exec sh -c {} sh {{}} + || exit 1; \
+         else echo 'M 0'; fi; echo AMIGAFM_END",
+        shell_quote_posix(&remote_shell_path(path)), shell_quote_posix(&each),
+    ))?;
     check_summary_canceled(canceled)?;
-    for entry in list_sftp_children_via_sudo(remote, path)? {
-        counts.add(summarize_sudo_path_with_cancel(remote, &entry.path, canceled)?);
+    parse_sudo_counts(path, &output)
+}
+
+fn parse_sudo_counts(path: &Path, output: &str) -> io::Result<ItemCounts> {
+    let incomplete = || io::Error::other("Serwer nie potwierdził pełnej listy katalogu.");
+    let mut counts = ItemCounts::default();
+    for line in output.trim_end().strip_suffix("AMIGAFM_END").ok_or_else(incomplete)?.lines() {
+        let (kind, size) = line.split_once(' ').ok_or_else(incomplete)?;
+        let bytes = size.trim().parse().map_err(|_| incomplete())?;
+        match SudoItemKind::from_listing(kind.as_bytes()).ok_or_else(incomplete)? {
+            SudoItemKind::Missing => return Err(io::Error::new(io::ErrorKind::NotFound,
+                format!("Pozycja „{}” lub jej część zniknęła z serwera.", display_name(path)))),
+            SudoItemKind::Directory => counts.add(ItemCounts { files: 0, directories: 1, bytes: 0 }),
+            _ => counts.add(ItemCounts { files: 1, directories: 0, bytes }),
+        }
     }
-    Ok(counts)
+    if counts.files + counts.directories == 0 { Err(incomplete()) } else { Ok(counts) }
 }
 
 fn summarize_remote_entry(
@@ -23524,7 +23837,7 @@ unsafe fn copy_remote_sudo_payload(
                 &child_temporary,
                 &child_destination,
                 progress,
-            )? {
+            ).inspect_err(|_| progress.note_failure(&entry.path))? {
                 OperationResult::Done | OperationResult::Skipped => {}
                 OperationResult::Canceled => return Ok(OperationResult::Canceled),
             }
@@ -23573,6 +23886,7 @@ unsafe fn copy_local_to_remote_with_sftp_fallback(
     match result {
         Err(error) if is_sftp_retry_error(&error) => {
             if let Some(fallback) = fallback {
+                progress.failed = None;
                 progress.update(
                     "Element wymaga sudo, ponawianie tylko dla tego elementu.",
                     Some(source),
@@ -23606,6 +23920,7 @@ unsafe fn copy_remote_to_local_with_sftp_fallback(
     match result {
         Err(error) if is_sftp_retry_error(&error) => {
             if let Some(fallback) = fallback {
+                progress.failed = None;
                 progress.update(
                     "Element wymaga sudo, ponawianie tylko dla tego elementu.",
                     Some(source),
@@ -23658,6 +23973,7 @@ unsafe fn move_remote_with_sftp_fallback(
     match result {
         Err(error) if is_sftp_retry_error(&error) => {
             if let Some(fallback) = fallback {
+                progress.failed = None;
                 progress.update(
                     "Element wymaga sudo, przenoszenie tylko tego elementu.",
                     Some(source),
@@ -23857,6 +24173,11 @@ unsafe fn copy_remote_to_remote_via_temp_with_fallbacks(
             progress,
         )
     });
+    // The user knows the item on the source server, not the working copy.
+    progress.failed = progress.failed.take().and_then(|failed| {
+        let inside = failed.strip_prefix(&temp_path).ok()?;
+        Some(inside.iter().fold(source.to_path_buf(), |path, name| remote_child_path(&path, &name.to_string_lossy())))
+    });
     let _ = remove_existing(&temp_path);
     upload_result.map_err(|error| io::Error::new(error.kind(), format!("cel SFTP: {error}")))
 }
@@ -23888,7 +24209,8 @@ unsafe fn copy_local_to_remote_with_client(
     summary: ItemCounts,
     progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
-    transfer_io::copy_with_remote_replacement(client, destination, progress, |client, staged, progress| {
+    let version = progress.local_transfer_source.is_some().then(|| transfer_io::cloud_move::local_version("Źródło", source)).flatten();
+    transfer_io::copy_with_remote_replacement(client, destination, version, progress, |client, staged, progress| {
         copy_local_payload_to_remote(client, source, staged, destination, summary, progress)
     })
 }
@@ -23969,7 +24291,7 @@ unsafe fn copy_local_payload_to_remote(
                 &child_destination,
                 child_summary,
                 progress,
-            )? {
+            ).inspect_err(|_| progress.note_failure(&child_source))? {
                 OperationResult::Done | OperationResult::Skipped => {}
                 OperationResult::Canceled => return Ok(OperationResult::Canceled),
             }
@@ -23993,7 +24315,10 @@ unsafe fn copy_remote_to_local_with_client(
     _summary: ItemCounts,
     progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
-    let entry = client.stat_for_copy(source)?;
+    let entry = match progress.connections.listings.source_entry(source) {
+        Some(entry) => entry.clone(),
+        None => client.stat_for_copy(source)?,
+    };
     transfer_io::stage_local_item(destination, progress, |temporary, progress| {
         copy_remote_local_payload(client, entry, temporary, destination, progress)
     })
@@ -24059,7 +24384,7 @@ unsafe fn copy_remote_local_payload(
                 &child_temporary,
                 &child_destination,
                 progress,
-            )? {
+            ).inspect_err(|_| progress.note_failure(&remote_child_path(source, &child_name)))? {
                 OperationResult::Done | OperationResult::Skipped => {}
                 OperationResult::Canceled => return Ok(OperationResult::Canceled),
             }
@@ -24108,8 +24433,12 @@ unsafe fn copy_remote_to_remote_with_clients(
     _summary: ItemCounts,
     progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
-    let entry = source_client.stat_for_tree(source)?;
-    transfer_io::copy_with_remote_replacement(destination_client, destination, progress, |client, staged, progress| {
+    let entry = match progress.connections.listings.source_entry(source) {
+        Some(entry) => entry.clone(),
+        None => source_client.stat_for_tree(source)?,
+    };
+    let version = transfer_io::remote_version("Źródło", &entry);
+    transfer_io::copy_with_remote_replacement(destination_client, destination, Some(version), progress, |client, staged, progress| {
         copy_remote_payload_to_remote(source_client, client, entry, staged, destination, progress)
     })
 }
@@ -24157,7 +24486,7 @@ unsafe fn copy_remote_payload_to_remote(
                 &child_target,
                 &child_destination,
                 progress,
-            )? {
+            ).inspect_err(|_| progress.note_failure(&remote_child_path(source, &name)))? {
                 OperationResult::Done | OperationResult::Skipped => {}
                 OperationResult::Canceled => return Ok(OperationResult::Canceled),
             }
@@ -24245,19 +24574,20 @@ unsafe fn copy_remote_payload_to_remote(
 fn delete_local_path(
     path: &Path,
     progress: &mut Option<&mut ProgressReporter>,
-    changed: &mut bool,
+    deleted: &mut PermanentDeletion,
 ) -> io::Result<OperationResult> {
     if progress.as_ref().is_some_and(|reporter| reporter.is_canceled()) {
         return Ok(OperationResult::Canceled);
     }
-    delete_local_entry(path, &fs::symlink_metadata(path)?, progress, changed)
+    deleted.failed = None;
+    delete_local_entry(path, &fs::symlink_metadata(path)?, progress, deleted)
 }
 
 fn delete_local_entry(
     path: &Path,
     metadata: &fs::Metadata,
     progress: &mut Option<&mut ProgressReporter>,
-    changed: &mut bool,
+    deleted: &mut PermanentDeletion,
 ) -> io::Result<OperationResult> {
     use std::os::windows::fs::FileTypeExt;
 
@@ -24269,7 +24599,9 @@ fn delete_local_entry(
                 return Ok(OperationResult::Canceled);
             }
             let child = child?;
-            match delete_local_entry(&child.path(), &child_metadata(&child)?, progress, changed)? {
+            let path = child.path();
+            match delete_local_entry(&path, &child_metadata(&child)?, progress, deleted)
+                .inspect_err(|_| { deleted.failed.get_or_insert(path); })? {
                 OperationResult::Done | OperationResult::Skipped => {}
                 OperationResult::Canceled => return Ok(OperationResult::Canceled),
             }
@@ -24282,11 +24614,11 @@ fn delete_local_entry(
         reporter.update("Usuwanie elementu.", Some(path), None);
     }
     if directory || link_to_directory {
-        fs::remove_dir(path)?;
+        remove_empty_local_dir(path, metadata)?;
     } else {
         fs::remove_file(path)?;
     }
-    *changed = true;
+    deleted.changed = true;
     let counts = if directory {
         ItemCounts { files: 0, directories: 1, bytes: 0 }
     } else {
@@ -24296,6 +24628,27 @@ fn delete_local_entry(
         reporter.add_counts(counts, "Element usunięty.", Some(path), None);
     }
     Ok(OperationResult::Done)
+}
+
+/// Windows refuses to remove a read-only folder, even an empty one or a link to a folder.
+/// Changing the attributes of a link does not touch its target.
+fn remove_empty_local_dir(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_READONLY, SetFileAttributesW};
+
+    let error = match fs::remove_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => error,
+        result => return result,
+    };
+    let attributes = metadata.file_attributes();
+    let name = path_wide(path);
+    if attributes & FILE_ATTRIBUTE_READONLY == 0
+        || unsafe { SetFileAttributesW(name.as_ptr(), attributes & !FILE_ATTRIBUTE_READONLY) } == 0
+    {
+        return Err(error);
+    }
+    fs::remove_dir(path).inspect_err(|_| {
+        unsafe { SetFileAttributesW(name.as_ptr(), attributes); }
+    })
 }
 
 fn delete_path_after_move(path: &Path) -> io::Result<()> {
@@ -24640,16 +24993,17 @@ mod tests {
 
     #[test]
     fn unfinished_transfers_say_what_was_done() {
-        for (move_mode, canceled, done, skipped, total, expected) in [
-            (false, false, 5, 0, 5, None),
-            (false, true, 0, 0, 5, Some("Anulowano")),
-            (false, true, 4, 0, 10, Some("Anulowano. Skopiowano 4 z 10")),
-            (true, false, 3, 2, 5, Some("Przeniesiono 3 z 5. Pominięto 2 elementy")),
-            (false, false, 0, 1, 1, Some("Pominięto 1 element")),
-            (false, false, 0, 0, 3, None),
-            (false, false, 3, 0, 10, Some("Przerwano przez błąd. Skopiowano 3 z 10")),
+        for (move_mode, canceled, done, skipped, failed, total, expected) in [
+            (false, false, 5, 0, 0, 5, None),
+            (false, true, 0, 0, 0, 5, Some("Anulowano")),
+            (false, true, 4, 0, 0, 10, Some("Anulowano. Skopiowano 4 z 10")),
+            (true, false, 3, 2, 0, 5, Some("Przeniesiono 3 z 5. Pominięto 2 elementy")),
+            (false, false, 0, 1, 0, 1, Some("Pominięto 1 element")),
+            (false, false, 0, 0, 0, 3, None),
+            (false, false, 3, 0, 0, 10, Some("Przerwano przez błąd. Skopiowano 3 z 10")),
+            (false, false, 3, 0, 2, 5, Some("Skopiowano 3 z 5. Z powodu błędu pominięto 2 elementy")),
         ] {
-            assert_eq!(partial_transfer_summary(move_mode, canceled, done, skipped, total).as_deref(), expected);
+            assert_eq!(partial_transfer_summary(move_mode, canceled, done, skipped, failed, total).as_deref(), expected);
         }
     }
 
@@ -25053,11 +25407,14 @@ mod tests {
         let handle = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .open(&locked).unwrap();
         let mut deleted = PermanentDeletion::default();
-        let operation = ElevatedLocalOperation::DeleteTargets { targets: vec![first.clone(), locked.clone()] };
-        assert!(execute_elevated_local_operation(operation, &mut deleted).is_err());
-        assert_eq!(deleted.removed, HashSet::from([first.clone()]));
+        let last = root.join("Ostatni.txt");
+        fs::write(&last, b"ostatni").unwrap();
+        let operation = ElevatedLocalOperation::DeleteTargets { targets: vec![first.clone(), locked.clone(), last.clone()] };
+        let error = execute_elevated_local_operation(operation, &mut deleted, &mut Vec::new()).unwrap_err();
+        assert!(error.to_string().starts_with("W użyciu.txt. Plik jest używany."));
+        assert_eq!(deleted.removed, HashSet::from([first.clone(), last.clone()]));
         assert!(deleted.changed && !deleted.uncertain);
-        assert!(!first.exists());
+        assert!(!first.exists() && !last.exists());
         assert_eq!(fs::read(&locked).unwrap(), b"zachowaj");
         drop(handle);
         fs::remove_dir_all(&root).unwrap();
@@ -25081,11 +25438,46 @@ mod tests {
         let mut progress = ProgressReporter::new(
             sender, null_mut(), Arc::new(AtomicBool::new(false)), "test", ItemCounts::default(), replies,
         );
-        let mut changed = false;
-        assert!(delete_local_path(&folder, &mut Some(&mut progress), &mut changed).unwrap() == OperationResult::Done);
-        assert!(changed && !folder.exists());
+        let mut deleted = PermanentDeletion::default();
+        assert!(delete_local_path(&folder, &mut Some(&mut progress), &mut deleted).unwrap() == OperationResult::Done);
+        assert!(deleted.changed && !folder.exists());
         assert_eq!((progress.processed.files, progress.processed.directories, progress.processed.bytes), (3, 2, 3));
         assert_eq!(fs::read(outside.join("Zachowaj.txt")).unwrap(), b"zachowaj");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn permanent_deletion_removes_read_only_folders_and_links() {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_READONLY, SetFileAttributesW};
+
+        let root = unique_temp_file_path("AmigaFmTests", "delete-read-only").unwrap();
+        let outside = root.join("Poza usuwanym");
+        let folder = root.join("Usuwany");
+        let inner = folder.join("Podfolder");
+        let link = folder.join("Powiązanie");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(outside.join("Zachowaj.txt"), b"zachowaj").unwrap();
+        fs::write(inner.join("Plik.txt"), b"1").unwrap();
+        let linked = Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(&link).arg(&outside)
+            .creation_flags(CREATE_NO_WINDOW_FLAG).output().unwrap();
+        assert!(linked.status.success());
+        for path in [&outside, &inner, &link, &folder] {
+            assert_ne!(unsafe { SetFileAttributesW(path_wide(path).as_ptr(), FILE_ATTRIBUTE_READONLY) }, 0);
+        }
+        delete_local_path(&folder, &mut None, &mut PermanentDeletion::default()).unwrap();
+        assert!(!folder.exists());
+        assert_eq!(fs::read(outside.join("Zachowaj.txt")).unwrap(), b"zachowaj");
+        assert_ne!(fs::symlink_metadata(&outside).unwrap().file_attributes() & FILE_ATTRIBUTE_READONLY, 0);
+
+        // A folder that cannot be removed keeps its attribute.
+        let occupied = root.join("Zajęty");
+        fs::create_dir(&occupied).unwrap();
+        fs::write(occupied.join("Plik.txt"), b"1").unwrap();
+        assert_ne!(unsafe { SetFileAttributesW(path_wide(&occupied).as_ptr(), FILE_ATTRIBUTE_READONLY) }, 0);
+        assert!(remove_empty_local_dir(&occupied, &fs::symlink_metadata(&occupied).unwrap()).is_err());
+        assert!(occupied.join("Plik.txt").exists());
+        assert_ne!(fs::symlink_metadata(&occupied).unwrap().file_attributes() & FILE_ATTRIBUTE_READONLY, 0);
         fs::remove_dir_all(&root).unwrap();
     }
 

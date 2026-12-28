@@ -33,7 +33,7 @@ struct LocalStage {
     retain_previous: bool,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct LocalPathState {
     volume: u32,
     file_index: [u32; 2],
@@ -734,7 +734,9 @@ pub(super) unsafe fn stage_from_source(
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Poprzednia nazwa jest już zajęta"));
         }
         let current = LocalPathState::read(destination);
-        let backup = if matches!(mode, LocalCopyMode::TrackCopy | LocalCopyMode::TrackNew | LocalCopyMode::VerifyPublication { .. })
+        // Also a link to a folder. Only joining folders may change what is inside one.
+        let folder = current.as_ref().is_ok_and(LocalPathState::is_directory);
+        let backup = if !folder && matches!(mode, LocalCopyMode::TrackCopy | LocalCopyMode::TrackNew | LocalCopyMode::VerifyPublication { .. })
             && current.as_ref().is_ok_and(LocalPathState::supports_undo)
             && recycle_bin::available(&[destination.to_path_buf()])
         {
@@ -747,16 +749,19 @@ pub(super) unsafe fn stage_from_source(
             Err(_) => false,
         };
         let notice = match (&backup, &mode) {
+            _ if folder => ConflictBackup::Folder,
             (None, _) if cloud => ConflictBackup::Cloud,
-            (None, _) => ConflictBackup::None,
+            (None, _) => ConflictBackup::Permanent,
             (Some(_), LocalCopyMode::VerifyPublication { undoable: false }) => ConflictBackup::Recycled,
+            (Some(_), _) if progress.undo_unavailable => ConflictBackup::Recycled,
             (Some(_), _) => ConflictBackup::Undoable,
         };
         match progress.ask_local_conflict(destination, notice)? {
+            ConflictChoice::Merge => return Err(transfer_merge::unexpected_conflict_choice()),
+            ConflictChoice::Replace if folder => return Err(transfer_merge::unexpected_conflict_choice()),
             ConflictChoice::Replace => {
                 previous = backup;
                 cloud_replace = cloud;
-                progress.replacement_requires_bin |= cloud || previous.is_some();
                 Some(current?)
             }
             ConflictChoice::KeepBoth => {
@@ -785,6 +790,8 @@ pub(super) unsafe fn stage_from_source(
     } else {
         LocalStage::new(destination)?
     };
+    // Without access to the folder nothing was started, so administrator rights can still help.
+    progress.replacement_requires_bin |= cloud_replace || previous.is_some();
     let mut denied = false;
     let mut publication = None;
     let mut publish_error = |error: io::Error| {
@@ -836,7 +843,8 @@ pub(super) unsafe fn stage_from_source(
             if copy.is_none() {
                 return Err(io::Error::other("Nie można sprawdzić nowej wersji. Wybierz Zachowaj obie wersje."));
             }
-            recycled = Some(stage.commit_replacement(destination, original, expected, &progress.cancel_flag)?);
+            recycled = Some(stage.commit_replacement(destination, original, expected, &progress.cancel_flag)
+                .inspect_err(|error| progress.note_busy_target(error, destination))?);
             destination.to_path_buf()
         } else if cloud_replace {
             // The staged copy is complete. Protect the old cloud item just as
@@ -852,7 +860,7 @@ pub(super) unsafe fn stage_from_source(
                 directory_publish::publish(&stage.payload(), destination, || progress.is_canceled())
                     .map_err(&mut publish_error)?;
             } else {
-                stage.commit(destination, replace)?;
+                stage.commit(destination, replace).inspect_err(|error| progress.note_busy_target(error, destination))?;
             }
             destination.to_path_buf()
         };
@@ -874,16 +882,42 @@ pub(super) unsafe fn stage_from_source(
     Ok((result?, publication))
 }
 
-pub(super) fn stage_elevated_replacement(
+/// Replaces only a file and only after an explicit choice. Otherwise a taken name is an error.
+pub(super) fn stage_elevated_item(
     destination: &Path,
+    choice: elevated_transfer::Choice,
+    expected: Option<&LocalPathState>,
     copy: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<()> {
-    let expected = if path_exists(destination)? {
-        Some(LocalPathState::read(destination)?)
-    } else {
-        None
+) -> io::Result<PathBuf> {
+    use elevated_transfer::Choice;
+    let occupied = path_exists(destination)?;
+    let replace = match choice {
+        Choice::Replace if occupied => {
+            let state = LocalPathState::read(destination)?;
+            if !state.is_directory() && Some(&state) != expected {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists,
+                    "Pozycja docelowa zmieniła się od czasu potwierdzenia i pozostała bez zmian."));
+            }
+            Some(state).filter(|state| !state.is_directory())
+        }
+        _ => None,
     };
-    stage_local_file(destination, expected, copy)
+    if occupied && replace.is_none() && !matches!(choice, Choice::KeepBoth) {
+        return Err(name_taken());
+    }
+    let mut stage = LocalStage::new(destination)?;
+    copy(&stage.payload())?;
+    match stage.commit(destination, replace) {
+        Err(_) if matches!(choice, Choice::KeepBoth) && path_exists(destination)? => {
+            numbered_copy(&stage.payload(), destination, || false)?.ok_or_else(name_taken)
+        }
+        Err(_) if !matches!(choice, Choice::Replace) && path_exists(destination)? => Err(name_taken()),
+        result => result.map(|()| destination.to_path_buf()),
+    }
+}
+
+fn name_taken() -> io::Error {
+    io::Error::new(io::ErrorKind::AlreadyExists, "Nazwa w folderze docelowym jest już zajęta. Istniejąca pozycja pozostała bez zmian.")
 }
 
 pub(super) fn stage_local_file(
@@ -1227,19 +1261,49 @@ struct RemoteState {
     is_dir: bool,
 }
 
+impl RemoteState {
+    fn new(file: &RemoteFile) -> Self {
+        Self { size: file.metadata().size, modified: file.metadata().modified, is_dir: file.is_dir() }
+    }
+
+    /// The date of a file left out of the FTP listing is not known.
+    fn is_same_version(&self, other: &Self) -> bool {
+        self.size == other.size && self.is_dir == other.is_dir
+            && (self.modified == other.modified || self.modified.is_none())
+    }
+
+    fn version(&self) -> String {
+        cloud_move::version("Na serwerze", self.is_dir, self.size, self.modified.and_then(format_system_time_label))
+    }
+}
+
+pub(super) fn remote_version(title: &str, file: &RemoteFile) -> String {
+    let metadata = file.metadata();
+    cloud_move::version(title, file.is_dir(), metadata.size, metadata.modified.and_then(format_system_time_label))
+}
+
 fn remote_state(client: &mut RemoteClient, path: &Path) -> io::Result<RemoteState> {
-    let file = client.stat_for_tree(path)?;
-    Ok(RemoteState {
-        size: file.metadata().size,
-        modified: file.metadata().modified,
-        is_dir: file.is_dir(),
-    })
+    client.stat_for_tree(path).map(|file| RemoteState::new(&file))
+}
+
+/// Reads what is under the target name. The listing of a joined folder is enough for a taken
+/// name, because an outdated answer is found out before anything is replaced.
+fn remote_target(client: &mut RemoteClient, destination: &Path, progress: &ProgressReporter) -> io::Result<Option<RemoteState>> {
+    let taken = match progress.connections.listings.target_entry(destination) {
+        Some(Some(entry)) if matches!(client, RemoteClient::Ftp(_) | RemoteClient::Sftp(_)) =>
+            return Ok(Some(RemoteState::new(entry))),
+        Some(_) => ftp_lookup::is_taken(client, destination)?,
+        None => client.exists(destination)?,
+    };
+    if taken { remote_state(client, destination).map(Some) } else { Ok(None) }
 }
 
 #[derive(PartialEq, Eq)]
 pub(super) struct RemoteMoveSource {
     metadata: RemoteMetadata,
     children: Option<BTreeMap<String, RemoteMoveSource>>,
+    /// Read for a single file, without the listing of its folder.
+    direct: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -1390,9 +1454,22 @@ impl RemoteMoveSource {
         connections: &mut RemoteConnections,
     ) -> io::Result<Self> {
         let mut client = connections.take(&remote.resource)?;
-        let result = Self::read(&mut client, path);
+        // Only the listing can tell a file from a link to it.
+        let listed_file = connections.listings.source_entry(path).is_some_and(|entry| entry.is_file() && !entry.is_symlink());
+        let result = match listed_file.then(|| Self::read_direct(&mut client, path)).transpose() {
+            Ok(Some(Some(file))) => Ok(file),
+            Ok(_) => Self::read(&mut client, path),
+            Err(error) => Err(error),
+        };
         connections.give_back(&remote.resource, client, result.is_ok());
         result
+    }
+
+    fn read_direct(client: &mut RemoteClient, path: &Path) -> io::Result<Option<Self>> {
+        Ok(ftp_lookup::file_version(client, path)?.map(|mut metadata| {
+            metadata.accessed = None;
+            Self { metadata, children: None, direct: true }
+        }))
     }
 
     fn read(client: &mut RemoteClient, path: &Path) -> io::Result<Self> {
@@ -1404,7 +1481,7 @@ impl RemoteMoveSource {
         if entry.is_symlink() {
             return Err(remote_move_link(path));
         }
-        let mut tree = Self { metadata: move_metadata(&entry), children: None };
+        let mut tree = Self { metadata: move_metadata(&entry), children: None, direct: false };
         if !entry.is_dir() {
             return Ok(tree);
         }
@@ -1431,7 +1508,8 @@ impl RemoteMoveSource {
     }
 
     fn verify(&self, client: &mut RemoteClient, path: &Path) -> io::Result<()> {
-        if &Self::read(client, path)? != self {
+        let current = if self.direct { Self::read_direct(client, path)? } else { Some(Self::read(client, path)?) };
+        if current.as_ref() != Some(self) {
             return Err(remote_source_changed());
         }
         Ok(())
@@ -1521,6 +1599,24 @@ fn check_remote_move_cancel(progress: &ProgressReporter) -> io::Result<()> {
     Ok(())
 }
 
+/// WebDAV removes a folder with everything in it. Under a fresh name nobody else adds a file
+/// between the check and the removal. Returns false when the folder is not empty.
+pub(super) fn remove_empty_webdav_folder(client: &mut RemoteClient, path: &Path) -> io::Result<bool> {
+    let staged = remote_staging_path(path)?;
+    publish_remote_item(client, path, &staged)?;
+    let removed = client.list_dir(&staged).and_then(|entries| {
+        if entries.iter().any(|entry| !matches!(entry.name().as_str(), "." | "..")) {
+            return Ok(false);
+        }
+        client.remove_dir(&staged).map(|()| true)
+    });
+    if !matches!(removed, Ok(true)) && let Err(error) = publish_remote_item(client, &staged, path) {
+        return Err(io::Error::other(format!(
+            "Folder źródłowy pozostał na serwerze pod nazwą {}. {error}", remote_shell_path(&staged))));
+    }
+    removed
+}
+
 pub(super) fn remote_staging_path(destination: &Path) -> io::Result<PathBuf> {
     let parent = remote_parent_path(destination)
         .ok_or_else(|| io::Error::other("Brak folderu docelowego"))?;
@@ -1546,7 +1642,7 @@ fn publish_remote_item(
     if let RemoteClient::WebDav(_, http) = client {
         return http.move_without_overwrite(incoming, destination);
     }
-    if client.exists(destination)? {
+    if ftp_lookup::is_taken(client, destination)? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "W międzyczasie powstała pozycja docelowa. Ponów operację, aby rozstrzygnąć konflikt.",
@@ -1580,7 +1676,7 @@ fn replace_remote_item(
     approved: &RemoteState,
 ) -> io::Result<()> {
     client.rename(destination, backup)?;
-    let committed = if remote_state(client, backup).is_ok_and(|state| &state == approved) {
+    let committed = if remote_state(client, backup).is_ok_and(|state| approved.is_same_version(&state)) {
         publish_remote_item(client, incoming, destination)
     } else {
         Err(io::Error::other(
@@ -1603,20 +1699,21 @@ fn replace_remote_item(
 pub(super) unsafe fn copy_with_remote_replacement(
     client: &mut RemoteClient,
     destination: &Path,
+    source_version: Option<String>,
     progress: &mut ProgressReporter,
     copy: impl FnOnce(&mut RemoteClient, &Path, &mut ProgressReporter) -> io::Result<OperationResult>,
 ) -> io::Result<OperationResult> {
     if progress.is_canceled() {
         return Ok(OperationResult::Canceled);
     }
-    let replacement = if client.exists(destination)? {
-        let approved = remote_state(client, destination)?;
-        match progress.ask_conflict(destination, false)? {
+    let replacement = if let Some(approved) = remote_target(client, destination, progress)? {
+        let details = source_version.into_iter().chain([approved.version()]).collect();
+        match progress.ask_server_conflict(destination, approved.is_dir, details)? {
             ConflictChoice::Skip => return Ok(OperationResult::Skipped),
             ConflictChoice::Cancel => return Ok(OperationResult::Canceled),
-            ConflictChoice::Replace => Some((approved, remote_workspace(client, destination)?)),
-            ConflictChoice::KeepBoth => {
-                return Err(io::Error::other("Cel nie obsługuje zachowania obu wersji"));
+            ConflictChoice::Replace if !approved.is_dir => Some((approved, remote_workspace(client, destination)?)),
+            ConflictChoice::Replace | ConflictChoice::Merge | ConflictChoice::KeepBoth => {
+                return Err(transfer_merge::unexpected_conflict_choice());
             }
         }
     } else {
@@ -1670,17 +1767,16 @@ pub(super) unsafe fn move_with_remote_replacement(
     if progress.is_canceled() {
         return Ok(OperationResult::Canceled);
     }
-    if !client.exists(destination)? {
+    let Some(approved) = remote_target(client, destination, progress)? else {
         publish_remote_item(client, source, destination)?;
         return Ok(OperationResult::Done);
-    }
-    let approved = remote_state(client, destination)?;
-    match progress.ask_conflict(destination, false)? {
+    };
+    match progress.ask_server_conflict(destination, approved.is_dir, vec![approved.version()])? {
         ConflictChoice::Skip => return Ok(OperationResult::Skipped),
         ConflictChoice::Cancel => return Ok(OperationResult::Canceled),
-        ConflictChoice::Replace => {}
-        ConflictChoice::KeepBoth => {
-            return Err(io::Error::other("Cel nie obsługuje zachowania obu wersji"));
+        ConflictChoice::Replace if !approved.is_dir => {}
+        ConflictChoice::Replace | ConflictChoice::Merge | ConflictChoice::KeepBoth => {
+            return Err(transfer_merge::unexpected_conflict_choice());
         }
     }
     let workspace = remote_workspace(client, destination)?;

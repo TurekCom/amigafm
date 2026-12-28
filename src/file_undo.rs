@@ -188,6 +188,11 @@ impl History {
         self.unavailable = Some(reason);
     }
 
+    /// The emptied source folder is gone, so its files have no place to return to.
+    pub(super) fn record_joined_move(&mut self) {
+        self.stop_at("Przeniesienia połączonego z istniejącym folderem nie można cofnąć");
+    }
+
     pub(super) fn record_permanent_deletion(&mut self, changed: bool, uncertain: bool) {
         if changed {
             self.stop_at("Ostatniego trwałego usunięcia nie można cofnąć");
@@ -639,7 +644,7 @@ pub(super) fn copy_with_metadata(
     source: &Path, staged: &Path, target: &Path, counts: ItemCounts, progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
     progress.update("Przenoszenie danych.", Some(source), Some(target));
-    match copy_local_item(source, staged, Some(&progress.cancel_flag)) {
+    match copy_local_item(source, staged, Some(&progress.cancel_flag), &mut progress.failed) {
         Err(error) if error.kind() == io::ErrorKind::Interrupted && progress.is_canceled() => Ok(OperationResult::Canceled),
         Err(error) => Err(error),
         Ok(()) => {
@@ -1416,7 +1421,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires the Windows Recycle Bin and NTFS"]
-    fn replacement_undo_recovers_the_exact_prior_file_or_folder() {
+    fn replacement_undo_recovers_the_exact_prior_file() {
         for move_mode in [false, true] {
             let root = setup("undo-replacement");
             let from = root.join("Źródło");
@@ -1426,10 +1431,9 @@ mod tests {
             let original = from.join("Pozycja");
             let occupied = to.join("Pozycja");
             let new_child = if move_mode { original.join("Nowa.txt") } else { original.clone() };
-            let old_child = if move_mode { occupied.join("Stara.txt") } else { occupied.clone() };
+            let old_child = occupied.clone();
             if move_mode {
                 fs::create_dir(&original).unwrap();
-                fs::create_dir(&occupied).unwrap();
             }
             fs::write(&new_child, b"new data").unwrap();
             fs::write(&old_child, b"old content").unwrap();

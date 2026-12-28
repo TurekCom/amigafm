@@ -53,6 +53,7 @@ fn fill(source: &Path, target: &Path, progress: &mut ProgressReporter) -> io::Re
         let entry = entry?;
         let src = entry.path();
         let dst = target.join(entry.file_name());
+        progress.failed = Some(src.clone());
         let info = check_source(&src)?;
         cloud_staging::check_parent(target, &created)?;
         if info.is_directory() {
@@ -94,6 +95,7 @@ fn fill(source: &Path, target: &Path, progress: &mut ProgressReporter) -> io::Re
                 );
             }
         }
+        progress.failed = None;
     }
     check_cancel(progress)?;
     cloud_staging::check_parent(source, &original)?;
