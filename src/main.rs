@@ -4524,7 +4524,11 @@ impl AppState {
         self.settings.discovery_cache = self.discovery_cache.clone();
         self.settings.left_panel_location = Some(self.panels[0].saved_location().clone());
         self.settings.right_panel_location = Some(self.panels[1].saved_location().clone());
-        self.saved_settings = save_settings_file(&settings_file_path(), &self.settings, &self.saved_settings)?;
+        let (saved, copy) = save_settings_file(&settings_file_path(), &self.settings, &self.saved_settings)?;
+        self.saved_settings = saved;
+        if let Err(error) = copy {
+            self.notify_non_interrupting(format!("Ustawienia zapisano, ale nie udało się zapisać ich kopii odzyskiwania. {error}"));
+        }
         Ok(())
     }
 
@@ -16919,7 +16923,7 @@ fn resolve_windows_shortcut(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-// Other errors, such as no access, do not prove that the target is gone.
+// Only a local drive that is connected can prove it. Windows opens or explains the other shortcuts.
 fn shortcut_target_missing(target: &Path) -> bool {
     target.is_absolute() && !is_network_path(target) && target.ancestors().last().is_some_and(Path::is_dir)
         && target.symlink_metadata().is_err_and(|error| path_is_gone(&error))
@@ -17506,17 +17510,9 @@ fn build_measured_progress_lines(
     lines
 }
 
-// Encryption gives a different text each time. Reusing the first one lets a save
-// recognize that a password has not changed.
-static PROTECTED_SECRETS: Mutex<std::collections::BTreeMap<String, String>> = Mutex::new(std::collections::BTreeMap::new());
-
 fn protect_secret(secret: &str) -> io::Result<String> {
     if secret.is_empty() {
         return Ok(String::new());
-    }
-    let mut known = PROTECTED_SECRETS.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(encoded) = known.get(secret) {
-        return Ok(encoded.clone());
     }
     let mut input_bytes = secret.as_bytes().to_vec();
     let input = CRYPT_INTEGER_BLOB {
@@ -17550,7 +17546,6 @@ fn protect_secret(secret: &str) -> io::Result<String> {
     unsafe {
         LocalFree(output.pbData as _);
     }
-    known.insert(secret.to_owned(), encoded.clone());
     Ok(encoded)
 }
 
@@ -17690,8 +17685,9 @@ fn load_settings() -> (AppSettings, Option<&'static str>) {
     let path = settings_file_path();
     let staged = settings_io::restore_path(&path);
     let mut notice = None;
+    let _lock = staged.exists().then(|| settings_io::lock_profile(&path));
+    // Another window can have loaded it while this one was waiting.
     if staged.exists() {
-        let _lock = settings_io::lock_profile(&path);
         if read_settings_document(&staged).is_ok() && settings_io::apply_staged_restore(&path).is_ok() {
             let snapshot = fs::read(&path).and_then(|bytes| settings_io::write_settings(&settings_io::recovery_path(&path), &bytes));
             notice = Some(if snapshot.is_ok() {
@@ -17796,12 +17792,18 @@ impl PersistedAppSettings {
 }
 
 /// Write what changed since `saved`, the state this window loaded or saved last,
-/// and keep what another window has saved meanwhile. Returns the new saved state.
-fn save_settings_file(path: &Path, settings: &AppSettings, saved: &serde_json::Value) -> io::Result<serde_json::Value> {
+/// and keep what another window has saved meanwhile. Returns the new saved state
+/// and whether the recovery copy was written too.
+fn save_settings_file(
+    path: &Path, settings: &AppSettings, saved: &serde_json::Value,
+) -> io::Result<(serde_json::Value, io::Result<()>)> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mine = settings_value(settings)?;
+    let known = connections_in(saved);
+    let mut mine = persist_app_settings(settings)?;
+    keep_secret_texts(&mut mine.network_resources, &known);
+    let mine = serde_json::to_value(mine).map_err(io::Error::other)?;
     let _lock = settings_io::lock_profile(path)?;
     let mut merged = None;
     if let Ok((mut current, _)) = read_current_settings(path) {
@@ -17811,16 +17813,43 @@ fn save_settings_file(path: &Path, settings: &AppSettings, saved: &serde_json::V
                 resource.profile_id.clone_from(&known.profile_id);
             }
         }
-        let document = settings_merge::merge(saved, &mine, &settings_value(&current)?);
+        let mut current = persist_app_settings(&current)?;
+        keep_secret_texts(&mut current.network_resources, &known);
+        let document = settings_merge::merge(saved, &mine, &serde_json::to_value(current).map_err(io::Error::other)?);
         // Loading applies the usual limits and settles keys assigned in both windows.
         merged = Some(serde_json::from_value::<PersistedAppSettings>(document).map_err(io::Error::other)?.into_runtime());
     }
-    let persisted = persist_app_settings(merged.as_ref().unwrap_or(settings))?;
+    let mut persisted = persist_app_settings(merged.as_ref().unwrap_or(settings))?;
+    keep_secret_texts(&mut persisted.network_resources, &connections_in(&mine));
     let contents = serde_json::to_string_pretty(&persisted)
         .map_err(|error| io::Error::other(error.to_string()))?;
     settings_io::write_changed_settings(path, contents.as_bytes())?;
-    settings_io::write_changed_settings(&settings_io::recovery_path(path), contents.as_bytes())?;
-    Ok(mine)
+    let copy = settings_io::write_changed_settings(&settings_io::recovery_path(path), contents.as_bytes());
+    Ok((mine, copy))
+}
+
+fn connections_in(document: &serde_json::Value) -> Vec<PersistedNetworkResource> {
+    serde_json::from_value(document["network_resources"].clone()).unwrap_or_default()
+}
+
+/// Encryption gives a different text each time. Where the password is still the same,
+/// take the text from `known`, so that comparing the texts shows only real changes.
+fn keep_secret_texts(resources: &mut [PersistedNetworkResource], known: &[PersistedNetworkResource]) {
+    for resource in resources {
+        let Some(known) = known.iter().find(|known| known.profile_id == resource.profile_id) else { continue; };
+        for (text, known) in [
+            (&mut resource.encrypted_password, &known.encrypted_password),
+            (&mut resource.encrypted_root_password, &known.encrypted_root_password),
+            (&mut resource.encrypted_sudo_password, &known.encrypted_sudo_password),
+            (&mut resource.encrypted_ssh_key, &known.encrypted_ssh_key),
+        ] {
+            if !text.is_empty() && !known.is_empty() && let Some(secret) = unprotect_secret(known)
+                && unprotect_secret(text) == Some(secret)
+            {
+                text.clone_from(known);
+            }
+        }
+    }
 }
 
 fn settings_value(settings: &AppSettings) -> io::Result<serde_json::Value> {
@@ -25472,7 +25501,9 @@ mod tests {
                 Self { path: path.to_owned(), saved: settings_value(&settings).unwrap(), settings }
             }
             fn save(&mut self) {
-                self.saved = save_settings_file(&self.path, &self.settings, &self.saved).unwrap();
+                let (saved, copy) = save_settings_file(&self.path, &self.settings, &self.saved).unwrap();
+                self.saved = saved;
+                copy.unwrap();
             }
         }
         let connection = |host: &str, password: &str| {
@@ -25522,6 +25553,42 @@ mod tests {
         }
         first.save();
         assert_eq!(Window::open(&path).settings.favorites.files, [PathBuf::from("C:\\Plik.txt")]);
+
+        // Equal passwords must not look equal in the file, and an unchanged one keeps its text.
+        let secrets = |path: &Path| connections_in(&read_settings_document(path).unwrap()).into_iter()
+            .map(|resource| (resource.host, resource.encrypted_password)).collect::<std::collections::BTreeMap<_, _>>();
+        let mut second = Window::open(&path);
+        second.settings.network_resources = vec![connection("a", "takie samo"), connection("b", "takie samo")];
+        second.save();
+        let before = secrets(&path);
+        assert_ne!(before["a"], before["b"]);
+        second.settings.view_options.show_hidden ^= true;
+        second.save();
+        assert_eq!(secrets(&path), before);
+
+        // An edit here wins over a removal there. The same connection added twice is one.
+        let mut third = Window::open(&path);
+        third.settings.network_resources.remove(0);
+        third.settings.network_resources.push(connection("c", "tajne"));
+        third.save();
+        second.settings.network_resources[0].password = "nowe".into();
+        second.settings.network_resources.push(connection("c", ""));
+        second.save();
+        second.save();
+        third.save();
+        let mut result: Vec<_> = Window::open(&path).settings.network_resources.into_iter()
+            .map(|resource| (resource.host, resource.password)).collect();
+        result.sort();
+        assert_eq!(result, [("a", "nowe"), ("b", "takie samo"), ("c", "tajne")].map(|(host, password)| (host.to_owned(), password.to_owned())));
+
+        // Without the recovery copy the settings themselves are still saved.
+        let copy = settings_io::recovery_path(&path);
+        fs::remove_file(&copy).unwrap();
+        fs::create_dir(&copy).unwrap();
+        second.settings.favorites.files.push("C:\\Drugi.txt".into());
+        let (saved, copy) = save_settings_file(&path, &second.settings, &second.saved).unwrap();
+        assert!(copy.is_err() && saved["favorite_files"].as_array().unwrap().contains(&"C:\\Drugi.txt".into()));
+        assert!(Window::open(&path).settings.favorites.files.contains(&PathBuf::from("C:\\Drugi.txt")));
     }
 
     // Nothing here may start through the shell: its windows open on the user's desktop.
