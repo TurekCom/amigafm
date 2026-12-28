@@ -33,6 +33,7 @@ mod detail_order;
 mod file_results;
 mod file_undo;
 mod legacy_word_preview;
+mod lost_place;
 mod media_window;
 mod markdown_export;
 mod name_jump;
@@ -3237,6 +3238,7 @@ struct PanelLoadMessage {
     stale: bool,
     sort: PanelSort,
     error: Option<io::Error>,
+    lost_place: Option<lost_place::LostPlace>,
 }
 
 #[derive(Clone)]
@@ -5190,6 +5192,11 @@ impl AppState {
                     }
                 }
             };
+            let mut lost_place = match (&result, &location) {
+                (Err(error), PanelLocation::Filesystem(path)) if !cancel.load(Ordering::Relaxed) =>
+                    lost_place::LostPlace::find(path, error, lost_place::can_be_read),
+                _ => None,
+            };
             let mut send = |entries, first_chunk, last_chunk, error, automatic, sort| {
                 !cancel.load(Ordering::Relaxed)
                     && sender
@@ -5205,6 +5212,7 @@ impl AppState {
                             stale,
                             sort,
                             error,
+                            lost_place: lost_place.take(),
                         })
                         .is_ok()
                     && unsafe { PostMessageW(hwnd as HWND, WM_PANEL_LOAD_EVENT, 0, 0) != 0 }
@@ -5299,6 +5307,10 @@ impl AppState {
                             "poprzednia lokalizacja panelu jest niedostępna, pokazuję dyski",
                         );
                     }
+                    return;
+                }
+                if let Some(lost) = message.lost_place {
+                    self.leave_lost_place(message.panel_index, lost, favorite);
                     return;
                 }
                 let panel = &mut self.panels[message.panel_index];

@@ -107,6 +107,10 @@ impl PanelHistory {
         self.cursor.map(|cursor| self.visits[cursor].clone())
     }
 
+    pub fn current(&self) -> Option<Visit> {
+        self.cursor.map(|cursor| self.visits[cursor].clone())
+    }
+
     pub fn loaded(&mut self, location: &PanelLocation, entry: Option<&PanelEntry>) {
         let selection = entry.map(Position::at);
         if let Some(target) = self.pending.take()
