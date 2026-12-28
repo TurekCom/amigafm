@@ -113,11 +113,19 @@ fn target_options<'a>(
     let paths: Vec<_> = paths.into_iter().collect();
     match common_targets(&paths) {
         Ok(targets) => Ok(TargetOptions::Known(targets)),
-        Err(UNSUPPORTED_FORMAT) if local && paths.len() == 1 && Engine::discover().is_some() => {
+        Err(UNSUPPORTED_FORMAT) if local && paths.len() == 1 && may_contain_audio(paths[0]) && Engine::discover().is_some() => {
             Ok(TargetOptions::InspectAudio)
         }
         Err(reason) => Err(reason),
     }
+}
+
+// An unknown extension may hide a recording, these are known not to.
+fn may_contain_audio(path: &Path) -> bool {
+    !is_archive_file_path(path)
+        && !path.extension().and_then(OsStr::to_str).is_some_and(|extension| {
+            ["exe", "dll", "sha256", "xlsx", "pptx"].iter().any(|kind| extension.eq_ignore_ascii_case(kind))
+        })
 }
 
 pub(super) fn local_conversion_unavailable<'a>(
@@ -895,6 +903,9 @@ mod tests {
             }
             assert!(matches!(target_options([path], false), Err(UNSUPPORTED_FORMAT)));
             assert!(matches!(target_options([path, Path::new("Tekst.md")], true), Err(UNSUPPORTED_FORMAT)));
+        }
+        for name in ["Paczka.zip", "Obraz.iso", "Program.EXE", "Tabela.xlsx", "Paczka.zip.sha256"] {
+            assert!(matches!(target_options([Path::new(name)], true), Err(UNSUPPORTED_FORMAT)), "{name}");
         }
         assert!(matches!(target_options([Path::new("Stacje.m3u8")], true), Err(PLAYLIST_SOURCE)));
         assert!(matches!(target_options([Path::new("Dokument.html")], true), Ok(TargetOptions::Known(_))));

@@ -607,7 +607,7 @@ mod tests {
 
     #[test]
     fn conversion_follows_visible_marks_and_shares_availability_with_dispatch() {
-        let all = [Path::new("A.txt"), Path::new("B.md"), Path::new("C.pdf"), Path::new("D.xlsx")];
+        let all = [Path::new("A.txt"), Path::new("B.md"), Path::new("C.pdf"), Path::new("D.bin")];
         let position = ResultPosition { focused: Some(2), visible: vec![0, 1, 2, 3], ..Default::default() };
         let files = position.files(Mode::RecentFiles, |index| all.get(index).copied());
         let command = ResultCommand::ConvertDocuments;
