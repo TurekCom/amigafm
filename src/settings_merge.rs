@@ -121,7 +121,9 @@ fn with_shared_connections(base: &Value, mine: &Value, current: &Value) -> (Valu
         }
     }
     let [base, mut mine] = [base, mine].map(|value| if names.is_empty() { value.clone() } else { renamed(value, &names) });
-    // A field left empty here must not erase what the other window has saved.
+    // A field left empty here must not erase what the other window has saved,
+    // but a password must never go to another user.
+    const SECRETS: [&str; 4] = ["encrypted_password", "encrypted_root_password", "encrypted_sudo_password", "encrypted_ssh_key"];
     for resource in mine["network_resources"].as_array_mut().into_iter().flatten() {
         let id = profile_id(resource).to_owned();
         if has(items(&base["network_resources"]), &id) || !names.values().any(|name| *name == id) {
@@ -129,7 +131,13 @@ fn with_shared_connections(base: &Value, mine: &Value, current: &Value) -> (Valu
         }
         let (Some(fields), Some(Value::Object(other))) =
             (resource.as_object_mut(), saved.iter().find(|other| profile_id(other) == id)) else { continue; };
+        let given = |name: &str| fields.get(name).is_some_and(|value| *value != "" && *value != false && !value.is_null());
+        let same_user = ["username", "anonymous"].iter().all(|name| fields.get(*name) == other.get(*name))
+            || !["username", "anonymous"].iter().chain(&SECRETS).any(|name| given(name));
         for (name, value) in fields {
+            if !same_user && (name == "username" || SECRETS.contains(&name.as_str())) {
+                continue;
+            }
             if *value == "" && let Some(other) = other.get(name) {
                 value.clone_from(other);
             }
@@ -345,6 +353,19 @@ mod tests {
         let first = merge(&empty, &mine, &current);
         assert_eq!(first["network_resources"], json!([server("B", "Dom", "hasło")]));
         assert_eq!(first["favorite_options"]["remote"], json!([remote("B")]));
+        // The password belongs to its user.
+        let login = |id: &str, user: &str, anonymous: bool, password: &str, name: &str| json!({"profile_id": id, "protocol": "sftp",
+            "host": "nas", "username": user, "anonymous": anonymous, "encrypted_password": password, "display_name": name});
+        let saved = document(json!([login("B", "jan", false, "hasło", "Dom")]), json!([]));
+        for (typed, expected) in [
+            (login("A", "ola", false, "", ""), login("B", "ola", false, "", "Dom")),
+            (login("A", "", true, "", ""), login("B", "", true, "", "Dom")),
+            (login("A", "", false, "inne", ""), login("B", "", false, "inne", "Dom")),
+            (login("A", "jan", false, "", "Nowy"), login("B", "jan", false, "hasło", "Nowy")),
+            (login("A", "", false, "", ""), login("B", "jan", false, "hasło", "Dom")),
+        ] {
+            assert_eq!(merge(&empty, &document(json!([typed]), json!([])), &saved)["network_resources"], json!([expected]));
+        }
         // This window keeps its identifier and later saves still find the connection.
         let edited = document(json!([server("A", "Dom2", "nowe")]), json!([remote("A")]));
         let second = merge(&mine, &edited, &first);
