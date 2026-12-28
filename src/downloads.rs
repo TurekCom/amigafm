@@ -472,6 +472,20 @@ fn download_name(url: &Url, disposition: &str) -> String {
     safe_name(&name.unwrap_or_else(|| percent_decode_lossy(fallback)))
 }
 
+// A page address usually means a mistaken command: the recording is behind the page.
+fn unexpected_page(url: &Url, response: &Response) -> bool {
+    let header = |name| {
+        response.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_ascii_lowercase()
+    };
+    let kind = header(CONTENT_TYPE);
+    let disposition = header(CONTENT_DISPOSITION);
+    let path = url.path().to_ascii_lowercase();
+    matches!(kind.split(';').next().unwrap_or("").trim(), "text/html" | "application/xhtml+xml")
+        && !disposition.starts_with("attachment")
+        && !disposition.contains("filename")
+        && ![".html", ".htm", ".xhtml"].iter().any(|ext| path.ends_with(ext))
+}
+
 #[derive(Default)]
 struct Batch {
     saved: Vec<PathBuf>,
@@ -767,6 +781,22 @@ impl AppState {
         Some((name, password))
     }
 
+    unsafe fn save_page_anyway(&self) -> bool {
+        show_choice_prompt(
+            self.hwnd,
+            "Pobierz z linku",
+            vec![
+                "Ten adres prowadzi do strony internetowej, a nie do pliku.".into(),
+                "Nagranie ze strony pobierzesz poleceniem „Pobierz multimedia”.".into(),
+            ],
+            vec![
+                DialogButton { id: ID_DIALOG_CANCEL, label: "&Nie zapisuj", is_default: true },
+                DialogButton { id: ID_DIALOG_YES, label: "&Zapisz stronę jako HTML", is_default: false },
+            ],
+            Some(&self.nvda),
+        ) == ID_DIALOG_YES
+    }
+
     unsafe fn submit_link(&mut self, panel: usize, mut url: Url) -> io::Result<()> {
         let mut login = None;
         let mut stream = !matches!(url.scheme(), "http" | "https");
@@ -813,7 +843,11 @@ impl AppState {
             }
             stream = stream_response(&response);
             if !stream {
-                let name = download_name(
+                let page = unexpected_page(&url, &response);
+                if page && !self.save_page_anyway() {
+                    return Ok(());
+                }
+                let mut name = download_name(
                     &url,
                     response
                         .headers()
@@ -821,6 +855,9 @@ impl AppState {
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or(""),
                 );
+                if page {
+                    name.push_str(".html");
+                }
                 return self.save_downloads(panel, vec![Download::File(response, name)]);
             }
         }
@@ -1223,6 +1260,28 @@ mod tests {
         assert!(batch(1, 1, 3, false).report(false)[0].ends_with("Nie próbowano pobrać: 3."));
         assert_eq!(batch(2, 0, 3, true).report(false), ["Anulowano pobieranie. Wcześniej zapisano 2 z 5."]);
         assert!(batch(2, 0, 3, true).report(true)[0].ends_with("nic nie wysłano."));
+    }
+
+    #[test]
+    fn only_pages_without_a_file_name_need_a_confirmation() {
+        let page = "Content-Type: text/html; charset=utf-8\r\n";
+        let cases = [
+            ("watch?v=1", page.to_owned(), true),
+            ("", page.to_owned(), true),
+            ("nagranie.mp3", page.to_owned(), true),
+            ("strona.html", page.to_owned(), false),
+            ("Strona.HTM?x=1", page.to_owned(), false),
+            ("get", format!("{page}Content-Disposition: attachment; filename=a.html\r\n"), false),
+            ("nagranie.mp3", "Content-Type: audio/mpeg\r\n".to_owned(), false),
+            ("plik", String::new(), false),
+        ];
+        let (base, server) = serve(cases.iter().map(|(_, h, _)| format!("{h}Content-Length: 0\r\n\r\n")).collect());
+        for (path, _, expected) in &cases {
+            let url = base.join(path).unwrap();
+            let response = request(url.clone(), None, false).unwrap();
+            assert_eq!(unexpected_page(&url, &response), *expected, "{path}");
+        }
+        server.join().unwrap();
     }
 
     #[test]
