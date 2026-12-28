@@ -14,6 +14,7 @@ mod archive_edit;
 mod archive_incoming;
 mod archive_listing;
 mod archive_move;
+mod archive_password;
 mod cloud_folders;
 mod changed_files;
 mod clipboard_files;
@@ -5118,6 +5119,7 @@ impl AppState {
                 std::mem::take(&mut panel.entries)
             }
         });
+        let left_archive = panel.archive_listing.shown_archive();
         let archive_listing = panel.archive_listing.for_load(&location);
         panel.loading = true;
         panel.partition_status = None;
@@ -5134,6 +5136,10 @@ impl AppState {
             panel.selected = 0;
             self.rebuild_panel(panel_index);
             self.update_media_preview_for_focus();
+        }
+
+        if let Some(archive) = left_archive.filter(|archive| !self.shows_archive_file(archive)) {
+            archive_password::forget(&archive);
         }
 
         let favorites = match &location {
@@ -5259,6 +5265,11 @@ impl AppState {
             }
             if message.automatic {
                 self.apply_folder_update(message.panel_index, message.entries, message.sort);
+                return;
+            }
+
+            if let Some(problem) = message.error.as_ref().and_then(archive_password::problem) {
+                self.unlock_loading_panel(message.panel_index, problem);
                 return;
             }
 
@@ -6185,6 +6196,11 @@ impl AppState {
                 return;
             }
         };
+        if matches!(source, MediaPreviewSource::Archive { .. })
+            && !self.unlock_panel_items(panel_index, entry.path.as_slice())
+        {
+            return;
+        }
         if let Some(preview) = &mut self.media_preview {
             preview.play(source);
         } else {
@@ -8799,6 +8815,10 @@ impl AppState {
             self.notify(message);
             return None;
         }
+        // Only the archive in the active panel can be the source.
+        if !self.unlock_panel_items(self.active_panel, &[item.to_path_buf()]) {
+            return None;
+        }
         let (target, temporary_dir) = match destination {
             Some(target) => (target, None),
             None => match unique_temp_file_path("AmigaFmNativeArchive", "open") {
@@ -8875,13 +8895,32 @@ impl AppState {
         let destination_label = extraction_target_label(&jobs, matches!(mode, ExtractMode::NamedFolder), &destinations);
         let mut counts = ItemCounts::default();
         let mut job_summaries = Vec::new();
+        let _passwords = archive_password::ForgetLater(jobs.iter().map(|job| job.archive_path.clone())
+            .filter(|archive| !self.shows_archive_file(archive)).collect());
         for job in &jobs {
-            let listing = match self.panels[panel_index].archive_listing.current(&job.archive_path) {
-                Some(listing) => Ok(listing),
-                None => parse_archive_list(&job.archive_path).map(Arc::new),
+            let listing = loop {
+                let listing = match self.panels[panel_index].archive_listing.current(&job.archive_path) {
+                    Some(listing) => Ok(listing),
+                    None => parse_archive_list(&job.archive_path).map(Arc::new),
+                };
+                match listing {
+                    Err(error) if let Some(problem) = archive_password::problem(&error) => {
+                        if !self.ask_archive_password(&job.archive_path, problem) {
+                            self.notify("anulowano");
+                            return;
+                        }
+                    }
+                    listing => break listing,
+                }
             };
-            match listing.map(|listing| archive_extract_counts(&listing, &job.items)) {
-                Ok(summary) => {
+            match listing {
+                Ok(listing) => {
+                    let encrypted = listing.iter()
+                        .any(|item| item.encrypted && archive_item_matches_selection(&item.path, &job.items));
+                    if !self.unlock_archive(&job.archive_path, encrypted) {
+                        return;
+                    }
+                    let summary = archive_extract_counts(&listing, &job.items);
                     counts.add(summary);
                     job_summaries.push((job.clone(), summary));
                 }
@@ -10609,6 +10648,9 @@ impl AppState {
             self.notify("źródłem musi być lokalny katalog");
             return;
         };
+        if !self.unlock_panel_items(archive_panel_index, &[]) {
+            return;
+        }
         let destination = format!(
             "{}{}",
             archive.archive_path.display(),
@@ -19692,6 +19734,8 @@ struct ArchiveListItem {
     created_label: Option<String>,
     modified_label: Option<String>,
     checksum: Option<String>,
+    encrypted: bool,
+    solid_block: Option<u32>,
     safe_local_member: bool,
     has_relative_name: bool,
 }
@@ -19764,7 +19808,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    seven_zip_command()?.args(args).output()
+    run_cancelable_7z(seven_zip_command()?.args(args), &AtomicBool::new(false), None, |_| {})
 }
 
 fn run_7z_checked<I, S>(args: I) -> io::Result<String>
@@ -19787,6 +19831,9 @@ fn check_7z_status(output: &Output) -> io::Result<()> {
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(error) = archive_password::explain(&stderr, &stdout) {
+            return Err(error);
+        }
         Err(io::Error::other(if !stderr.trim().is_empty() {
             stderr.trim().to_string()
         } else if !stdout.trim().is_empty() {
@@ -19941,7 +19988,12 @@ fn run_cancelable_7z(
     if cancel.load(Ordering::Relaxed) {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    let mut child = command.stdin(Stdio::null()).spawn()?;
+    let input = archive_password::input_for(command);
+    let mut child = command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).spawn()?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        // 7-Zip can end without asking.
+        let _ = stdin.write_all(input.as_bytes());
+    }
 
     let stdout = child.stdout.take();
     let stderr = child
@@ -20344,6 +20396,7 @@ fn stage_archive_update(
             return Err(io::ErrorKind::Interrupted.into());
         }
         let output = payload.with_extension(extension);
+        let _password = original.and_then(|original| archive_password::share(original, &output));
         write(original, &output)?;
         transfer_io::rename_new(&output, payload)?;
         if cancel.load(Ordering::Relaxed) {
@@ -20378,6 +20431,13 @@ fn archive_add_command(
     command.current_dir(base_dir);
     command.arg("a").arg("-sse").args(options);
     if let Some(original) = original {
+        // New files in a protected archive have to be protected too.
+        if archive_password::is_known(original) {
+            command.arg("-p");
+            if original.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("zip")) {
+                command.arg("-mem=AES256");
+            }
+        }
         // Write the updated archive to a separate file without modifying the base archive.
         let mut output_spec = std::ffi::OsString::from("-u!");
         output_spec.push(output.as_os_str());
@@ -20592,8 +20652,10 @@ fn create_direct_7z_archive_progress(
         OsStringLike::from(format!("-t{}", options.format.seven_zip_type())),
         OsStringLike::from(format!("-mx={}", options.compression_level)),
     ];
+    let _password = options.encrypted.then(|| archive_password::lend(output_path, &options.password));
     if options.encrypted {
-        args.push(OsStringLike::from(format!("-p{}", options.password)));
+        // Without a value 7-Zip asks for the password and reads it from its input.
+        args.push(OsStringLike::from("-p"));
         if options.format == ArchiveFormat::SevenZip {
             args.push(OsStringLike::from("-mhe=on"));
         }
@@ -21030,6 +21092,8 @@ fn list_archive(archive: &Path, cancel: Option<&AtomicBool>) -> io::Result<(Vec<
                 .cloned(),
             modified_label,
             checksum,
+            encrypted: record.get("Encrypted").is_some_and(|value| value.trim() == "+"),
+            solid_block: record.get("Block").and_then(|value| value.trim().parse().ok()),
             safe_local_member,
             has_relative_name,
         });
@@ -21059,6 +21123,8 @@ fn list_archive(archive: &Path, cancel: Option<&AtomicBool>) -> io::Result<(Vec<
             size,
             modified_label: None,
             checksum: None,
+            encrypted: false,
+            solid_block: None,
             safe_local_member: true,
             has_relative_name: true,
             created_label: None,
@@ -21152,6 +21218,8 @@ fn read_archive_entries(
                     created_label: None,
                     modified_label: None,
                     checksum: None,
+                    encrypted: false,
+                    solid_block: None,
                     safe_local_member: true,
                     has_relative_name: true,
                 });
