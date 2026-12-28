@@ -3202,6 +3202,11 @@ impl ProgressDialogOptions {
         }
     }
 
+    // The caller reports the outcome once the window has closed.
+    fn archive_task() -> Self {
+        Self { auto_close_on_success: true, auto_close_on_cancel: true, ..Self::default() }
+    }
+
     fn preparation() -> Self {
         Self { auto_close_on_retryable_error: false, ..Self::file_transfer() }
     }
@@ -8737,7 +8742,7 @@ impl AppState {
                 return Some(Ok(()));
             }
             Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
-            Ok(WorkerOutcome::Error(message)) => self.report_error(message),
+            Ok(WorkerOutcome::Error(message)) => self.set_status(message),
             Err(error) => self.report_error(error),
         }
         None
@@ -8793,7 +8798,7 @@ impl AppState {
             Ok(WorkerOutcome::Success) => Some(target),
             Ok(WorkerOutcome::Canceled) => None,
             Ok(WorkerOutcome::Error(message)) => {
-                self.report_error(message);
+                self.set_status(message);
                 None
             }
             Err(error) => {
@@ -8879,7 +8884,7 @@ impl AppState {
             "Wypakowywanie",
             initial_lines,
             Some(&self.nvda),
-            ProgressDialogOptions::default(),
+            ProgressDialogOptions::archive_task(),
             move |progress_hwnd, sender, cancel_flag, conflict_receiver| {
                 let mut progress = ProgressReporter::new(
                     sender,
@@ -8938,7 +8943,12 @@ impl AppState {
                         (message.clone(), WorkerOutcome::Error(message))
                     }
                 };
-                progress.finish(&message, message.trim_end_matches('.').to_owned(), outcome);
+                let speech = if matches!(outcome, WorkerOutcome::Error(_)) {
+                    message.trim_end_matches('.').to_owned()
+                } else {
+                    String::new()
+                };
+                progress.finish(&message, speech, outcome);
             },
         ) {
             Ok(outcome) => outcome,
@@ -8964,7 +8974,7 @@ impl AppState {
                 "Wypakowywanie anulowane.",
                 tally,
             )),
-            WorkerOutcome::Error(message) => self.report_error(message),
+            WorkerOutcome::Error(message) => self.set_status(message),
         }
     }
 
@@ -9112,7 +9122,7 @@ impl AppState {
             "Tworzenie archiwum",
             initial_lines,
             Some(&self.nvda),
-            ProgressDialogOptions::default(),
+            ProgressDialogOptions::archive_task(),
             move |progress_hwnd, sender, cancel_flag, conflict_receiver| {
                 let mut progress = ProgressReporter::new(
                     sender,
@@ -9125,7 +9135,7 @@ impl AppState {
                 if progress.is_canceled() {
                     progress.finish(
                         "Tworzenie archiwum anulowane.",
-                        "anulowano".to_string(),
+                        String::new(),
                         WorkerOutcome::Canceled,
                     );
                     return;
@@ -9146,14 +9156,14 @@ impl AppState {
                         );
                         progress.finish(
                             "Tworzenie archiwum ukończone.",
-                            "tworzenie archiwum ukończone".to_string(),
+                            String::new(),
                             WorkerOutcome::Success,
                         );
                     }
                     Err(error) if is_canceled_io_error(&error) => {
                         progress.finish(
                             "Tworzenie archiwum anulowane.",
-                            "anulowano".to_string(),
+                            String::new(),
                             WorkerOutcome::Canceled,
                         );
                     }
@@ -9185,7 +9195,7 @@ impl AppState {
                 self.notify_result("tworzenie archiwum ukończone");
             }
             WorkerOutcome::Canceled => self.notify("anulowano"),
-            WorkerOutcome::Error(message) => self.report_error(message),
+            WorkerOutcome::Error(message) => self.set_status(message),
         }
     }
 
@@ -9259,7 +9269,7 @@ impl AppState {
             ],
             Some(&self.nvda),
             move |cancel| join_split_files(&targets, &worker_output, cancel),
-            Some("łączenie archiwum ukończone"),
+            None,
         );
         match outcome {
             Ok(WorkerOutcome::Success) => {
@@ -9267,7 +9277,7 @@ impl AppState {
                 self.notify_result("łączenie archiwum ukończone");
             }
             Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
-            Ok(WorkerOutcome::Error(message)) => self.report_error(message),
+            Ok(WorkerOutcome::Error(message)) => self.set_status(message),
             Err(error) => self.report_error(error),
         }
     }
@@ -9391,7 +9401,7 @@ impl AppState {
             ],
             Some(&self.nvda),
             move |cancel| create_sha256_file(&targets, &worker_output, replace, cancel),
-            Some("Suma kontrolna została utworzona"),
+            None,
         );
         match outcome {
             Ok(WorkerOutcome::Success) => {
@@ -9399,7 +9409,7 @@ impl AppState {
                 self.notify_result("Suma kontrolna została utworzona");
             }
             Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
-            Ok(WorkerOutcome::Error(message)) => self.report_error(message),
+            Ok(WorkerOutcome::Error(message)) => self.set_status(message),
             Err(error) => self.report_error(error),
         }
     }
@@ -9444,7 +9454,7 @@ impl AppState {
                 }
                 Ok(())
             },
-            Some("Suma kontrolna jest poprawna"),
+            None,
         );
         match outcome {
             Ok(WorkerOutcome::Success) => {
@@ -9457,7 +9467,7 @@ impl AppState {
                 self.notify_non_interrupting(message);
             }
             Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
-            Ok(WorkerOutcome::Error(message)) => self.report_error(message),
+            Ok(WorkerOutcome::Error(message)) => self.set_status(message),
             Err(error) => self.report_error(error),
         }
     }
