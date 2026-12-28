@@ -1880,7 +1880,6 @@ impl DiscoveredServer {
             host: self.host.clone(),
             default_directory: self.default_directory.clone(),
             display_name,
-            anonymous: true,
             ..NetworkResource::default()
         }
     }
@@ -21772,15 +21771,20 @@ where
                         continue;
                     }
                     current_service = Some(instance_key);
-                    let mut added_any = false;
-                    for address in resolved.get_addresses_v4() {
-                        added_any = true;
+                    let name = normalized_mdns_hostname(resolved.get_hostname());
+                    let secure = spec.service_type.starts_with("_webdavs.");
+                    let mut hosts = resolved.get_addresses_v4().iter().map(ToString::to_string).collect::<Vec<_>>();
+                    // A certificate names the server, not its IP address.
+                    if let Some(name) = name.clone().filter(|_| secure || hosts.is_empty()) {
+                        hosts = vec![name];
+                    }
+                    for host in hosts {
                         push_discovered_server(
                             &mut discovered,
                             &mut seen,
                             DiscoveredServer {
-                                host: address.to_string(),
-                                resolved_name: normalized_mdns_hostname(resolved.get_hostname()),
+                                host: discovered_address(spec.protocol, &host, resolved.get_port(), secure),
+                                resolved_name: name.clone(),
                                 protocol: spec.protocol,
                                 default_directory: mdns_default_directory(spec.protocol, &resolved),
                                 detail: Some(format!(
@@ -21790,30 +21794,6 @@ where
                                 )),
                             },
                         );
-                    }
-                    if !added_any {
-                        if let Some(host) = normalized_mdns_hostname(resolved.get_hostname()) {
-                            push_discovered_server(
-                                &mut discovered,
-                                &mut seen,
-                                DiscoveredServer {
-                                    host,
-                                    resolved_name: normalized_mdns_hostname(
-                                        resolved.get_hostname(),
-                                    ),
-                                    protocol: spec.protocol,
-                                    default_directory: mdns_default_directory(
-                                        spec.protocol,
-                                        &resolved,
-                                    ),
-                                    detail: Some(format!(
-                                        "{}, port {}",
-                                        spec.detail,
-                                        resolved.get_port()
-                                    )),
-                                },
-                            );
-                        }
                     }
                 }
             }
@@ -21836,6 +21816,23 @@ where
 
     let _ = daemon.shutdown();
     Ok(discovered)
+}
+
+/// Names the port only when a connection would not use it by default.
+fn discovered_address(protocol: NetworkProtocol, host: &str, port: u16, secure: bool) -> String {
+    let default_port = match protocol {
+        NetworkProtocol::Sftp => 22,
+        NetworkProtocol::Ftp | NetworkProtocol::Ftps => FTP_CONTROL_PORT,
+        NetworkProtocol::WebDav => if secure { 443 } else { 80 },
+        // Windows shares and NFS do not take the service port from the address.
+        _ => return host.to_owned(),
+    };
+    let scheme = if secure { "https://" } else { "" };
+    if port == default_port {
+        format!("{scheme}{host}")
+    } else {
+        format!("{scheme}{host}:{port}")
+    }
 }
 
 fn mdns_default_directory(
@@ -22313,13 +22310,13 @@ fn probe_host_services(host: &str) -> Vec<DiscoveredServer> {
             },
         });
     }
-    if probe_webdav_from_open_ports(host, &open_ports) {
+    if let Some(port) = probe_webdav_from_open_ports(host, &open_ports) {
         services.push(DiscoveredServer {
-            host: host.to_string(),
+            host: discovered_address(NetworkProtocol::WebDav, host, port, port == 443),
             resolved_name: None,
             protocol: NetworkProtocol::WebDav,
             default_directory: String::new(),
-            detail: None,
+            detail: Some(format!("port {port}")),
         });
     }
     services
@@ -22449,13 +22446,10 @@ fn probe_nfs_services(host: &str) -> Vec<DiscoveredServer> {
     Vec::new()
 }
 
-fn probe_webdav_from_open_ports(host: &str, open_ports: &HashSet<u16>) -> bool {
-    for port in [80u16, 8080, 443] {
-        if open_ports.contains(&port) && probe_webdav_on_port(host, port) {
-            return true;
-        }
-    }
-    false
+fn probe_webdav_from_open_ports(host: &str, open_ports: &HashSet<u16>) -> Option<u16> {
+    [80u16, 8080, 443]
+        .into_iter()
+        .find(|port| open_ports.contains(port) && probe_webdav_on_port(host, *port))
 }
 
 fn probe_webdav_on_port(host: &str, port: u16) -> bool {
