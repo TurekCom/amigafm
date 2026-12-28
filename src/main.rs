@@ -3120,6 +3120,7 @@ enum ExtractMode {
 
 struct ArchiveCreateDialogState {
     owner: HWND,
+    base_dir: PathBuf,
     initial_name: String,
     single_file_source: bool,
     dropdown_selection: Option<(HWND, usize)>,
@@ -9019,6 +9020,7 @@ impl AppState {
         let single_file_source = matches!(targets.as_slice(), [path] if path.is_file());
         let Some(options) = show_archive_create_dialog(
             self.hwnd,
+            &base_dir,
             &default_name,
             single_file_source,
             Some(&self.nvda),
@@ -12960,13 +12962,7 @@ unsafe extern "system" fn archive_create_dialog_proc(
                         if let Some(reason) =
                             archive_create_option_error(format, state.single_file_source, encrypted)
                         {
-                            let mut lines = state.prompt_lines.clone();
-                            lines[0] = reason.to_string();
-                            populate_listbox_lines(state.info_hwnd, &lines);
-                            SetFocus(state.format_hwnd);
-                            if let Some(app) = app_state_mut(state.owner) {
-                                app.nvda.speak(reason);
-                            }
+                            refuse_archive_options(state, reason, state.format_hwnd);
                             return 0;
                         }
                         let level_index =
@@ -12979,7 +12975,7 @@ unsafe extern "system" fn archive_create_dialog_proc(
                         } else {
                             "AES-256"
                         };
-                        state.result = Some(ArchiveCreateOptions {
+                        let options = ArchiveCreateOptions {
                             format,
                             name: name.trim().to_string(),
                             compression_level: level,
@@ -12987,7 +12983,12 @@ unsafe extern "system" fn archive_create_dialog_proc(
                             encryption: encryption.to_string(),
                             password: read_window_text(state.password_hwnd),
                             volume_size: read_window_text(state.volume_hwnd).trim().to_string(),
-                        });
+                        };
+                        if let Some(reason) = archive_name_error(&archive_output_path(&state.base_dir, &options)) {
+                            refuse_archive_options(state, &reason, state.name_hwnd);
+                            return 0;
+                        }
+                        state.result = Some(options);
                         state.accepted = true;
                     }
                     DestroyWindow(hwnd);
@@ -13042,6 +13043,17 @@ unsafe extern "system" fn archive_create_dialog_proc(
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// Keep the form and its entries, and say what to correct.
+unsafe fn refuse_archive_options(state: &ArchiveCreateDialogState, reason: &str, field: HWND) {
+    let mut lines = state.prompt_lines.clone();
+    lines[0] = reason.to_string();
+    populate_listbox_lines(state.info_hwnd, &lines);
+    SetFocus(field);
+    if let Some(app) = app_state_mut(state.owner) {
+        app.nvda.speak(reason);
     }
 }
 
@@ -14763,12 +14775,14 @@ unsafe fn show_sftp_permissions_dialog(
 
 unsafe fn show_archive_create_dialog(
     owner: HWND,
+    base_dir: &Path,
     initial_name: &str,
     single_file_source: bool,
     nvda: Option<&NvdaController>,
 ) -> Option<ArchiveCreateOptions> {
     let mut state = Box::new(ArchiveCreateDialogState {
         owner,
+        base_dir: base_dir.to_path_buf(),
         initial_name: initial_name.to_string(),
         single_file_source,
         dropdown_selection: None,
@@ -20282,6 +20296,20 @@ fn archive_create_option_error(
     None
 }
 
+// 7-Zip would update an archive that already has this name.
+fn archive_name_error(output: &Path) -> Option<String> {
+    let mut first_part = output.as_os_str().to_owned();
+    first_part.push(".001");
+    for path in [output, Path::new(&first_part)] {
+        match transfer_io::path_exists(path) {
+            Ok(false) => {}
+            Ok(true) => return Some(format!("Nazwa {} jest zajęta. Wpisz inną nazwę.", display_name(path))),
+            Err(error) => return Some(format!("Nie można użyć tej nazwy. {error}")),
+        }
+    }
+    None
+}
+
 fn create_archive_with_7z_progress(
     output_path: &Path,
     targets: &[PathBuf],
@@ -20297,6 +20325,9 @@ fn create_archive_with_7z_progress(
         archive_create_option_error(options.format, single_file_source, options.encrypted)
     {
         return Err(io::Error::other(reason));
+    }
+    if let Some(reason) = archive_name_error(output_path) {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, reason));
     }
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)?;
