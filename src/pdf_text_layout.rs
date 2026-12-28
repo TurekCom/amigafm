@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use pdf_extract::{Document, MediaBox, ObjectId, OutputDev, OutputError, PlainTextOutput, Transform};
 use windows::Foundation::Rect;
@@ -27,8 +28,18 @@ pub(super) fn read_pages(doc: &Document, mut report: impl FnMut(usize, usize, &P
             plain: PlainTextOutput::new(&mut plain),
             layout: ((untagged || !annotations.is_empty()) && horizontal_page(doc, page)).then(Layout::default),
         };
-        if pdf_extract::output_doc_page(doc, &mut output, number).is_err() {
-            break;
+        // The library panics on some font tables. Such a page is left for OCR.
+        let read = catch_unwind(AssertUnwindSafe(|| pdf_extract::output_doc_page(doc, &mut output, number)));
+        match read {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => break,
+            Err(_) => {
+                drop(output);
+                let page = PageText { text: String::new(), recognized: false, unread: false, links: Vec::new() };
+                report(pages.len(), total, &page);
+                pages.push(page);
+                continue;
+            }
         }
         let links = annotations.into_iter().map(|annotation| {
             let label = output.layout.as_ref().and_then(|layout| layout.link_label(&annotation));
@@ -392,6 +403,22 @@ mod tests {
             let doc = document(&text, tagged, rotation);
             assert_eq!(read_pages(&doc, |_, _, _| {})[0].text, plain_text(&doc));
         }
+    }
+
+    #[test]
+    fn a_broken_font_table_leaves_the_page_for_ocr() {
+        let mut doc = document("BT /F1 11 Tf 60 730 Td (City) Tj ET", false, 0);
+        // The table promises more letters than it has.
+        let table = b"/CIDInit /ProcSet findresource begin begincmap 9 beginbfchar <0043> <0043> endbfchar";
+        let table = doc.add_object(Stream::new(Dictionary::new(), table.to_vec()));
+        for object in doc.objects.values_mut() {
+            if let Ok(font) = object.as_dict_mut() && font.has(b"BaseFont") {
+                font.set("ToUnicode", table);
+            }
+        }
+        let mut reported = 0;
+        let pages = read_pages(&doc, |_, total, _| reported += total);
+        assert!(reported == 1 && pages.len() == 1 && pages[0].text.is_empty());
     }
 
     #[test]
