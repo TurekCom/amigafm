@@ -14377,33 +14377,8 @@ unsafe fn run_input_dialog(
                 continue;
             }
             if message.wParam as u32 == 0x0D {
-                if focused == state.edit_hwnd {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_OK as WPARAM,
-                        state.ok_hwnd as LPARAM,
-                    );
-                    continue;
-                }
-                if focused == state.ok_hwnd {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_OK as WPARAM,
-                        state.ok_hwnd as LPARAM,
-                    );
-                    continue;
-                }
-                if focused == state.cancel_hwnd {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_CANCEL as WPARAM,
-                        state.cancel_hwnd as LPARAM,
-                    );
-                    continue;
-                }
+                press_enter(hwnd, focused, ID_DIALOG_OK);
+                continue;
             }
             if message.wParam as u32 == 0x1B {
                 SendMessageW(
@@ -14522,34 +14497,8 @@ unsafe fn show_search_dialog(
                 continue;
             }
             if message.wParam as u32 == 0x0D {
-                if focused == state.edit_hwnd || focused == state.local_hwnd || focused == state.recursive_hwnd {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_SEARCH_LOCAL as WPARAM,
-                        state.local_hwnd as LPARAM,
-                    );
-                    continue;
-                }
-                if let Some(command) = [
-                    (state.scope_hwnd, ID_DIALOG_SEARCH_SCOPE),
-                    (state.history_hwnd, ID_DIALOG_SEARCH_HISTORY),
-                    (state.saved_hwnd, ID_DIALOG_SAVED_SEARCHES),
-                ].into_iter().find_map(|(button, command)| {
-                    (!button.is_null() && button == focused).then_some(command)
-                }) {
-                    SendMessageW(hwnd, WM_COMMAND, command as WPARAM, 0);
-                    continue;
-                }
-                if focused == state.cancel_hwnd {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_CANCEL as WPARAM,
-                        state.cancel_hwnd as LPARAM,
-                    );
-                    continue;
-                }
+                press_enter(hwnd, focused, ID_DIALOG_SEARCH_LOCAL);
+                continue;
             }
             if message.wParam as u32 == 0x1B {
                 SendMessageW(
@@ -14633,11 +14582,18 @@ unsafe fn show_network_connection_dialog(
 
     let mut message: MSG = std::mem::zeroed();
     while !state.done && GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+        if message.message == WM_KEYDOWN && is_repeated_dialog_action(&message) {
+            continue;
+        }
         if message.message == WM_KEYDOWN {
             let focused = GetFocus();
             if message.wParam as u32 == 0x09 {
                 let order = network_dialog_focus_order(&state);
                 focus_in_order(&order, focused, shift_pressed());
+                continue;
+            }
+            if message.wParam as u32 == 0x0D {
+                press_enter(hwnd, focused, ID_DIALOG_OK);
                 continue;
             }
             if message.wParam as u32 == 0x1B {
@@ -14728,27 +14684,8 @@ unsafe fn show_sftp_permissions_dialog(
                     }
                     continue;
                 }
-                if focused == state.mode_hwnd
-                    || focused == state.owner_hwnd
-                    || focused == state.ok_hwnd
-                {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_OK as WPARAM,
-                        state.ok_hwnd as LPARAM,
-                    );
-                    continue;
-                }
-                if focused == state.cancel_hwnd {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_CANCEL as WPARAM,
-                        state.cancel_hwnd as LPARAM,
-                    );
-                    continue;
-                }
+                press_enter(hwnd, focused, ID_DIALOG_OK);
+                continue;
             }
             if message.wParam as u32 == 0x1B {
                 SendMessageW(
@@ -14877,28 +14814,8 @@ unsafe fn show_archive_create_dialog(
                 continue;
             }
             if message.wParam as u32 == 0x0D {
-                if focused == state.name_hwnd
-                    || focused == state.password_hwnd
-                    || focused == state.volume_hwnd
-                    || focused == state.ok_hwnd
-                {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_OK as WPARAM,
-                        state.ok_hwnd as LPARAM,
-                    );
-                    continue;
-                }
-                if focused == state.cancel_hwnd {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_CANCEL as WPARAM,
-                        state.cancel_hwnd as LPARAM,
-                    );
-                    continue;
-                }
+                press_enter(hwnd, focused, ID_DIALOG_OK);
+                continue;
             }
             if message.wParam as u32 == 0x1B {
                 SendMessageW(
@@ -14977,6 +14894,9 @@ unsafe fn show_discovery_dialog(
 
     let mut message: MSG = std::mem::zeroed();
     while !state.done && GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+        if message.message == WM_KEYDOWN && is_repeated_dialog_action(&message) {
+            continue;
+        }
         if message.message == WM_KEYDOWN {
             let focused = GetFocus();
             if message.wParam as u32 == 0x09 {
@@ -14998,13 +14918,8 @@ unsafe fn show_discovery_dialog(
                 );
                 continue;
             }
-            if message.wParam as u32 == 0x0D && focused == state.list_hwnd {
-                SendMessageW(
-                    hwnd,
-                    WM_COMMAND,
-                    ID_NET_DISCOVERY_ADD as WPARAM,
-                    state.add_hwnd as LPARAM,
-                );
+            if message.wParam as u32 == 0x0D {
+                press_enter(hwnd, focused, ID_NET_DISCOVERY_ADD);
                 continue;
             }
         }
@@ -15021,6 +14936,24 @@ unsafe fn show_discovery_dialog(
         SetFocus(owner);
     }
     state.result.take()
+}
+
+// IsDialogMessageW sends IDOK for Enter outside the default button and these
+// windows use other identifiers. A focused button presses itself, any other
+// control confirms the window.
+unsafe fn command_for_enter(focused: HWND, default_id: i32) -> i32 {
+    const DLGC_BUTTONS: isize = 0x0010 | 0x0020; // DLGC_DEFPUSHBUTTON, DLGC_UNDEFPUSHBUTTON
+    if SendMessageW(focused, WM_GETDLGCODE, 0, 0) & DLGC_BUTTONS != 0 {
+        GetDlgCtrlID(focused)
+    } else {
+        default_id
+    }
+}
+
+unsafe fn press_enter(hwnd: HWND, focused: HWND, default_id: i32) {
+    if windows_sys::Win32::UI::WindowsAndMessaging::IsChild(hwnd, focused) != 0 {
+        SendMessageW(hwnd, WM_COMMAND, command_for_enter(focused, default_id) as WPARAM, focused as LPARAM);
+    }
 }
 
 fn is_repeated_dialog_action(message: &MSG) -> bool {
