@@ -15,7 +15,14 @@ impl Omitted {
         if output.status.code() != Some(1) {
             return check_7z_status(output).map(|()| Self::default());
         }
-        Ok(Self::parse(&String::from_utf8_lossy(&output.stderr)))
+        // A killed process also ends with 1. Warnings about missing files come before packing,
+        // so only the size reported at the end shows that the archive is complete.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let finished = String::from_utf8_lossy(&output.stdout).lines().any(|line| line.starts_with("Archive size: "));
+        if !finished || !stderr.lines().any(|line| line.starts_with("WARNING: ")) {
+            return Err(io::Error::other("7-Zip przerwał pracę, zanim ukończył archiwum"));
+        }
+        Ok(Self::parse(&stderr))
     }
 
     // Each warning is a line with the reason followed by a line with the path.
@@ -32,9 +39,6 @@ impl Omitted {
                 omitted.other.push_str(if omitted.other.is_empty() { "" } else { " " });
                 omitted.other.push_str(line);
             }
-        }
-        if omitted.items.is_empty() && omitted.other.is_empty() {
-            omitted.other = "7-Zip nie podał przyczyny".to_owned();
         }
         omitted
     }
@@ -77,11 +81,41 @@ mod tests {
             "Archiwum utworzono, ale pominięto 2 elementy.".to_owned(), "Archiwum: a.7z".to_owned(),
             format!("Pominięto: pod\\b.txt. {locked}"), "Pominięto: c.txt. Brak pliku.".to_owned(),
         ]);
-        for unknown in ["", "WARNING: Coś innego"] {
-            let omitted = Omitted::parse(unknown);
-            assert!(!omitted.is_empty());
-            assert_eq!(omitted.summary(), "Archiwum utworzono, ale 7-Zip zgłosił ostrzeżenie");
+        assert_eq!(Omitted::parse("WARNING: Coś innego").summary(), "Archiwum utworzono, ale 7-Zip zgłosił ostrzeżenie");
+    }
+
+    #[test]
+    fn an_interrupted_7_zip_is_not_taken_for_one_that_finished_with_warnings() {
+        use std::os::windows::process::ExitStatusExt;
+        let read = |stdout: &str, stderr: &str| Omitted::read(&Output {
+            status: std::process::ExitStatus::from_raw(1), stdout: stdout.into(), stderr: stderr.into(),
+        });
+        let warning = "\r\nWARNING: Brak pliku.\r\nD:\\c.txt\r\n";
+        for (stdout, stderr) in [("", ""), ("Creating archive: a.7z\r\n", warning), ("Archive size: 128 bytes\r\n", "")] {
+            assert_eq!(read(stdout, stderr).unwrap_err().to_string(), "7-Zip przerwał pracę, zanim ukończył archiwum");
         }
+        assert_eq!(read("Creating archive: a.7z\r\nArchive size: 128 bytes\r\n", warning).unwrap().items.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "wymaga 7-Zip"]
+    fn a_killed_7_zip_leaves_no_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, output) = (dir.path().join("Dane.bin"), dir.path().join("Dane.7z"));
+        fs::write(&source, (0..40_000_000u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect::<Vec<_>>()).unwrap();
+        let missing = dir.path().join("brak.txt");
+        let mut child = seven_zip_command().unwrap().args(["a", "-mx=9", "--"]).arg(&output).arg(&source).arg(&missing).spawn().unwrap();
+        let start = Instant::now();
+        while !output.exists() && !output.with_added_extension("tmp").exists() {
+            assert!(start.elapsed() < Duration::from_secs(20) && child.try_wait().unwrap().is_none());
+            thread::sleep(Duration::from_millis(1));
+        }
+        child.kill().unwrap();
+        let killed = child.wait_with_output().unwrap();
+        assert_eq!(killed.status.code(), Some(1));
+        let error = discard_unfinished_archive(&output, false, Omitted::read(&killed).unwrap_err());
+        assert_eq!(error.to_string(), "7-Zip przerwał pracę, zanim ukończył archiwum");
+        assert!(!output.exists() && source.exists());
     }
 
     #[test]
