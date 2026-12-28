@@ -215,6 +215,7 @@ impl AppState {
                             let before = self.settings.recent_files.clone();
                             self.settings.recent_files.0.remove(index);
                             if self.save_recent_files(before) {
+                                preferred = row_after_removal(index, &position.visible);
                                 view.marked.remove(&path);
                                 self.notify("Usunięto wpis z historii.");
                             }
@@ -251,6 +252,12 @@ impl AppState {
     }
 }
 
+// The next visible file, or the previous one after the last. Later entries moved up by one.
+fn row_after_removal(index: usize, visible: &[usize]) -> Option<Target> {
+    let next = visible.iter().copied().find(|&other| other > index).map(|other| other - 1);
+    next.or_else(|| visible.iter().copied().rfind(|&other| other < index)).map(recent_entry)
+}
+
 fn recent_entry(index: usize) -> Target {
     Target::RecentFile { index, action: HistoryAction::Open }
 }
@@ -258,6 +265,16 @@ fn recent_entry(index: usize) -> Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_from_the_history_stays_next_to_the_removed_file() {
+        assert!(row_after_removal(4, &[0, 1, 2, 3, 4]) == Some(recent_entry(3)));
+        assert!(row_after_removal(1, &[0, 1, 2]) == Some(recent_entry(1)));
+        // A filter hides the entries between.
+        assert!(row_after_removal(2, &[0, 2, 6]) == Some(recent_entry(5)));
+        assert!(row_after_removal(6, &[0, 2, 6]) == Some(recent_entry(2)));
+        assert!(row_after_removal(0, &[0]).is_none());
+    }
 
     #[test]
     fn moving_only_committed_sources_preserves_the_order_of_restored_references() {

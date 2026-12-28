@@ -2521,11 +2521,19 @@ impl PanelModel {
     }
 
     fn select_path(&mut self, path: &Path) {
-        if let Some(index) = self
+        let exact = self
             .entries
             .iter()
-            .position(|entry| entry.path.as_deref() == Some(path))
-        {
+            .position(|entry| entry.path.as_deref() == Some(path));
+        // A typed path can differ in letter case. On servers and in archives this is another file.
+        let found = exact.or_else(|| {
+            if !matches!(self.location, PanelLocation::Filesystem(_)) { return None; }
+            let wanted = path.to_string_lossy().to_lowercase();
+            self.entries.iter().position(|entry| {
+                entry.path.as_ref().is_some_and(|path| path.to_string_lossy().to_lowercase() == wanted)
+            })
+        });
+        if let Some(index) = found {
             self.selected = index;
         }
     }
@@ -6357,10 +6365,10 @@ impl AppState {
                 }
             }
             PanelLocation::NetworkResources => {
-                self.panels[panel_index].location = PanelLocation::Drives;
-                if let Err(error) = self.refresh_and_keep(panel_index, None) {
-                    self.report_error(error);
-                }
+                let entry = PanelEntry::network_placeholder();
+                self.request_visit(panel_index, panel_navigation::Visit::to_location(
+                    PanelLocation::Drives, Some(panel_navigation::Position::Named(entry.kind, entry.name)),
+                ));
             }
             PanelLocation::Remote(remote) => {
                 if let Some(parent) = remote_parent_path(&remote.path) {
@@ -25561,6 +25569,36 @@ mod tests {
 
         assert!(remote_media_stream_target(&resource, Path::new("/cos tam.mp3")).is_none());
     }
+    #[test]
+    fn going_up_from_the_network_returns_to_its_row_among_the_drives() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.panels[0].location = PanelLocation::NetworkResources;
+        unsafe {
+            app.go_up(0);
+            assert_eq!(app.panels[0].location, PanelLocation::Drives);
+            let row = PanelEntry::network_placeholder();
+            assert_eq!(app.panels[0].pending_key, Some((row.kind, row.name)));
+            app.panels[0].load_cancel.cancel();
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
+    fn typed_letter_case_selects_only_windows_files() {
+        let row = |path: &str| PanelEntry { path: Some(path.into()), kind: EntryKind::File, ..PanelEntry::loading() };
+        let mut panel = PanelModel::new("LEWY", PanelLocation::Filesystem(r"D:\Próba".into()), PathBuf::new(), false).unwrap();
+        panel.entries = vec![row(r"D:\Próba"), row(r"D:\Próba\Żółw.md"), row(r"D:\Próba\żółw.md")];
+        panel.select_path(Path::new(r"D:\Próba\żółw.md"));
+        assert_eq!(panel.selected, 2);
+        panel.select_path(Path::new(r"d:\próba\ŻÓŁW.MD"));
+        assert_eq!(panel.selected, 1);
+        panel.location = PanelLocation::Archive(ArchiveLocation::root(r"D:\a.zip".into()));
+        panel.selected = 0;
+        panel.select_path(Path::new(r"d:\próba\ŻÓŁW.MD"));
+        assert_eq!(panel.selected, 0);
+    }
+
 
     #[test]
     fn http_media_preview_streams_with_encoded_url() {

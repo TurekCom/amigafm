@@ -363,7 +363,7 @@ impl AppState {
                 Ok(path) => {
                     let line = path.display().to_string();
                     match run_read_only_worker(self.hwnd, "Sprawdzanie ścieżki", vec![line], &self.nvda, move |_| {
-                        fs::metadata(&path).map(|info| (path, info))
+                        fs::metadata(&path).map(|info| (path_as_on_disk(path), info))
                     }) {
                         Ok(Some(checked)) => checked.map_err(|error| format!("Nie można odczytać ścieżki. {error}")),
                         Ok(None) => return,
@@ -510,12 +510,51 @@ fn drive_letters(mask: u32) -> impl Iterator<Item = u8> {
         .map(|index| b'A' + index)
 }
 
-pub(super) fn typed_path(text: &str, base: Option<&Path>) -> Result<PathBuf, String> {
+// Without ".." and with the letter case of the real names, so that the panel finds
+// the file and the way up. Links stay as they are.
+fn path_as_on_disk(path: PathBuf) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+
+    let path = std::path::absolute(&path).unwrap_or(path);
+    let mut real = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(letter) => real.push(format!("{}:", letter.to_ascii_uppercase() as char)),
+                _ => real.push(part),
+            },
+            Component::Normal(typed) => {
+                let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+                let find = unsafe { FindFirstFileW(path_wide(&real.join(typed)).as_ptr(), &mut data) };
+                if find == INVALID_HANDLE_VALUE {
+                    // A folder above can be closed to this user.
+                    real.push(typed);
+                    continue;
+                }
+                unsafe { FindClose(find) };
+                let length = data.cFileName.iter().position(|&unit| unit == 0).unwrap_or(data.cFileName.len());
+                real.push(OsString::from_wide(&data.cFileName[..length]));
+            }
+            _ => real.push(part),
+        }
+    }
+    real
+}
+
+/// "Copy as path" in Explorer puts the path in quotes.
+pub(super) fn without_quotes(text: &str) -> &str {
     let text = text.trim();
-    let text = text
-        .strip_prefix('"')
+    text.strip_prefix('"')
         .and_then(|text| text.strip_suffix('"'))
-        .unwrap_or(text);
+        .unwrap_or(text)
+}
+
+pub(super) fn typed_path(text: &str, base: Option<&Path>) -> Result<PathBuf, String> {
+    let text = without_quotes(text);
     if text.is_empty() {
         return Err("Wpisz ścieżkę pliku lub folderu".to_string());
     }
@@ -556,6 +595,22 @@ mod tests {
         );
         assert!(typed_path("C:plan.md", Some(base)).is_err());
         assert!(typed_path("plan.md", None).is_err());
+    }
+
+    #[test]
+    fn typed_path_gets_the_real_names_and_no_parent_steps() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = path_as_on_disk(directory.path().to_path_buf());
+        let file = root.join("Obok").join("BRIEF Żółty.md");
+        fs::create_dir_all(root.join("A")).unwrap();
+        fs::create_dir(root.join("Obok")).unwrap();
+        fs::write(&file, "").unwrap();
+        let typed = |text: &str| path_as_on_disk(typed_path(text, Some(&root.join("a"))).unwrap());
+        let spelled = |path: PathBuf| path.into_os_string();
+        assert_eq!(spelled(typed(r"..\obok\brief ŻÓŁTY.MD")), file.as_os_str());
+        assert_eq!(spelled(typed(r"..\obok")), root.join("Obok").as_os_str());
+        assert_eq!(spelled(typed(&format!("\"{}\"", file.to_string_lossy().to_lowercase()))).len(), file.as_os_str().len());
+        assert_eq!(without_quotes(" \"C:\\a b\" "), r"C:\a b");
     }
 
     #[test]
