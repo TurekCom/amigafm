@@ -21150,16 +21150,22 @@ fn download_sftp_file_via_sudo_to_temp_for_preview(
     }
 }
 
+const SUDO_NAME_TAKEN: &str = "amigafm-name-taken";
+
+// A failed sudo command asks for another password, so a taken name is reported as output.
+fn sudo_create_dir_command(path: &Path) -> String {
+    let path = shell_quote_posix(&remote_shell_path(path));
+    format!("if [ -e {path} ] || [ -L {path} ]; then echo {SUDO_NAME_TAKEN}; else mkdir -- {path}; fi")
+}
+
 fn remote_create_dir(remote: &RemoteLocation, path: &Path, cancel: &AtomicBool) -> io::Result<()> {
     if remote.uses_sftp_sudo() {
-        exec_sftp_sudo_command(
-            &remote.resource,
-            &format!(
-                "mkdir -p -- {}",
-                shell_quote_posix(&remote_shell_path(path))
-            ),
-        )?;
-        return Ok(());
+        let output = exec_sftp_sudo_command(&remote.resource, &sudo_create_dir_command(path))?;
+        return if output.lines().any(|line| line == SUDO_NAME_TAKEN) {
+            Err(io::Error::new(io::ErrorKind::AlreadyExists, NAME_TAKEN))
+        } else {
+            Ok(())
+        };
     }
     let mut client = connect_remote_client_unless_canceled(&remote.resource, cancel)?;
     let result = client.create_dir(path);
@@ -24447,6 +24453,14 @@ mod tests {
         ] {
             assert_eq!(partial_transfer_summary(move_mode, canceled, done, skipped, total).as_deref(), expected);
         }
+    }
+
+    #[test]
+    fn sudo_folder_creation_reports_a_taken_name_without_failing() {
+        assert_eq!(
+            sudo_create_dir_command(Path::new("/srv/Nowy folder")),
+            "if [ -e '/srv/Nowy folder' ] || [ -L '/srv/Nowy folder' ]; then echo amigafm-name-taken; else mkdir -- '/srv/Nowy folder'; fi",
+        );
     }
 
     #[test]
