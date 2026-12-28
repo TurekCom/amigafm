@@ -659,7 +659,7 @@ mod tests {
         fs::write(disc.join("2.txt"), b"").unwrap();
         while next() != 2 {}
 
-        assert!(delete_local_path(&album, &mut None, &mut false).unwrap() == OperationResult::Done);
+        assert!(delete_local_path(&album, &mut None, &mut Default::default()).unwrap() == OperationResult::Done);
         assert!(!album.exists());
         token.cancel();
         task.join().unwrap();

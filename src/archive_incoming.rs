@@ -176,7 +176,7 @@ impl<'a> Contents<'a> {
                         outcome.blocked.push(display_name(&source));
                         continue;
                     }
-                    ConflictChoice::Replace => {}
+                    ConflictChoice::Replace | ConflictChoice::Merge => {}
                     ConflictChoice::KeepBoth => {
                         root.member = self.free_name(plan.inside, &root.member, source.is_dir(), &taken)?;
                         taken.insert(member_key(&plan.inside.join(&root.member)));
