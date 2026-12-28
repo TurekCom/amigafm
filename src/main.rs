@@ -5156,11 +5156,12 @@ impl AppState {
             let cancel = load_token.flag();
             let sortable = location.can_sort();
             // Subscribe before reading so changes during the initial scan are not lost.
-            let watch = match &location {
+            let subscribe = || match &location {
                 PanelLocation::Filesystem(path) if auto_refresh_local && search.is_none() =>
                     panel_watch::Watch::open(path),
                 _ => None,
             };
+            let mut watch = subscribe();
             let mut partition_status = None;
             let mut search_report = None;
             let result = if let Some(mut rows) = cached {
@@ -5193,14 +5194,22 @@ impl AppState {
                         rows
                     }),
                     PanelLocation::Remote(remote) => read_remote_entries(remote),
-                    PanelLocation::Filesystem(path) => {
-                        read_filesystem_entries(path, show_hidden, cancel)
-                    }
+                    PanelLocation::Filesystem(path) => lost_place::read_with_retry(
+                        || {
+                            if watch.is_none() {
+                                watch = subscribe();
+                            }
+                            read_filesystem_entries(path, show_hidden, cancel)
+                        },
+                        || load_token.pause(lost_place::RETRY_DELAY),
+                    ),
                 }
             };
             let mut lost_place = match (&result, &location) {
                 (Err(error), PanelLocation::Filesystem(path)) if !cancel.load(Ordering::Relaxed) =>
                     lost_place::LostPlace::find(path, error, lost_place::can_be_read),
+                (Err(_), PanelLocation::Archive(archive)) if !cancel.load(Ordering::Relaxed) =>
+                    lost_place::LostPlace::find_archive(&archive.archive_path, lost_place::can_be_read),
                 _ => None,
             };
             let mut send = |entries, first_chunk, last_chunk, error, automatic, sort| {
@@ -10164,7 +10173,10 @@ impl AppState {
         let passive = 1 - panel_index;
         let same_folder = match (&self.panels[panel_index].location, &self.panels[passive].location) {
             (PanelLocation::Filesystem(left), PanelLocation::Filesystem(right)) =>
-                left == right || deleted.iter().any(|path| self.panels[passive].includes_local_path(path)),
+                left == right || deleted.iter().any(|path| self.panels[passive].includes_local_path(path)
+                    || self.panels[passive].is_within(path)),
+            (PanelLocation::Filesystem(_), PanelLocation::Archive(_)) =>
+                deleted.iter().any(|path| self.panels[passive].is_within(path)),
             (PanelLocation::Remote(left), PanelLocation::Remote(right)) => {
                 left.path == right.path && left.resource.stable_key() == right.resource.stable_key()
             }

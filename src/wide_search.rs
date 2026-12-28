@@ -362,6 +362,17 @@ impl PanelModel {
             None => self.current_dir().is_some_and(|folder| path.parent() == Some(folder)),
         }
     }
+
+    /// Whether the panel shows a folder or an archive that lies in this folder or is this item.
+    pub(super) fn is_within(&self, path: &Path) -> bool {
+        let within = |shown: &Path| shown.ancestors().any(|folder| transfer_destinations::same_path(folder, path));
+        match (&self.search_state, &self.location) {
+            (Some(search), _) => search.definition.roots.iter().any(|root| within(root)),
+            (None, PanelLocation::Filesystem(folder)) => within(folder),
+            (None, PanelLocation::Archive(archive)) => within(&archive.archive_path),
+            _ => false,
+        }
+    }
 }
 
 fn skipped_message(path: &Path, error: &io::Error) -> String {
