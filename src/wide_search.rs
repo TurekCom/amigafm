@@ -186,7 +186,7 @@ impl SearchDefinition {
                     (depth == 1 || self.recursive && depth > 1).then_some((index, depth))
                 })
             });
-            (rank, entry.kind != EntryKind::Directory, entry.name.to_lowercase(), entry.path.clone())
+            (rank, entry.kind != EntryKind::Directory, name_order::name_key(&entry.name), entry.path.clone())
         });
     }
 }

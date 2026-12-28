@@ -3,6 +3,7 @@ use std::{path::Path, time::SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use super::name_order::name_key;
 use super::{EntryKind, PanelEntry, IDM_SORT_EXTENSION, IDM_SORT_FIRST, IDM_SORT_TOGGLE_FIRST};
 
 #[cfg(test)]
@@ -223,7 +224,7 @@ impl PanelSort {
             let group = self.folders_first && entry.kind != EntryKind::Directory;
             (
                 (group, primary.is_none()),
-                (primary, entry.name.to_lowercase()),
+                (primary, name_key(&entry.name)),
             )
         };
         if self.descending {

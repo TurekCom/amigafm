@@ -36,6 +36,7 @@ mod legacy_word_preview;
 mod media_window;
 mod markdown_export;
 mod name_jump;
+mod name_order;
 mod numbered_choices;
 mod nvda;
 #[cfg(test)]
@@ -18351,7 +18352,7 @@ fn read_network_resource_entries(resources: &[NetworkResource]) -> Vec<PanelEntr
         .cloned()
         .map(PanelEntry::network_resource)
         .collect::<Vec<_>>();
-    entries.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
+    entries.sort_by_cached_key(|entry| name_order::name_key(&entry.name));
     entries
 }
 
