@@ -72,6 +72,7 @@ mod recent_files;
 mod remote_connections;
 mod remote_edit;
 mod indexed_recent;
+mod free_space;
 mod image_conversion;
 mod search_pattern;
 mod recycle_bin;
@@ -7263,6 +7264,12 @@ impl AppState {
                     return HashSet::new();
                 }
             }
+        }
+
+        if destination_remote.is_none()
+            && !self.confirm_free_space(&target_summaries, &operation_directory, move_mode && source_remote.is_none())
+        {
+            return HashSet::new();
         }
 
         let move_on_same_server = move_mode
