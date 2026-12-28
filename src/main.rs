@@ -14,6 +14,7 @@ mod archive_edit;
 mod archive_incoming;
 mod archive_listing;
 mod archive_move;
+mod archive_omitted;
 mod archive_password;
 mod cloud_folders;
 mod changed_files;
@@ -9215,6 +9216,8 @@ impl AppState {
         let worker_targets = targets.clone();
         let worker_options = options.clone();
         let worker_output = output_path.clone();
+        let omitted = Arc::new(Mutex::new(archive_omitted::Omitted::default()));
+        let worker_omitted = omitted.clone();
         let initial_lines = build_progress_lines(
             "tworzenie archiwum",
             "Przygotowanie operacji.",
@@ -9254,15 +9257,21 @@ impl AppState {
                     source_counts,
                     &mut progress,
                 ) {
-                    Ok(()) => {
+                    Ok(omitted) => {
+                        let status = if omitted.is_empty() {
+                            "Tworzenie archiwum ukończone.".to_owned()
+                        } else {
+                            format!("{}.", omitted.summary())
+                        };
+                        *worker_omitted.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = omitted;
                         progress.set_processed(
                             progress_total,
-                            "Tworzenie archiwum ukończone.",
+                            &status,
                             None,
                             Some(&worker_output),
                         );
                         progress.finish(
-                            "Tworzenie archiwum ukończone.",
+                            &status,
                             String::new(),
                             WorkerOutcome::Success,
                         );
@@ -9299,7 +9308,13 @@ impl AppState {
                         }
                     }
                 }
-                self.notify_result("tworzenie archiwum ukończone");
+                let omitted = std::mem::take(&mut *omitted.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                if omitted.is_empty() {
+                    self.notify_result("tworzenie archiwum ukończone");
+                } else {
+                    self.set_status(omitted.summary());
+                    show_info_prompt(self.hwnd, "Wynik tworzenia archiwum", omitted.lines(&output_path, &base_dir), Some(&self.nvda));
+                }
             }
             WorkerOutcome::Canceled => self.notify("anulowano"),
             WorkerOutcome::Error(message) => self.set_status(message),
@@ -19987,6 +20002,25 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_7z_with_progress(args, progress, status, current, destination, base_counts, phase_counts, check_7z_status)
+}
+
+// The last argument decides which results of 7-Zip are errors.
+#[allow(clippy::too_many_arguments)]
+fn run_7z_with_progress<I, S, T>(
+    args: I,
+    progress: &mut ProgressReporter,
+    status: &str,
+    current: Option<&Path>,
+    destination: Option<&Path>,
+    base_counts: ItemCounts,
+    phase_counts: ItemCounts,
+    accept: impl FnOnce(&Output) -> io::Result<T>,
+) -> io::Result<T>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let mut progress_tail = String::new();
     progress.set_processed(base_counts, status, current, destination);
     progress.force_update();
@@ -20007,10 +20041,10 @@ where
             progress.send_update_if_due(false);
         }
     })?;
-    check_7z_status(&output)?;
+    let accepted = accept(&output)?;
     progress.set_processed(base_counts.added(phase_counts), status, current, destination);
     progress.force_update();
-    Ok(())
+    Ok(accepted)
 }
 
 fn run_cancelable_7z(
@@ -20621,7 +20655,7 @@ fn create_archive_with_7z_progress(
     options: &ArchiveCreateOptions,
     source_counts: ItemCounts,
     progress: &mut ProgressReporter,
-) -> io::Result<()> {
+) -> io::Result<archive_omitted::Omitted> {
     if targets.is_empty() {
         return Err(io::Error::other("brak elementów do archiwizacji"));
     }
@@ -20679,7 +20713,7 @@ fn create_direct_7z_archive_progress(
     phase_counts: ItemCounts,
     progress: &mut ProgressReporter,
     status: &str,
-) -> io::Result<()> {
+) -> io::Result<archive_omitted::Omitted> {
     let mut args = vec![
         OsStringLike::from("a"),
         OsStringLike::from("-bsp1"),
@@ -20708,7 +20742,7 @@ fn create_direct_7z_archive_progress(
     for target in targets {
         args.push(OsStringLike::from_path(target));
     }
-    run_7z_checked_with_progress(
+    run_7z_with_progress(
         args.iter().map(|arg| arg.as_os_str()),
         progress,
         status,
@@ -20716,6 +20750,7 @@ fn create_direct_7z_archive_progress(
         Some(output_path),
         base_counts,
         phase_counts,
+        archive_omitted::Omitted::read,
     )
 }
 
@@ -20725,7 +20760,7 @@ fn create_compressed_tar_archive_progress(
     options: &ArchiveCreateOptions,
     source_counts: ItemCounts,
     progress: &mut ProgressReporter,
-) -> io::Result<()> {
+) -> io::Result<archive_omitted::Omitted> {
     let codec = options
         .format
         .compressed_tar_codec()
@@ -20744,7 +20779,7 @@ fn create_compressed_tar_archive_progress(
             password: String::new(),
             volume_size: String::new(),
         };
-        create_direct_7z_archive_progress(
+        let omitted = create_direct_7z_archive_progress(
             &temp_tar,
             targets,
             &tar_options,
@@ -20781,7 +20816,8 @@ fn create_compressed_tar_archive_progress(
                 directories: 0,
                 bytes: source_counts.bytes,
             },
-        )
+        )?;
+        Ok(omitted)
     })();
     let _ = fs::remove_dir_all(&temp_root);
     result
