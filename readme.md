@@ -220,7 +220,7 @@ F1 i paleta Ctrl+Shift+K pokazują w danym panelu dostępne polecenia pakowania 
 - „Kopie robocze WebDAV” w menu Plik, palecie i pomocy – odszukaj lokalne kopie, także po restarcie i bez dostępu do serwera. Na liście Enter wskazuje plik w panelu, F1 pokazuje klawisze, a Escape zamyka listę. Aby wznowić wysyłanie do pierwotnego zasobu po zamknięciu programu, otwórz ponownie oryginał na serwerze.
 - `Alt+B` na kopii w konflikcie – „Zapisz obie kopie”. Gdy właściwe połączenie WebDAV jest dostępne, podaj osobną nazwę w folderze oryginału. Serwer publikuje kopię tylko pod wolną nazwą. Możesz ponowić próbę, jeśli nazwa jest już zajęta. Lokalna kopia pozostaje dostępna.
 
-Kopie pozostają w profilu Windows, w folderze `%LOCALAPPDATA%\AmigaFmNative\WebDAV`. Starszą wersję bez własnych zmian Amiga FM usuwa przy ponownym otwarciu dokumentu, ale dopiero po restarcie Windows.
+Kopie pozostają w profilu Windows, w folderze `%LOCALAPPDATA%\AmigaFmNative\WebDAV`. Program sam ich nie usuwa. Niepotrzebną kopię usuń w panelu, tak jak każdy plik. Enter na liście kopii pokazuje jej plik.
 
 ## HTTP i HTTPS
 
