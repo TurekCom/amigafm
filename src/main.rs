@@ -1078,6 +1078,33 @@ impl HttpSession {
         self.move_without_overwrite_if_match(source, destination, None)
     }
 
+    fn webdav_error(&self, error: remotefs::RemoteError, path: &Path, directory: bool) -> io::Error {
+        if error.kind != remotefs::RemoteErrorType::CouldNotOpenFile {
+            return remote_error_to_io(error);
+        }
+        // The library reports 401 and 403 alike, so ask the server again for the reason.
+        let status = self.url_for_path(path, directory).ok().and_then(|url| {
+            let method = Method::from_bytes(b"PROPFIND").expect("valid WebDAV method");
+            self.request_builder(method, url)
+                .header("Depth", "0")
+                .timeout(Duration::from_secs(15))
+                .send()
+                .ok()
+                .map(|response| response.status())
+        });
+        let login = !self.resource.anonymous && !self.resource.username.trim().is_empty();
+        io::Error::new(io::ErrorKind::PermissionDenied, match status {
+            Some(StatusCode::UNAUTHORIZED) if login => {
+                "Serwer nie przyjął nazwy użytkownika lub hasła. Sprawdź dane połączenia."
+            }
+            Some(StatusCode::UNAUTHORIZED) => {
+                "Serwer wymaga zalogowania. Podaj nazwę użytkownika i hasło w danych połączenia."
+            }
+            Some(StatusCode::FORBIDDEN) => "Serwer odmówił dostępu do tego pliku lub folderu.",
+            _ => "Serwer odmówił dostępu. Sprawdź dane połączenia i uprawnienia na serwerze.",
+        })
+    }
+
     fn webdav_file_tag(&self, path: &Path) -> io::Result<Option<String>> {
         let response = self.request_builder(Method::HEAD, self.url_for_path(path, false)?)
             .header(ACCEPT_ENCODING, "identity")
@@ -1551,7 +1578,8 @@ impl RemoteClient {
             Self::Ftp(client) => client.list_dir(path).map_err(remote_error_to_io),
             Self::Sftp(client) => client.list_dir(path).map_err(remote_error_to_io),
             Self::WebDav(client, transfer) => {
-                let entries = client.list_dir(&encoded_webdav_path(path)).map_err(remote_error_to_io)?;
+                let entries = client.list_dir(&encoded_webdav_path(path))
+                    .map_err(|error| transfer.webdav_error(error, path, true))?;
                 entries.into_iter().map(|mut file| {
                     file.path = webdav_listed_path(&transfer.base_url, &file.path)?;
                     Ok(file)
@@ -1566,8 +1594,9 @@ impl RemoteClient {
         match self {
             Self::Ftp(client) => client.stat(path).map_err(remote_error_to_io),
             Self::Sftp(client) => client.stat(path).map_err(remote_error_to_io),
-            Self::WebDav(client, _) => {
-                let mut file = client.stat(&encoded_webdav_path(path)).map_err(remote_error_to_io)?;
+            Self::WebDav(client, transfer) => {
+                let mut file = client.stat(&encoded_webdav_path(path))
+                    .map_err(|error| transfer.webdav_error(error, path, false))?;
                 file.path = path.to_path_buf();
                 Ok(file)
             }
@@ -7980,7 +8009,7 @@ impl AppState {
                 "Uprawnienia root SFTP",
                 "Hasło roota:",
                 Some(&self.nvda),
-                Some("Zapisane hasło roota jest nieaktualne. Podaj nowe hasło."),
+                Some("Serwer nie przyjął hasła roota. Podaj je ponownie."),
             )?;
             let trimmed = password.trim().to_string();
             if trimmed.is_empty() {
@@ -8027,6 +8056,7 @@ impl AppState {
         &mut self,
         resource: &NetworkResource,
         force_prompt: bool,
+        root_refused: bool,
     ) -> Option<NetworkResource> {
         if resource.protocol != NetworkProtocol::Sftp
             || resource.username.trim().is_empty()
@@ -8043,7 +8073,11 @@ impl AppState {
                     self.hwnd,
                     "Uprawnienia sudo SFTP",
                     vec![
-                        "Logowanie jako root nie powiodło się.".to_string(),
+                        if root_refused {
+                            "Logowanie jako root nie powiodło się.".to_string()
+                        } else {
+                            format!("Użytkownik {} nie ma uprawnień do tej operacji.", resource.username.trim())
+                        },
                         format!(
                             "Czy spróbować wykonać operację przez sudo dla użytkownika {}?",
                             resource.username.trim()
@@ -8112,7 +8146,7 @@ impl AppState {
                 "Uprawnienia sudo SFTP",
                 "Hasło sudo:",
                 Some(&self.nvda),
-                Some("Zapisane hasło sudo jest nieaktualne. Podaj nowe hasło."),
+                Some("Serwer nie przyjął hasła sudo albo nie wykonał polecenia. Podaj hasło ponownie."),
             )?;
             let trimmed = password.trim().to_string();
             if trimmed.is_empty() {
@@ -8182,8 +8216,9 @@ impl AppState {
         &mut self,
         remote: &RemoteLocation,
         force_prompt: bool,
+        root_refused: bool,
     ) -> Option<RemoteLocation> {
-        let resource = self.resolve_sftp_sudo_resource(&remote.original_resource, force_prompt)?;
+        let resource = self.resolve_sftp_sudo_resource(&remote.original_resource, force_prompt, root_refused)?;
         Some(RemoteLocation {
             resource,
             original_resource: remote.original_resource.clone(),
@@ -8205,7 +8240,7 @@ impl AppState {
 
         if current.uses_sftp_sudo() {
             return is_sudo_auth_failure_message(error_message)
-                .then(|| self.prepare_sftp_sudo_retry(current, true))
+                .then(|| self.prepare_sftp_sudo_retry(current, true, false))
                 .flatten();
         }
 
@@ -8215,7 +8250,7 @@ impl AppState {
                 if self.promote_sftp_remote_for_retry(&mut root_retry, true) {
                     return root_retry;
                 }
-                return self.prepare_sftp_sudo_retry(current, false);
+                return self.prepare_sftp_sudo_retry(current, false, true);
             }
             return None;
         }
@@ -8227,7 +8262,7 @@ impl AppState {
         if !current.resource.username.trim().is_empty()
             && !current.resource.username.eq_ignore_ascii_case("root")
         {
-            if let Some(sudo_retry) = self.prepare_sftp_sudo_retry(current, false) {
+            if let Some(sudo_retry) = self.prepare_sftp_sudo_retry(current, false, false) {
                 return Some(sudo_retry);
             }
         }
@@ -18384,7 +18419,7 @@ fn ensure_http_success(response: HttpResponse) -> io::Result<HttpResponse> {
             "Serwer odmówił dostępu do elementu HTTP/HTTPS. Kod odpowiedzi: 403 Forbidden. Element może być widoczny w listingu, ale serwer nie pozwala go pobrać: {url}"
         ),
         StatusCode::UNAUTHORIZED => format!(
-            "Serwer wymaga uwierzytelnienia HTTP/HTTPS. Kod odpowiedzi: 401 Unauthorized: {url}"
+            "Serwer nie przyjął danych logowania albo ich wymaga. Sprawdź dane połączenia. Kod odpowiedzi: 401 Unauthorized: {url}"
         ),
         StatusCode::NOT_FOUND => {
             format!("Nie znaleziono elementu HTTP/HTTPS. Kod odpowiedzi: 404 Not Found: {url}")

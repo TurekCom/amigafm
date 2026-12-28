@@ -787,6 +787,46 @@ pub(super) fn webdav_listing(href: &str) -> (&'static str, String) {
 }
 
 #[test]
+fn server_refusals_and_lost_connections_name_the_reason() {
+    let shown = |mut resource: NetworkResource, username: &str| {
+        resource.username = username.to_owned();
+        let error = read_remote_entries(&resource.as_remote_location().unwrap()).err().unwrap();
+        error_text::for_display(error.to_string())
+    };
+    for (status, username, reason) in [
+        ("401 Unauthorized", "jan", "nie przyjął nazwy użytkownika lub hasła"),
+        ("401 Unauthorized", "", "wymaga zalogowania"),
+        ("403 Forbidden", "jan", "odmówił dostępu do tego"),
+    ] {
+        let (resource, server) = webdav_replies(vec![(status, String::new()), (status, String::new())]);
+        let text = shown(resource, username);
+        assert!(text.contains(reason), "{text}");
+        assert_eq!(server.join().unwrap(), ["PROPFIND /", "PROPFIND /"]);
+    }
+
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    for protocol in [NetworkProtocol::WebDav, NetworkProtocol::Ftp, NetworkProtocol::Sftp, NetworkProtocol::Http] {
+        let text = shown(NetworkResource { host: closed.to_string(), protocol, ..Default::default() }, "jan");
+        assert!(text.starts_with("Nie udało się połączyć z serwerem. "), "{}: {text}", protocol.label());
+        assert!(!text.contains("error") && !text.contains("url"), "{text}");
+    }
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = server.local_addr().unwrap().to_string();
+    let fixture = thread::spawn(move || {
+        let (mut socket, _) = server.accept().unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        for answer in ["220 ready", "331 password", "530 Login incorrect."] {
+            write!(socket, "{answer}\r\n").unwrap();
+            let _ = reader.read_line(&mut String::new());
+        }
+    });
+    let text = shown(NetworkResource { host, protocol: NetworkProtocol::Ftp, ..Default::default() }, "jan");
+    assert_eq!(text, "Logowanie nie powiodło się. Sprawdź nazwę użytkownika i hasło. Odpowiedź serwera: Login incorrect.");
+    fixture.join().unwrap();
+}
+
+#[test]
 fn closing_the_program_mentions_only_unsent_webdav_changes() {
     assert_eq!(exit_question(&[]), ["Czy zamknąć program?"]);
     let lines = exit_question(&["plan.docx".to_owned(), "b.txt".to_owned()]);
