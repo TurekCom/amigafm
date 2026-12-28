@@ -7832,11 +7832,7 @@ impl AppState {
         }
         resource.ensure_profile_id();
         self.settings.network_resources.push(resource.clone());
-        self.settings.network_resources.sort_by(|left, right| {
-            left.effective_display_name()
-                .to_lowercase()
-                .cmp(&right.effective_display_name().to_lowercase())
-        });
+        self.settings.network_resources.sort_by_cached_key(|resource| name_order::name_key(&resource.effective_display_name()));
         self.save_settings_or_report();
         self.refresh_network_panels();
         self.notify(format!(
@@ -8363,11 +8359,7 @@ impl AppState {
         {
             *resource = updated.clone();
         }
-        self.settings.network_resources.sort_by(|left, right| {
-            left.effective_display_name()
-                .to_lowercase()
-                .cmp(&right.effective_display_name().to_lowercase())
-        });
+        self.settings.network_resources.sort_by_cached_key(|resource| name_order::name_key(&resource.effective_display_name()));
         self.update_open_remote_resources(&old_key, Some(&updated));
         self.save_settings_or_report();
         self.refresh_network_panels();

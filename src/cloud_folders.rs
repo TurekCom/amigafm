@@ -251,7 +251,7 @@ impl Snapshot {
         }
 
         for folders in snapshot.0.values_mut() {
-            folders.sort_by_cached_key(|folder| folder.path.to_string_lossy().to_lowercase());
+            folders.sort_by_cached_key(|folder| super::name_order::name_key(&folder.path.to_string_lossy()));
         }
         snapshot
     }
@@ -801,7 +801,7 @@ impl AppState {
                             children.push(destination.path.join(child.file_name()));
                         }
                     }
-                    children.sort_by_cached_key(|path| super::display_name(path).to_lowercase());
+                    children.sort_by_cached_key(|path| super::name_order::name_key(&super::display_name(path)));
                     Ok((destination, children))
                 },
             );
