@@ -2371,7 +2371,7 @@ mod tests {
             }
             assert!(describe(&picker, VK_RETURN, Modifiers::NONE, query).is_some());
 
-            let mut press = |picker: &mut Picker<'_>, key: u16, focus| {
+            let press = |picker: &mut Picker<'_>, key: u16, focus| {
                 let message = MSG { message: WM_KEYDOWN, wParam: usize::from(key), ..std::mem::zeroed() };
                 picker.handle_file_key(null_mut(), &message, focus)
             };

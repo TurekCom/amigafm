@@ -315,3 +315,4 @@ fn a_rejected_name_or_pattern_returns_with_the_text_and_the_reason() {
     assert_eq!(shown[6].1, "re:(");
     assert_ne!(shown[6].0, shown[5].0);
 }
+        let _ = register_class(INPUT_DIALOG_CLASS, Some(input_dialog_proc));
