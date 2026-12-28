@@ -214,13 +214,13 @@ F1 i paleta Ctrl+Shift+K pokazują w danym panelu dostępne polecenia pakowania 
 ## Edycja plików na NAS
 
 - `Ctrl+L` – otwórz udział SMB, podając ścieżkę w rodzaju `\\serwer\udzial`. Enter otwiera plik w domyślnej aplikacji Windows, a jej polecenie zapisu działa bezpośrednio na udziale. Blokady i dostęp do dokumentu zależą od serwera oraz edytora.
-- `Enter` – w profilu WebDAV przez HTTPS otwórz roboczą kopię dokumentu, np. TXT, Markdown, DOCX albo XLSX. Zapisuj w edytorze jak zwykle. Przy obsłudze silnego znacznika wersji przez serwer Amiga FM wysyła zmiany w tle. Gdy plik na serwerze zmienił się albo został usunięty, lokalna kopia pozostaje dostępna.
+- `Enter` – w profilu WebDAV przez HTTPS otwórz roboczą kopię dokumentu, np. TXT, Markdown, DOCX albo XLSX. Zapisuj w edytorze jak zwykle. Przy obsłudze silnego znacznika wersji przez serwer Amiga FM wysyła zmiany w tle. Gdy plik na serwerze zmienił się albo został usunięty, lokalna kopia pozostaje dostępna. Przy ponownym otwarciu nowsza wersja z serwera pojawia się w osobnej kopii.
 - `F4` – otwórz dokument WebDAV w przypisanym edytorze. `Ctrl+Enter` – otwórz go w szybkiej aplikacji. `Shift+Enter` – wybierz aplikację dla dokumentu pod kursorem. Wszystkie trzy polecenia otwierają tę samą kopię roboczą co Enter. Zapis korzysta z tej samej kontroli wersji na serwerze.
 - Dla pozostałych plików na SFTP, FTP, FTPS, WebDAV, HTTP, HTTPS i NFS `Shift+Enter` wybiera aplikację, a `Ctrl+Enter` otwiera tymczasową kopię w szybkiej aplikacji. `F4` zapisuje kopię pod wskazaną wolną ścieżką i otwiera ją w edytorze. Amiga proponuje folder drugiego panelu dostępny w Windows lub folder Pobrane. Zmiany zapisują się w lokalnym pliku.
 - „Kopie robocze WebDAV” w menu Plik, palecie i pomocy – odszukaj lokalne kopie, także po restarcie i bez dostępu do serwera. Na liście Enter wskazuje plik w panelu, F1 pokazuje klawisze, a Escape zamyka listę. Aby wznowić wysyłanie do pierwotnego zasobu po zamknięciu programu, otwórz ponownie oryginał na serwerze.
 - `Alt+B` na kopii w konflikcie – „Zapisz obie kopie”. Gdy właściwe połączenie WebDAV jest dostępne, podaj osobną nazwę w folderze oryginału. Serwer publikuje kopię tylko pod wolną nazwą. Możesz ponowić próbę, jeśli nazwa jest już zajęta. Lokalna kopia pozostaje dostępna.
 
-Kopie pozostają w profilu Windows, w folderze `%LOCALAPPDATA%\AmigaFmNative\WebDAV`.
+Kopie pozostają w profilu Windows, w folderze `%LOCALAPPDATA%\AmigaFmNative\WebDAV`. Starszą wersję bez własnych zmian Amiga FM usuwa przy ponownym otwarciu dokumentu, ale dopiero po restarcie Windows.
 
 ## HTTP i HTTPS
 

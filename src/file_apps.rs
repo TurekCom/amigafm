@@ -1108,7 +1108,8 @@ impl AppState {
                 return Ok(false);
             };
             result?;
-            self.notify(format!("Otwieram {} w aplikacji {}", display_name(path), app.name));
+            // A message about a newer version on the server can still be read.
+            self.notify_non_interrupting(format!("Otwieram {} w aplikacji {}", display_name(path), app.name));
             return Ok(true);
         }
         if matches!(origin, Origin::Windows) {

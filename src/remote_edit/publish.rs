@@ -37,13 +37,14 @@ pub(super) fn copy_path(original: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(remote_child_path(&folder, name))
 }
 
+/// Returns the digest of the content that was sent.
 pub(super) fn save_copy(
     resource: NetworkResource,
     original: &Path,
     destination: &Path,
     working_copy: &Path,
     cancel: &AtomicBool,
-) -> io::Result<()> {
+) -> io::Result<String> {
     let endpoint = DocumentEndpoint::new(resource, original)?;
     let expected = destination
         .file_name()
@@ -169,7 +170,7 @@ pub(super) fn save_copy(
         {
             Err(staging_error(error, &temporary))
         }
-        result => result,
+        result => result.map(|()| expected.digest),
     }
 }
 

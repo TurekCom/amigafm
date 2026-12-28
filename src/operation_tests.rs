@@ -780,6 +780,28 @@ pub(super) fn webdav_replies(replies: Vec<(&'static str, String)>) -> (NetworkRe
     (NetworkResource { host, protocol: NetworkProtocol::WebDav, ..Default::default() }, fixture)
 }
 
+// Serves one unchanged document and returns the login sent with each request.
+pub(super) fn requests_with_login(count: usize) -> (NetworkResource, thread::JoinHandle<Vec<String>>) {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = format!("http://{}", server.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        (0..count).map(|_| {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let (mut line, mut login) = (String::new(), String::new());
+            while reader.read_line(&mut line).unwrap() > 2 {
+                if let Some((_, value)) = line.split_once("Basic ") {
+                    login = value.trim().to_owned();
+                }
+                line.clear();
+            }
+            let _ = write!(socket, "HTTP/1.1 200 OK\r\nETag: \"1\"\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx");
+            login
+        }).collect()
+    });
+    (NetworkResource { host, protocol: NetworkProtocol::WebDav, ..Default::default() }, fixture)
+}
+
 pub(super) fn webdav_listing(href: &str) -> (&'static str, String) {
     ("207 Multi-Status", format!(
         "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>{href}</D:href><D:propstat><D:prop><D:getcontentlength>5</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"

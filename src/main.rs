@@ -8743,8 +8743,7 @@ impl AppState {
                 self.notify("Kopia robocza dokumentu WebDAV jest niedostępna");
                 return None;
             }
-            let copy = copy.to_path_buf();
-            return self.settle_webdav_copy(&key, &display_name(&path)).then(|| launch(&copy));
+            return self.settle_webdav_copy(&key, &resource, &display_name(&path)).map(|copy| launch(&copy));
         }
 
         // An existing copy is only read here. The comparison with the server comes later.
@@ -8753,6 +8752,7 @@ impl AppState {
         let result = Arc::new(Mutex::new(None));
         let worker_result = result.clone();
         let worker_key = key.clone();
+        let worker_resource = resource.clone();
         let outcome = run_progress_dialog(
             self.hwnd,
             "Otwieranie dokumentu WebDAV",
@@ -8767,7 +8767,7 @@ impl AppState {
                 let mut progress = ProgressReporter::new(
                     sender, hwnd, cancel, "otwieranie dokumentu WebDAV", ItemCounts::default(), conflict,
                 );
-                let prepared = remote_edit::prepare(resource, &path, &worker_key, &mut progress);
+                let prepared = remote_edit::prepare(worker_resource, &path, &worker_key, &mut progress);
                 if progress.is_canceled() {
                     progress.finish("Anulowano.", "anulowano".to_owned(), WorkerOutcome::Canceled);
                 } else {
@@ -8796,8 +8796,10 @@ impl AppState {
                 };
                 let (document, fresh) = (edit.document.clone(), edit.fresh);
                 match self.remote_edits.start(key.clone(), edit, self.hwnd as usize, WM_REMOTE_EDIT_EVENT) {
-                    Ok(()) if fresh || self.settle_webdav_copy(&key, &name) => {}
-                    Ok(()) => return None,
+                    Ok(()) if fresh => {}
+                    Ok(()) => {
+                        return self.settle_webdav_copy(&key, &resource, &name).map(|copy| launch(&copy));
+                    }
                     Err(error) => self.report_error(format!(
                         "Zmiany pozostaną w kopii roboczej {}. {error}",
                         document.display()
