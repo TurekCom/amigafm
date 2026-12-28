@@ -248,7 +248,7 @@ fn sudo_sftp_disconnect_preserves_old_destination() {
 
 #[test]
 #[ignore = "wymaga odizolowanego serwera SSH z symulacją sudo"]
-fn sudo_sftp_preserves_old_directory_until_replacement_is_ready() {
+fn sudo_sftp_joins_a_folder_and_never_replaces_it() {
     let fixture = SudoTransferFixture::new("przerwany folder");
     let nested = fixture.local_source.join("podfolder");
     fs::create_dir_all(&nested).unwrap();
@@ -256,17 +256,25 @@ fn sudo_sftp_preserves_old_directory_until_replacement_is_ready() {
     fs::create_dir(&fixture.server_target).unwrap();
     let old = fixture.server_target.join("poprzedni.md");
     fs::write(&old, b"old data").unwrap();
-    fixture.mark("fail-next-sudo-stage-copy", b"");
     let (result, progress) = fixture.replace();
-    let error = result.err().expect("interrupted copy");
-    assert!(error.to_string().contains("fixture interrupted"), "{error}");
+    assert!(result.is_err());
     assert_eq!(fs::read(&old).unwrap(), b"old data");
     assert_eq!(fs::read_dir(&fixture.server_target).unwrap().count(), 1);
     fixture.assert_clean(&progress);
 
-    let (result, progress) = fixture.replace();
-    assert!(matches!(result.unwrap(), OperationResult::Done));
-    assert!(!old.try_exists().unwrap());
+    fixture.mark("fail-next-sudo-stage-copy", b"");
+    let state = Mutex::default();
+    let place = transfer_merge::Place::Remote(&fixture.remote, None);
+    let (result, progress) = join_folders(transfer_merge::Place::Local, place, false, &fixture.local_source,
+        &fixture.remote.path, &state, &[ConflictChoice::Merge]);
+    let error = result.err().expect("interrupted copy");
+    assert!(error.to_string().contains("fixture interrupted"), "{error}");
+    fixture.assert_clean(&progress);
+    // The retry remembers the consent.
+    let (result, progress) = join_folders(transfer_merge::Place::Local, place, false, &fixture.local_source,
+        &fixture.remote.path, &state, &[]);
+    assert!(matches!(result.unwrap(), transfer_merge::Outcome::Joined(transfer_merge::Joined::Complete)));
+    assert_eq!(fs::read(&old).unwrap(), b"old data");
     assert_eq!(
         fs::read(fixture.server_target.join("podfolder/nowy.md")).unwrap(),
         b"new data"
@@ -324,8 +332,7 @@ fn sudo_sftp_same_mount_move_requires_consent_and_replaces_the_expected_item() {
     let source = remote_child_path(&remote_parent_path(&fixture.remote.path).unwrap(), name);
     let server_source = fixture.server_target.with_file_name(name);
     fs::write(&server_source, b"payload").unwrap();
-    fs::create_dir(&fixture.server_target).unwrap();
-    let original = fixture.server_target.join("poprzedni plik");
+    let original = fixture.server_target.clone();
     fs::write(&original, b"old data").unwrap();
     for (choice, expected) in [
         (ConflictChoice::Skip, OperationResult::Skipped),
@@ -614,6 +621,148 @@ impl FtpFixture {
     pub(super) fn count(&self, command: &str) -> usize {
         self.commands.lock().unwrap().iter().filter(|name| *name == command).count()
     }
+}
+
+/// Joins folders the way the transfer window does, for every direction that uses a server.
+fn join_folders(
+    source_place: transfer_merge::Place,
+    destination_place: transfer_merge::Place,
+    move_mode: bool,
+    source: &Path,
+    destination: &Path,
+    state: &Mutex<transfer_merge::MergeState>,
+    choices: &[ConflictChoice],
+) -> (io::Result<transfer_merge::Outcome>, ProgressReporter) {
+    use transfer_merge::Place;
+    let (mut progress, _events) = transfer_merge::tests::reporter(choices);
+    let counts = ItemCounts { files: 1, directories: 1, bytes: 1 };
+    let result = transfer_merge::Job { source: source_place, destination: destination_place, move_mode, state }
+        .run(source, destination, counts, &mut progress, &mut |source, destination, counts, progress| unsafe {
+            match (source_place, destination_place) {
+                (Place::Local, Place::Remote(remote, fallback)) =>
+                    copy_local_to_remote_with_sftp_fallback(remote, fallback, source, destination, counts, progress),
+                (Place::Remote(remote, fallback), Place::Local) =>
+                    copy_remote_to_local_with_sftp_fallback(remote, fallback, source, destination, counts, progress),
+                (Place::Remote(remote, fallback), Place::Remote(..)) =>
+                    move_remote_with_sftp_fallback(remote, fallback, source, destination, counts, progress, &mut None),
+                (Place::Local, Place::Local) => unreachable!(),
+            }
+        });
+    (result, progress)
+}
+
+fn check_joined_server_folders(remote: &RemoteLocation, server: &Path, root: &Path) {
+    use transfer_merge::{Joined, Outcome, Place};
+    let local = unique_temp_file_path("AmigaFmTests", "server-merge").unwrap();
+    let path = |name: &str| name.split('/').fold(root.to_path_buf(), |path, name| remote_child_path(&path, name));
+    let write = |file: PathBuf, text: &str| {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    };
+    let text = |file: PathBuf| fs::read_to_string(file).unwrap();
+    let place = Place::Remote(remote, None);
+    let complete = |result: io::Result<Outcome>| assert!(matches!(result.unwrap(), Outcome::Joined(Joined::Complete)));
+
+    write(local.join("nowy"), "new");
+    write(local.join("sub/zajęty"), "new");
+    write(server.join("Cel/zostaje"), "old");
+    write(server.join("Cel/sub/zajęty"), "old");
+    write(server.join("Cel/sub/zostaje"), "old");
+    let (result, _) = join_folders(Place::Local, place, false, &local, &path("Cel"), &Mutex::default(),
+        &[ConflictChoice::Merge, ConflictChoice::Replace]);
+    complete(result);
+    for (name, content) in [("nowy", "new"), ("zostaje", "old"), ("sub/zajęty", "new"), ("sub/zostaje", "old")] {
+        assert_eq!(text(server.join("Cel").join(name)), content);
+    }
+
+    // A move on the server leaves a skipped file and its folder in the source.
+    write(server.join("Inny/sub/zajęty"), "moved");
+    write(server.join("Inny/sub/drugi"), "moved");
+    let state = Mutex::default();
+    let (result, _) = join_folders(place, place, true, &path("Inny"), &path("Cel"), &state,
+        &[ConflictChoice::Merge, ConflictChoice::Skip]);
+    assert!(matches!(result.unwrap(), Outcome::Joined(Joined::Skipped)));
+    assert_eq!(text(server.join("Cel/sub/zajęty")), "new");
+    assert_eq!(text(server.join("Cel/sub/drugi")), "moved");
+    assert_eq!(text(server.join("Inny/sub/zajęty")), "moved");
+    let (result, _) = join_folders(place, place, true, &path("Inny"), &path("Cel"), &Mutex::default(),
+        &[ConflictChoice::Merge, ConflictChoice::Replace]);
+    complete(result);
+    assert_eq!(text(server.join("Cel/sub/zajęty")), "moved");
+    assert!(!server.join("Inny").exists());
+    assert_eq!(text(server.join("Cel/sub/zostaje")), "old");
+
+    // A file never takes the place of a folder on the server.
+    write(server.join("Cel/nowy pakiet/cenny"), "old");
+    write(local.join("nowy pakiet"), "file");
+    fs::remove_dir_all(local.join("sub")).unwrap();
+    fs::remove_file(local.join("nowy")).unwrap();
+    let (result, _) = join_folders(Place::Local, place, false, &local, &path("Cel"), &Mutex::default(),
+        &[ConflictChoice::Merge, ConflictChoice::Replace]);
+    assert!(result.is_err());
+    assert_eq!(text(server.join("Cel/nowy pakiet/cenny")), "old");
+    fs::remove_file(local.join("nowy pakiet")).unwrap();
+
+    write(local.join("tylko lokalnie"), "old");
+    let (result, _) = join_folders(place, Place::Local, false, &path("Cel"), &local, &Mutex::default(), &[ConflictChoice::Merge]);
+    complete(result);
+    assert_eq!(text(local.join("tylko lokalnie")), "old");
+    assert_eq!(text(local.join("sub/drugi")), "moved");
+    fs::remove_dir_all(local).unwrap();
+}
+
+#[test]
+#[ignore = "wymaga serwerów SFTP i FTP z danymi testowymi na pętli lokalnej"]
+fn loopback_servers_join_folders() {
+    for (protocol, variable) in [(NetworkProtocol::Sftp, "AMIGAFM_TEST_SFTP_FS"), (NetworkProtocol::Ftp, "AMIGAFM_TEST_FTP_FS")] {
+        let resource = loopback_resource(protocol);
+        let server = PathBuf::from(std::env::var_os(variable).unwrap()).join("laczenie");
+        let remote = RemoteLocation {
+            original_resource: resource.clone(), resource, path: "/".into(), sftp_privilege_mode: SftpPrivilegeMode::Normal,
+        };
+        check_joined_server_folders(&remote, &server, Path::new("/laczenie"));
+    }
+}
+
+#[test]
+#[ignore = "wymaga odizolowanego serwera SSH z symulacją sudo"]
+fn sudo_sftp_joins_folders_in_every_direction() {
+    let fixture = SudoTransferFixture::new("laczenie sudo");
+    check_joined_server_folders(&fixture.remote, fixture.server_target.parent().unwrap(), Path::new("/sudo-tests/laczenie sudo"));
+}
+
+#[test]
+fn a_server_conflict_describes_both_versions_and_a_skip_changes_nothing() {
+    let server = FtpFixture::new(true);
+    server.files.lock().unwrap().insert("plan.txt".into(), b"old".to_vec());
+    let local = unique_temp_file_path("AmigaFmTests", "server-conflict").unwrap();
+    fs::write(&local, b"newer").unwrap();
+    let mut client = connect_remote_client(&server.resource).unwrap();
+    let (mut progress, events) = transfer_merge::tests::reporter(&[ConflictChoice::Skip]);
+    progress.local_transfer_source = Some(local.clone());
+    let counts = summarize_path(&local).unwrap();
+    let result = unsafe {
+        copy_local_to_remote_with_client(&mut client, &local, Path::new("/plan.txt"), counts, &mut progress)
+    };
+    assert!(result.unwrap() == OperationResult::Skipped);
+    assert_eq!(server.files.lock().unwrap()["plan.txt"], b"old");
+    let details = events.try_iter().find_map(|event| match event {
+        ProgressEvent::Conflict { backup: ConflictBackup::Server, details, can_keep_both: false, .. } => Some(details),
+        _ => None,
+    }).expect("expected a server conflict");
+    assert!(details[0].starts_with("Źródło, 5 B, "), "{details:?}");
+    assert!(details[1].starts_with("Na serwerze, 3 B, 1 stycznia 2020"), "{details:?}");
+
+    let remote = RemoteLocation {
+        original_resource: server.resource.clone(), resource: server.resource.clone(), path: "/".into(),
+        sftp_privilege_mode: SftpPrivilegeMode::Normal,
+    };
+    let place = transfer_merge::Place::Remote(&remote, None);
+    for target in ["/plan.txt", "/plan.txt/plan.txt"] {
+        let (result, _) = join_folders(place, place, true, Path::new("/plan.txt"), Path::new(target), &Mutex::default(), &[]);
+        assert!(result.err().unwrap().to_string().starts_with("Nie można kopiować ani przenosić pozycji na nią samą"));
+    }
+    fs::remove_file(local).unwrap();
 }
 
 #[test]
@@ -1059,7 +1208,18 @@ fn interrupted_loopback_upload(interruption: SftpInterruption) {
                 fs::read(target_on_server.join("równoległy zapis.bin")).unwrap(),
                 b"other writer"
             );
-            (Some(ConflictChoice::Replace), 1)
+            // The folder of the other writer is joined, not replaced.
+            let location = RemoteLocation {
+                resource: resource.clone(), original_resource: resource.clone(), path: target.clone(),
+                sftp_privilege_mode: SftpPrivilegeMode::Normal,
+            };
+            let (joined, _) = join_folders(transfer_merge::Place::Local, transfer_merge::Place::Remote(&location, None), false,
+                &local, &target, &Mutex::default(), &[ConflictChoice::Merge]);
+            assert!(matches!(joined.unwrap(), transfer_merge::Outcome::Joined(transfer_merge::Joined::Complete)));
+            assert_eq!(fs::read(target_on_server.join("równoległy zapis.bin")).unwrap(), b"other writer");
+            assert_eq!(fs::read(target_on_server.join("źródło.bin")).unwrap(), fs::read(&file).unwrap());
+            remove_existing_remote_with_client(&mut client, &target).unwrap();
+            (None, 1)
         }
     };
 

@@ -209,17 +209,39 @@ fn confirm_destination(
     previous: Option<String>,
     progress: &mut ProgressReporter,
 ) -> io::Result<DestinationChoice> {
-    if previous.is_none() {
+    let Some(existing) = &previous else {
         return Ok(DestinationChoice::Write(None));
-    }
-    match progress.ask_conflict(destination, false)? {
-        ConflictChoice::Replace => Ok(DestinationChoice::Write(previous)),
+    };
+    let (is_folder, version) = existing_version(existing);
+    let source = progress.local_transfer_source.as_deref()
+        .and_then(|path| transfer_io::cloud_move::local_version("Źródło", path));
+    let details = source.into_iter().chain([version]).collect();
+    match progress.ask_server_conflict(destination, is_folder, details)? {
+        ConflictChoice::Replace if !is_folder => Ok(DestinationChoice::Write(previous)),
         ConflictChoice::Skip => Ok(DestinationChoice::Finish(OperationResult::Skipped)),
         ConflictChoice::Cancel => Ok(DestinationChoice::Finish(OperationResult::Canceled)),
-        ConflictChoice::KeepBoth => {
-            Err(io::Error::other("Cel nie obsługuje zachowania obu wersji"))
+        ConflictChoice::Replace | ConflictChoice::Merge | ConflictChoice::KeepBoth => {
+            Err(transfer_merge::unexpected_conflict_choice())
         }
     }
+}
+
+/// Reads the type, size and date from the identity printed by `stat`.
+fn existing_version(identity: &str) -> (bool, String) {
+    let mut fields = identity.splitn(5, ':').skip(2);
+    let mode = fields.next().and_then(|mode| u32::from_str_radix(mode, 16).ok()).unwrap_or(0);
+    let size = fields.next().and_then(|size| size.parse().ok()).unwrap_or(0);
+    let date = fields.next().and_then(|date| date.get(..16)).map(str::to_owned);
+    let is_folder = mode & 0xF000 == 0x4000;
+    (is_folder, transfer_io::cloud_move::version("Na serwerze", is_folder, size, date))
+}
+
+#[test]
+fn an_existing_version_is_read_from_the_stat_identity() {
+    let (is_folder, version) = existing_version("2049:77:81a4:1536:2026-12-28 10:15:00.000000000 +0100");
+    assert!(!is_folder);
+    assert!(version.starts_with("Na serwerze, ") && version.contains("2026-12-28 10:15"), "{version}");
+    assert!(existing_version("2049:78:41ed:4096:2026-12-28 10:15:00.000000000 +0100").0);
 }
 
 struct SudoTransfer<'a> {
