@@ -5833,7 +5833,7 @@ impl AppState {
     }
 
     unsafe fn enter_directory(&mut self, panel_index: usize, path: PathBuf) {
-        self.panels[panel_index].leave_search();
+        self.panels[panel_index].leave_search_for_folder();
         match &self.panels[panel_index].location {
             PanelLocation::Remote(current) => {
                 self.panels[panel_index].location = PanelLocation::Remote(RemoteLocation {
@@ -5916,7 +5916,7 @@ impl AppState {
                 self.notify(ARCHIVE_REQUIRES_7ZIP);
                 return;
             }
-            self.panels[panel_index].leave_search();
+            self.panels[panel_index].leave_search_for_folder();
             self.panels[panel_index].location =
                 PanelLocation::Archive(ArchiveLocation::root(path.clone()));
             if let Err(error) = self.refresh_and_keep(panel_index, None) {
@@ -6660,6 +6660,7 @@ impl AppState {
     unsafe fn exit_search_results(&mut self, panel_index: usize) {
         let Some(origin) = self.panels[panel_index].leave_search() else { return; };
         self.reset_panel_filter(panel_index);
+        self.panels[panel_index].history.close_results(&origin);
         self.request_visit(panel_index, origin);
         self.notify("wyjście z wyników wyszukiwania");
     }

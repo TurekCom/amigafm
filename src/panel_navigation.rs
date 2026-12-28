@@ -3,6 +3,8 @@ use command_picker::{Entry, Mode, Target};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 const HISTORY_LIMIT: usize = 64;
+// Each list can have up to 2000 rows.
+const RESULTS_LIMIT: usize = 4;
 
 #[derive(Clone)]
 pub(super) enum Position {
@@ -23,6 +25,38 @@ impl Position {
 pub(super) struct Visit {
     location: PanelLocation,
     selection: Option<Position>,
+    results: Option<Arc<SearchResults>>,
+}
+
+#[derive(Clone)]
+pub(super) struct SearchResults {
+    state: SearchState,
+    entries: Vec<PanelEntry>,
+}
+
+impl SearchResults {
+    fn follow_local_moves(&mut self, changes: &file_undo::Changes) {
+        self.state.origin.follow_local_moves(changes);
+        for root in &mut self.state.definition.roots {
+            changes.follow_moves(root);
+        }
+        for entry in &mut self.entries {
+            if let Some(path) = &mut entry.path {
+                changes.follow_moves(path);
+            }
+        }
+    }
+
+    // The selected result, or the nearest one when it no longer exists.
+    fn landing(&self, selection: Option<&Position>) -> Option<PathBuf> {
+        const NEARBY: usize = 50;
+        let Some(Position::Path(path)) = selection else { return None; };
+        let row = self.entries.iter().position(|entry| entry.path.as_ref() == Some(path))?;
+        let (before, after) = self.entries.split_at(row);
+        after.iter().take(NEARBY).chain(before.iter().rev().take(NEARBY)).filter_map(|entry| entry.path.as_ref())
+            .find(|path| !path.symlink_metadata().is_err_and(|error| error.kind() == io::ErrorKind::NotFound))
+            .cloned()
+    }
 }
 
 impl Visit {
@@ -36,6 +70,9 @@ impl Visit {
 
     fn follow_local_moves(&mut self, changes: &file_undo::Changes) {
         self.location.follow_local_moves(changes);
+        if let Some(results) = &mut self.results {
+            Arc::make_mut(results).follow_local_moves(changes);
+        }
         if !matches!(self.location, PanelLocation::Remote(_))
             && let Some(Position::Path(path)) = &mut self.selection
         {
@@ -47,6 +84,7 @@ impl Visit {
         Self {
             location,
             selection,
+            results: None,
         }
     }
 }
@@ -68,6 +106,12 @@ impl PanelHistory {
     pub fn save_cursor(&mut self, entry: Option<&PanelEntry>) {
         if let (Some(cursor), Some(entry)) = (self.cursor, entry) {
             self.visits[cursor].selection = Some(Position::at(entry));
+        }
+    }
+
+    fn finish_step(&mut self) {
+        if let Some(target) = self.pending.take() {
+            self.cursor = Some(target);
         }
     }
 
@@ -102,6 +146,49 @@ impl PanelHistory {
         Some(self.visits[target].clone())
     }
 
+    fn at_results(&self) -> bool {
+        self.cursor.is_some_and(|cursor| self.visits[cursor].results.is_some())
+    }
+
+    // Leaving search results for a folder makes them a place to go back to.
+    fn keep_results(&mut self, visit: Visit) {
+        if let Some(cursor) = self.cursor.filter(|_| self.at_results()) {
+            self.visits[cursor] = visit;
+            return;
+        }
+        if self.pending.is_some() {
+            return;
+        }
+        self.push(visit);
+        let mut kept = 0;
+        for index in (0..self.visits.len()).rev() {
+            kept += usize::from(self.visits[index].results.is_some());
+            if kept > RESULTS_LIMIT {
+                self.visits.remove(index);
+                self.cursor = self.cursor.map(|cursor| cursor - 1);
+                return;
+            }
+        }
+    }
+
+    // Closing results opened from the history steps back to the place they were started from.
+    pub fn close_results(&mut self, origin: &Visit) {
+        if self.at_results() {
+            self.pending = self.next_index(false).filter(|&index| self.visits[index].location == origin.location);
+        }
+    }
+
+    fn push(&mut self, visit: Visit) {
+        if let Some(cursor) = self.cursor {
+            self.visits.truncate(cursor + 1);
+        }
+        self.visits.push(visit);
+        if self.visits.len() > HISTORY_LIMIT {
+            self.visits.remove(0);
+        }
+        self.cursor = Some(self.visits.len() - 1);
+    }
+
     pub fn cancel_failed_step(&mut self) -> Option<Visit> {
         self.pending.take()?;
         self.cursor.map(|cursor| self.visits[cursor].clone())
@@ -116,21 +203,33 @@ impl PanelHistory {
             self.visits[target].selection = selection;
             return;
         }
-        if let Some(cursor) = self.cursor {
-            if self.visits[cursor].location == *location {
-                self.visits[cursor].selection = selection;
-                return;
+        if let Some(cursor) = self.cursor
+            && self.visits[cursor].location == *location
+            && self.visits[cursor].results.is_none()
+        {
+            self.visits[cursor].selection = selection;
+            return;
+        }
+        self.push(Visit::to_location(location.clone(), selection));
+    }
+}
+
+impl PanelModel {
+    // Close the results, but let the history return to a finished list.
+    pub(super) fn leave_search_for_folder(&mut self) {
+        let selection = self.selected_entry().map(Position::at);
+        let finished = !self.loading && !self.search_in_progress;
+        let entries = std::mem::take(&mut self.entries);
+        if let Some(state) = self.search_state.take() {
+            if finished && entries.iter().any(PanelEntry::is_operable) {
+                let location = PanelLocation::Filesystem(state.definition.roots[0].clone());
+                self.history.keep_results(Visit { location, selection, results: Some(Arc::new(SearchResults { state, entries })) });
             }
-            self.visits.truncate(cursor + 1);
+            self.marked.clear();
+            self.search_in_progress = false;
+        } else {
+            self.entries = entries;
         }
-        self.visits.push(Visit {
-            location: location.clone(),
-            selection,
-        });
-        if self.visits.len() > HISTORY_LIMIT {
-            self.visits.remove(0);
-        }
-        self.cursor = Some(self.visits.len() - 1);
     }
 }
 
@@ -326,10 +425,7 @@ impl AppState {
         }
         self.open_visit(
             panel_index,
-            Visit {
-                location: PanelLocation::Filesystem(directory),
-                selection: file.map(Position::Path),
-            },
+            Visit::to_location(PanelLocation::Filesystem(directory), file.map(Position::Path)),
         );
     }
 
@@ -344,7 +440,26 @@ impl AppState {
         self.focus_panel(panel_index, false);
     }
 
+    // Show the kept list again. The usual check drops items that are gone meanwhile.
+    unsafe fn return_to_results(&mut self, panel_index: usize, results: &SearchResults, selection: Option<&Position>) {
+        self.reset_panel_filter(panel_index);
+        let panel = &mut self.panels[panel_index];
+        panel.leave_search_for_folder();
+        panel.location = PanelLocation::Filesystem(results.state.definition.roots[0].clone());
+        panel.search_state = Some(SearchState { recheck: true, ..results.state.clone() });
+        panel.entries = results.entries.clone();
+        panel.marked.clear();
+        panel.range_selection = None;
+        panel.loading = false;
+        panel.fallback_to_drives_on_load_error = false;
+        panel.history.finish_step();
+        self.request_panel_entries(panel_index, results.landing(selection), true, None);
+    }
+
     pub(super) unsafe fn request_visit(&mut self, panel_index: usize, visit: Visit) {
+        if let Some(results) = &visit.results {
+            return self.return_to_results(panel_index, results, visit.selection.as_ref());
+        }
         self.set_visited_location(panel_index, visit.location);
         let path = match &visit.selection {
             Some(Position::Path(path)) => Some(path.as_path()),
@@ -381,8 +496,8 @@ impl AppState {
 
     fn set_visited_location(&mut self, panel_index: usize, location: PanelLocation) {
         let panel = &mut self.panels[panel_index];
+        panel.leave_search_for_folder();
         panel.location = location;
-        panel.leave_search();
         if let PanelLocation::Filesystem(path) = &panel.location {
             panel.last_filesystem_path = path.clone();
         }
@@ -478,6 +593,88 @@ mod tests {
                 .start_step(false)
                 .is_some_and(|visit| visit.location == first)
         );
+    }
+
+    #[test]
+    fn a_folder_opened_from_results_returns_to_the_same_result() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        let paths: Vec<_> = (0..4).map(|n| root.join(format!("album {n}"))).collect();
+        for path in &paths {
+            fs::create_dir(path).unwrap();
+        }
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        let origin = PanelLocation::Filesystem(root.clone());
+        app.panels[0].location = origin.clone();
+        app.panels[0].loading = false;
+        app.panels[0].history.loaded(&origin, None);
+        let finish = |app: &mut AppState, entries: Vec<PanelEntry>| {
+            app.panels[0].entries = entries;
+            app.panels[0].loading = false;
+            app.panels[0].search_in_progress = false;
+        };
+        let rows = |paths: &[PathBuf]| paths.iter().map(|path| PanelEntry {
+            name: display_name(path), path: Some(path.clone()), kind: EntryKind::Directory, ..PanelEntry::loading()
+        }).collect::<Vec<_>>();
+        app.panels[0].begin_search(wide_search::SearchDefinition {
+            pattern: "album".into(), roots: vec![root.clone()], recursive: true,
+        }, search_pattern::Pattern::filename("album").unwrap());
+        finish(&mut app, rows(&paths));
+        app.panels[0].selected = 2;
+        unsafe {
+            // The searched folder itself is a different place than its results.
+            app.enter_directory(0, root.clone());
+            assert!(!app.panels[0].is_search_active());
+            app.panels[0].loading = false;
+            app.panels[0].history.loaded(&origin, None);
+            assert_eq!(app.panels[0].history.visits.len(), 3);
+
+            fs::remove_dir(&paths[2]).unwrap();
+            app.step_panel_history(0, false);
+            assert!(app.panels[0].is_search_active() && app.panels[0].loading);
+            assert_eq!(app.panels[0].pending_select.as_ref(), Some(&paths[3]));
+            assert_eq!(app.panels[0].search_state.as_ref().unwrap().definition.pattern, "album");
+            let message = loop {
+                let message = app.panel_load_receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+                if message.generation == app.panels[0].load_generation { break message; }
+            };
+            assert_eq!(message.entries.iter().filter_map(|entry| entry.path.clone()).collect::<Vec<_>>(),
+                [paths[0].clone(), paths[1].clone(), paths[3].clone()]);
+            finish(&mut app, message.entries);
+            app.panels[0].pending_select = None;
+
+            // Closing the results goes to the place of the search and keeps them ahead.
+            app.exit_search_results(0);
+            app.panels[0].loading = false;
+            app.panels[0].history.loaded(&origin, None);
+            assert_eq!(app.panels[0].history.cursor, Some(0));
+            assert!(app.panels[0].history.can_step(true));
+            app.panels[0].load_cancel.cancel();
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
+    fn history_keeps_only_a_few_result_lists() {
+        let mut history = PanelHistory::default();
+        history.loaded(&PanelLocation::Drives, None);
+        let folder = PanelLocation::Filesystem(PathBuf::from(r"C:\Próba"));
+        for _ in 0..RESULTS_LIMIT + 3 {
+            let definition = wide_search::SearchDefinition { pattern: "a".into(), roots: vec![r"C:\Próba".into()], recursive: true };
+            let mut panel = PanelModel::new("LEWY", folder.clone(), PathBuf::new(), false).unwrap();
+            panel.begin_search(definition, search_pattern::Pattern::filename("a").unwrap());
+            history.keep_results(Visit {
+                location: folder.clone(), selection: None,
+                results: Some(Arc::new(SearchResults { state: panel.search_state.take().unwrap(), entries: Vec::new() })),
+            });
+            history.loaded(&folder, None);
+        }
+        assert_eq!(history.visits.iter().filter(|visit| visit.results.is_some()).count(), RESULTS_LIMIT);
+        assert_eq!(history.cursor, Some(history.visits.len() - 1));
+        assert!(history.start_step(false).unwrap().results.is_some());
+        history.finish_step();
+        assert!(history.at_results());
     }
 
     #[test]

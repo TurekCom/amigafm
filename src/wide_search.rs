@@ -78,6 +78,7 @@ impl SearchLibrary {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct SearchState {
     pub(super) definition: SearchDefinition,
     pub(super) query: Pattern,
@@ -87,7 +88,7 @@ pub(super) struct SearchState {
     pub(super) recheck: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct SearchReport {
     skipped: Vec<String>,
     omission_count: usize,
