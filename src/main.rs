@@ -7847,6 +7847,8 @@ impl AppState {
         if source_remote.is_none() && destination_remote.is_none() {
             local_moves.append(&mut merges.emptied);
         }
+        // Panels follow local moves. What went to a server is only gone from here.
+        let emptied: Vec<_> = merges.emptied.iter().filter(|_| source_remote.is_none()).map(|(from, _)| from.clone()).collect();
         let mut renamed_copies = Vec::new();
         let canceled = outcome == WorkerOutcome::Canceled;
         let finished = match outcome {
@@ -7947,6 +7949,11 @@ impl AppState {
             moved_paths.record_move(from, to);
         }
         let reloaded = self.retarget_local_panels(&moved_paths);
+        // The source and target panels are read separately.
+        let mut already_read = reloaded;
+        for index in [source_panel_index, destination_panel_index].into_iter().flatten() {
+            already_read[index] = true;
+        }
         self.update_local_file_references(&local_moves, undoable);
 
         let accounted = targets.iter().filter(|path| merges.partial.contains(*path)).count();
@@ -7964,6 +7971,7 @@ impl AppState {
                         self.report_error(error);
                     }
                 }
+                self.refresh_panels_left_behind(&emptied.into_iter().collect(), already_read);
             }
             if let Some(path) = partial_destination
                 && let Some(panel_index) = destination_panel_index
@@ -8002,20 +8010,8 @@ impl AppState {
                 self.report_error(error);
             }
         }
-        if move_mode && source_panel_index.is_none() && source_remote.is_none() {
-            for (index, already_loaded) in reloaded.into_iter().enumerate() {
-                if already_loaded || Some(index) == destination_panel_index { continue; }
-                let panel = &mut self.panels[index];
-                if !committed.iter().any(|path| panel.includes_local_path(path)) {
-                    continue;
-                }
-                panel.marked.retain(|path| !committed.contains(path));
-                let preferred = panel.selected_entry().and_then(|entry| entry.path.clone())
-                    .filter(|path| !committed.contains(path));
-                if let Err(error) = self.refresh_panel_after_mutation(index, preferred) {
-                    self.report_error(error);
-                }
-            }
+        if move_mode && source_remote.is_none() {
+            self.refresh_panels_left_behind(&committed.iter().cloned().chain(emptied).collect(), already_read);
         }
         if let Some(destination_panel_index) = destination_panel_index {
             let focus_target = partial_destination.or_else(|| local_moves.iter().find(|(source, _)| targets.contains(source))
