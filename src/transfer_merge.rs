@@ -309,6 +309,8 @@ impl Place<'_> {
     /// because of files that it does not list.
     fn remove_empty(self, path: &Path, connections: &mut remote_connections::RemoteConnections) -> io::Result<bool> {
         let Self::Remote(remote, fallback) = self else {
+            // On FAT disks a folder watched by a panel would stay until the watcher ends.
+            let _released = panel_watch::release_below(path);
             return match remove_empty_local_dir(path, &fs::symlink_metadata(path)?) {
                 Ok(()) => Ok(true),
                 Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(false),
@@ -821,6 +823,29 @@ pub(super) mod tests {
         }
         answers.remember_for_all(policy(ConflictChoice::Replace));
         assert!(answers.for_all(true, ConflictBackup::Permanent) == Some(ConflictChoice::Replace), "chosen for such an item");
+    }
+
+    #[test]
+    fn removing_an_emptied_folder_releases_its_watchers() {
+        let folders = Folders::new("merge-watched");
+        let inside = folders.from.join("sub");
+        fs::create_dir(&inside).unwrap();
+        let token = Arc::new(panel_watch::LoadToken::new(PanelSort::default()));
+        let stop = token.clone();
+        let (events, updates) = mpsc::channel();
+        let task = thread::spawn(move || {
+            let watch = panel_watch::Watch::open(&inside).expect("local folder");
+            events.send(()).unwrap();
+            watch.run(&stop, null_mut(), false, false, |_, _| events.send(()).is_ok());
+        });
+        updates.recv_timeout(Duration::from_secs(20)).unwrap();
+        // The folder is not empty and stays. A watcher that let go reads its folder again.
+        assert!(!Place::Local.remove_empty(&folders.from, &mut Default::default()).unwrap());
+        updates.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(Place::Local.remove_empty(&folders.from.join("sub"), &mut Default::default()).unwrap());
+        assert!(Place::Local.remove_empty(&folders.from, &mut Default::default()).unwrap());
+        token.cancel();
+        task.join().unwrap();
     }
 
     #[test]
