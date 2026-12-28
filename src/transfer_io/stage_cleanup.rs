@@ -140,6 +140,38 @@ mod tests {
     }
     use std::time::Instant;
 
+    // Between marking a directory for deletion and closing its last handle,
+    // Windows answers "access denied", not "missing".
+    fn gone(path: &std::path::Path) -> bool {
+        match path.try_exists() {
+            Ok(exists) => !exists,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => false,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    fn a_directory_still_open_elsewhere_disappears_after_a_successful_retry() {
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+        let root = folder("stage-pending");
+        let mut stage = LocalStage::new(&root.join("target")).unwrap();
+        let job = Retry { path: stage.directory.clone(), expected: stage.identity.clone().unwrap(), remaining: 1 };
+        stage.retain_previous = true;
+        drop(stage);
+        let other = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&job.path)
+            .unwrap();
+        job.remove_empty().unwrap();
+        assert_eq!(job.path.try_exists().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(!gone(&job.path));
+        drop(other);
+        assert!(gone(&job.path));
+        fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn temporary_lock_is_retried_for_transfer_and_undo() {
         let root = folder("stage-retry");
@@ -161,10 +193,10 @@ mod tests {
             assert!(path.is_dir());
             drop(lock);
             let start = Instant::now();
-            while path.try_exists().unwrap() && start.elapsed() < Duration::from_secs(5) {
+            while !gone(&path) {
+                assert!(start.elapsed() < Duration::from_secs(5));
                 thread::sleep(Duration::from_millis(25));
             }
-            assert!(!path.try_exists().unwrap());
         }
         fs::remove_dir(root).unwrap();
     }
