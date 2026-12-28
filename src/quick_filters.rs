@@ -406,8 +406,9 @@ impl AppState {
             return None;
         }
         let mut initial = initial_query.to_owned();
+        let mut reason = None;
         loop {
-            let query = show_input_dialog_with_labels(
+            let query = show_input_dialog_again(
                 self.hwnd,
                 InputDialogLabels {
                     title: "Własny filtr",
@@ -418,6 +419,7 @@ impl AppState {
                 },
                 &initial,
                 Some(&self.nvda),
+                reason,
             )?;
             let query = query.trim().to_owned();
             if !query.is_empty()
@@ -429,7 +431,7 @@ impl AppState {
                 });
             }
             initial = query;
-            self.notify("Wpisz poprawną nazwę, maskę lub wyrażenie regularne.");
+            reason = Some("Wpisz poprawną nazwę, maskę lub wyrażenie regularne.");
         }
     }
 

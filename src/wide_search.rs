@@ -454,12 +454,14 @@ impl AppState {
         mut draft: String,
         mut recursive: bool,
     ) -> Option<(SearchDefinition, Pattern)> {
+        let mut reason = None;
         while let Some(action) = show_search_dialog(
             self.hwnd,
             Some(&self.nvda),
             &roots,
             &draft,
             &mut recursive,
+            reason.take(),
         ) {
             let (pattern, recursive) = match action {
                 SearchDialogResult::ChangeScope(current) => {
@@ -486,11 +488,11 @@ impl AppState {
             draft = pattern;
             let pattern = draft.trim();
             if pattern.is_empty() {
-                self.notify("Wpisz nazwę lub wzorzec do wyszukania.");
+                reason = Some("Wpisz nazwę lub wzorzec do wyszukania.");
                 continue;
             }
             if roots.is_empty() {
-                self.notify("Wybierz Zakres i dodaj folder lub dysk do wyszukania.");
+                reason = Some("Wybierz Zakres i dodaj folder lub dysk do wyszukania.");
                 continue;
             }
             let query = match Pattern::filename(pattern) {
@@ -610,17 +612,22 @@ impl AppState {
             return;
         }
         let mut name = definition.pattern.clone();
-        while let Some(input) = show_input_dialog(
-            self.hwnd, "Zapisz wyszukiwanie", "Nazwa zapisanego wyszukiwania",
-            &name, Some(&self.nvda),
+        let mut reason = None;
+        while let Some(input) = show_input_dialog_again(
+            self.hwnd,
+            InputDialogLabels {
+                title: "Zapisz wyszukiwanie", field: "Nazwa zapisanego wyszukiwania",
+                instructions: None, accept: "OK", cancel: "Anuluj",
+            },
+            &name, Some(&self.nvda), reason.take(),
         ) {
             name = input.trim().to_owned();
             if name.is_empty() {
-                self.notify("Wpisz nazwę wyszukiwania.");
+                reason = Some("Wpisz nazwę wyszukiwania.");
                 continue;
             }
             if self.settings.search_library.saved.iter().any(|saved| saved.name.to_lowercase() == name.to_lowercase()) {
-                self.notify("Wyszukiwanie o tej nazwie już istnieje.");
+                reason = Some("Wyszukiwanie o tej nazwie już istnieje.");
                 continue;
             }
             let previous = self.settings.search_library.clone();
@@ -638,6 +645,7 @@ impl AppState {
         current: &[PathBuf],
     ) -> Option<Vec<PathBuf>> {
         let mut roots = current.to_vec();
+        let mut announcement = None;
         loop {
             let mut rows = Vec::new();
             if !roots.is_empty() {
@@ -662,7 +670,7 @@ impl AppState {
                     label: "Dodaj folder lub dysk do zakresu…".to_owned(),
                 });
             }
-            match command_picker::show(self.hwnd, Mode::WideSearchScope, &rows, &self.nvda) {
+            match command_picker::show_again_at(self.hwnd, Mode::WideSearchScope, &rows, None, &self.nvda, announcement.take()) {
                 Ok(Some(Target::Choice(index))) if index < roots.len() => {
                     roots.remove(index);
                 }
@@ -680,9 +688,9 @@ impl AppState {
                     ) {
                         let root = PathBuf::from(input.trim());
                         if !valid_root(&root) {
-                            self.notify("Wpisz pełną ścieżkę folderu lub dysku.");
+                            announcement = Some("Wpisz pełną ścieżkę folderu lub dysku.");
                         } else if roots.contains(&root) {
-                            self.notify("Ten folder już jest w zakresie.");
+                            announcement = Some("Ten folder już jest w zakresie.");
                         } else {
                             roots.push(root);
                         }

@@ -14445,6 +14445,7 @@ unsafe fn show_search_dialog(
     roots: &[PathBuf],
     initial: &str,
     recursive: &mut bool,
+    reason: Option<&str>,
 ) -> Option<SearchDialogResult> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_DOWN;
 
@@ -14466,13 +14467,14 @@ unsafe fn show_search_dialog(
     if roots.is_empty() {
         state.prompt_lines.push("Wybierz Zakres, aby dodać folder lub dysk.".to_owned());
     }
+    state.prompt_lines.splice(..0, reason.map(str::to_owned));
     state.prompt_lines.extend(
         roots.iter().map(|root| format!("Szukaj w folderze {}", root.display())),
     );
 
     let ptr = &mut *state as *mut SearchDialogState;
     EnableWindow(owner, 0);
-    if let Some(nvda) = nvda {
+    if let Some(nvda) = nvda.filter(|_| reason.is_none()) {
         nvda.speak_non_interrupting(&format!("{title}, pole edycji. Strzałka w dół pokazuje historię fraz."));
     }
     let prompt_height = dialog_list_height(state.prompt_lines.len());
@@ -14494,6 +14496,9 @@ unsafe fn show_search_dialog(
     if hwnd.is_null() {
         EnableWindow(owner, 1);
         return None;
+    }
+    if let (Some(nvda), Some(reason)) = (nvda, reason) {
+        nvda.speak_non_interrupting(reason);
     }
 
     let mut message: MSG = std::mem::zeroed();
