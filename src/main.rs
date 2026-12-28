@@ -13237,7 +13237,9 @@ unsafe extern "system" fn discovery_dialog_proc(
                     0
                 }
                 ID_NET_DISCOVERY_LIST if code == LBN_SELCHANGE as u16 => {
-                    if let Some(state) = discovery_dialog_state_mut(hwnd) {
+                    if GetForegroundWindow() != hwnd
+                        && let Some(state) = discovery_dialog_state_mut(hwnd)
+                    {
                         let index = SendMessageW(state.list_hwnd, LB_GETCURSEL, 0, 0);
                         if index >= 0 {
                             if let Some(server) = state.servers.get(index as usize) {
@@ -13439,6 +13441,8 @@ unsafe extern "system" fn dialog_button_subclass_proc(
                 if state.ready && (state.details || GetForegroundWindow() != parent) {
                     speak_control_text(state.owner, hwnd);
                 }
+            } else if GetForegroundWindow() == parent {
+                // The screen reader announces the focused button itself.
             } else if let Some(state) = input_dialog_state_mut(parent) {
                 speak_control_text(state.owner, hwnd);
             } else if let Some(state) = search_dialog_state_mut(parent) {
@@ -13551,6 +13555,10 @@ unsafe fn speak_progress_line(owner: HWND, lines: &[String], index: usize) {
 }
 
 unsafe fn speak_dialog_list_selection(owner: HWND, list_hwnd: HWND, lines: &[String]) {
+    let window = windows_sys::Win32::UI::WindowsAndMessaging::GetParent(list_hwnd);
+    if GetForegroundWindow() == window && operation_prompt_state_mut(window).is_none() {
+        return;
+    }
     let index = SendMessageW(list_hwnd, LB_GETCURSEL, 0, 0);
     if index >= 0 {
         if let Some(line) = lines.get(index as usize) {
