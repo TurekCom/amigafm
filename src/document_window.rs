@@ -903,7 +903,7 @@ unsafe extern "system" fn window_proc(
                             } else {
                                 "Okno konwersji podaje dostępne formaty tego pliku."
                             };
-                            lines.push(format!("{label} – konwertuj dokument. {formats} Po konwersji lub anulowaniu wrócisz do podglądu."));
+                            lines.push(format!("{label} – konwertuj dokument. {formats} Dla TXT i Markdown wybierz kodowanie i końce wierszy. Przy konwersji z PDF do TXT możesz pominąć stałe nagłówki i stopki. Po konwersji lub anulowaniu wrócisz do podglądu."));
                         }
                         lines.push("Tab – przejdź do przycisku Konwertuj.".to_owned());
                     }

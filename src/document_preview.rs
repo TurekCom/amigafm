@@ -138,6 +138,19 @@ pub(super) fn from_pdf(path: PathBuf, temporary: bool) -> io::Result<Document> {
     })
 }
 
+#[path = "html_encoding.rs"]
+mod html_encoding;
+
+pub(super) fn html_source(bytes: &[u8], shortened: bool) -> io::Result<String> {
+    // A shortened preview may stop in the middle of a character.
+    for cut in 0..=if shortened { 3.min(bytes.len()) } else { 0 } {
+        if let Some(text) = html_encoding::decode_html(&bytes[..bytes.len() - cut]) {
+            return Ok(text.into_owned());
+        }
+    }
+    Err(io::Error::other("Nie można odczytać tekstu HTML. Sprawdź deklarację kodowania lub zapisz kopię w UTF-8."))
+}
+
 pub(super) fn from_text(
     format: Format,
     title: &str,
@@ -174,14 +187,60 @@ pub(super) fn from_rendered_html(title: &str, html: &str) -> io::Result<Document
     build_document(title, html, None, false)
 }
 
+#[path = "markdown_metadata.rs"]
+mod markdown_metadata;
+
 fn markdown_to_html(source: &str) -> String {
+    render_markdown(source, true)
+}
+
+fn render_markdown(source: &str, mathml: bool) -> String {
+    let header = markdown_metadata::read(source);
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_HEADING_ATTRIBUTES;
     let mut markup = String::new();
-    html::push_html(&mut markup, Parser::new_ext(source, options));
+    let body = if let Some(header) = header {
+        let label = escape(&header.label()).replace('\n', "<br>");
+        markup.push_str(&format!("<p>{label}</p>\n"));
+        &source[header.end..]
+    } else {
+        source
+    };
+    // pulldown-cmark treats lone CR as inline text. Normalize the renderer's
+    // input only, leaving the original document and its encoding untouched.
+    let normalized;
+    let body = if body.contains('\r') {
+        normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+        &normalized
+    } else {
+        body
+    };
+    use pulldown_cmark::{Event, Tag, TagEnd};
+    let mut images = 0usize;
+    let events = Parser::new_ext(body, options | Options::ENABLE_MATH)
+        .into_offset_iter()
+        .map(|(event, range)| {
+            match &event {
+                Event::Start(Tag::Image { .. }) => images += 1,
+                Event::End(TagEnd::Image) => images = images.saturating_sub(1),
+                Event::InlineMath(tex) | Event::DisplayMath(tex) => {
+                    let block = matches!(event, Event::DisplayMath(_));
+                    if mathml
+                        && images == 0
+                        && let Some(math) = crate::formula::convert(tex, block, body[range.end..].chars().next())
+                    {
+                        return Event::InlineHtml(math.into());
+                    }
+                    return Event::Text(body[range].into());
+                }
+                _ => {}
+            }
+            event
+        });
+    html::push_html(&mut markup, events);
     markup
 }
 
@@ -205,7 +264,7 @@ pub(super) fn convert_text(
             html_to_markdown(&markup)
         }
         (Format::Markdown, ConversionTarget::PlainText) => {
-            Ok(html_to_text(&markdown_to_html(&source)))
+            Ok(html_to_text(&render_markdown(&source,false)))
         }
         (Format::PlainText | Format::Markdown, ConversionTarget::Html) => {
             Ok(from_text(format, title, source, false)?.html)
@@ -298,6 +357,8 @@ fn html_sanitizer() -> ammonia::Builder<'static> {
     let mut sanitizer = ammonia::Builder::default();
     sanitizer
         .add_tags([
+            "math","mrow","mi","mn","mo","mtext","mspace","ms","mfrac","msqrt","mroot","msub","msup",
+            "msubsup","mover","munder","munderover","mtable","mtr","mtd","semantics","annotation","mstyle",
             "article",
             "main",
             "nav",
@@ -308,6 +369,8 @@ fn html_sanitizer() -> ammonia::Builder<'static> {
             "summary",
         ])
         .add_generic_attributes(["id", "lang", "dir"])
+        .add_tag_attributes("math",["display","xmlns"])
+        .add_tag_attribute_values("annotation","encoding",["application/x-tex"])
         .add_tag_attributes("nav", ["aria-label"])
         .add_tag_attribute_values("h2", "tabindex", ["-1"])
         .add_tag_attribute_values("span", "tabindex", ["-1"])
@@ -863,6 +926,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn markdown_metadata_is_not_a_fake_heading_or_list() {
+        for br in ["\r", "\n", "\r\n"] {
+            let text = ["\u{feff}---", "title: 'Łódź 😀 <b>'", "author:", "  - Ola", "  - Żaneta",
+                        "# Prywatna notatka", "---", "# Rozdział", "", "- [Cel](./plik)"].join(br);
+            let html = markdown_to_html(&text);
+            assert!(html.contains("Tytuł – Łódź 😀 &lt;b&gt;<br>Autorzy – Ola, Żaneta"));
+            assert!(!html.contains("Prywatna"));
+            assert_eq!(html.matches("<h1>").count(), 1);
+            assert_eq!(html.matches("<ul>").count(), 1);
+            assert!(html.contains("href=\"./plik\""));
+            let plain = ["# Rozdział", "", "- punkt"].join(br);
+            assert!(markdown_to_html(&plain).contains("<li>punkt</li>"));
+        }
+        let text = "Rozdział\n---\n\n- [x] zadanie\n\n~~ok~~";
+        let html = markdown_to_html(text);
+        assert!(html.contains("<h2>Rozdział</h2>"));
+        assert!(html.contains("checkbox"));
+        assert!(html.contains("<del>ok</del>"));
+        assert!(markdown_to_html("---\ntitle: niepełne").contains("niepełne"));
+    }
+
+
+    #[test]
+
+    fn legacy_html_preview_and_truncated_prefix() {
+        let s = "<meta charset=windows-1250><p>Zażółć gęślą jaźń.</p>";
+        let (raw, _, _) = encoding_rs::WINDOWS_1250.encode(s);
+        assert_eq!(html_source(&raw, false).unwrap(), s);
+        assert_eq!(html_source(b"abc\xf0\x9f\x98", true).unwrap(), "abc");
+        assert!(html_source(b"abc\xf0\x9f\x98", false).is_err());
+    }
+
+    #[test]
     fn structured_office_formats_preview_only_safe_rendered_markup() {
         for (file, reader) in [("Dokument.ODT", "odt"), ("List.RTF", "rtf")] {
             let path = Path::new(file);
@@ -1077,4 +1173,15 @@ mod tests {
         assert!(markup.contains("<th scope=\"col\"><p>Kolumna</p></th>"));
         assert!(from_docx(Cursor::new(b"nie jest DOCX"), "Błąd").is_err());
     }
+}
+
+#[test]
+fn mathematical_preview_is_passive() {
+    let source = r"Pierwiastek $\sqrt{x}$ i ułamek $\frac12$. Cena $10-$20. Kod $ \hbox{test} $.";
+    let html = from_text(Format::Markdown, "Wzory", source.into(), false).unwrap().html;
+    assert!(html.contains("<msqrt>") && html.contains("<mfrac>"), "{html}");
+    assert!(html.contains("application/x-tex") && html.contains("$10-$20"));
+    assert!(!html.contains("<script"));
+    let plain = convert_text(Format::Markdown, ConversionTarget::PlainText, "Wzory", source.into()).unwrap();
+    assert!(plain.contains(r"$\sqrt{x}$") && plain.contains(r"$\frac12$"), "{plain}");
 }

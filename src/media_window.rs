@@ -290,13 +290,15 @@ pub(super) struct SavedPosition {
     modified: SystemTime,
     #[serde(default)]
     offset: Option<u64>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    context:Option<(String,String,i32)>,
     seconds: u64,
 }
 
 impl SavedPosition {
     fn for_path(path: PathBuf) -> Option<Self> {
         let metadata = fs::metadata(&path).ok()?;
-        Some(Self { path, bytes: metadata.len(), modified: metadata.modified().ok()?, offset: None, seconds: 0 })
+        Some(Self { path, bytes: metadata.len(), modified: metadata.modified().ok()?, offset: None, context:None,seconds: 0 })
     }
 
     fn same_file(&self, other: &Self) -> bool {
@@ -682,34 +684,52 @@ fn format_text_preview(mut buffer: Vec<u8>) -> String {
     if shortened {
         buffer.truncate(TEXT_LIMIT);
     }
-    let mut result = decode_text(&buffer);
+    let mut result = decode_prefix(&buffer, shortened).unwrap_or_else(|e| e.to_string());
     if shortened {
         result.push_str("\n\nPokazano początek pliku.");
     }
-    result.replace("\r\n", "\n").replace('\n', "\r\n")
+    result.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n")
 }
 
-pub(super) fn decode_text(buffer: &[u8]) -> String {
-    if let Some(bytes) = buffer.strip_prefix(&[0xff, 0xfe]) {
-        return String::from_utf16_lossy(
-            &bytes
-                .chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]))
-                .collect::<Vec<_>>(),
-        )
-        .replace('\0', "\u{fffd}");
+pub(super) fn decode_prefix(buffer: &[u8], short: bool) -> io::Result<String> {
+    let invalid = || io::Error::other("Nieprawidłowy zapis znaków Unicode. Sprawdź kodowanie pliku.");
+    let le = buffer.starts_with(&[255, 254]);
+    if le || buffer.starts_with(&[254, 255]) {
+        let data = &buffer[2..];
+        if !short && data.len() % 2 != 0 {
+            return Err(invalid());
+        }
+        let mut units = data
+            .chunks_exact(2)
+            .map(|p| {
+                if le {
+                    u16::from_le_bytes([p[0], p[1]])
+                } else {
+                    u16::from_be_bytes([p[0], p[1]])
+                }
+            })
+            .collect::<Vec<_>>();
+        if short && units.last().is_some_and(|v| (0xd800..=0xdbff).contains(v)) {
+            units.pop();
+        }
+        return String::from_utf16(&units)
+            .map(|s| s.replace('\0', "\u{fffd}"))
+            .map_err(|_| invalid());
     }
-    if let Some(bytes) = buffer.strip_prefix(&[0xfe, 0xff]) {
-        return String::from_utf16_lossy(
-            &bytes
-                .chunks_exact(2)
-                .map(|p| u16::from_be_bytes([p[0], p[1]]))
-                .collect::<Vec<_>>(),
-        )
-        .replace('\0', "\u{fffd}");
-    }
-    let bytes = buffer.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(buffer);
-    String::from_utf8_lossy(bytes).replace('\0', "\u{fffd}")
+    let marker = buffer.strip_prefix(&[0xef, 0xbb, 0xbf]);
+    let bytes = marker.unwrap_or(buffer);
+    let s = match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_owned(),
+        Err(e) if short && e.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap().to_owned()
+        }
+        Err(_) if marker.is_some() => return Err(invalid()),
+        Err(_) => crate::polish_text::Legacy::detect(bytes).decode(bytes),
+    };
+    Ok(s.replace('\0', "\u{fffd}"))
+}
+pub(super) fn decode_text(buffer: &[u8]) -> io::Result<String> {
+    decode_prefix(buffer, false)
 }
 
 enum Contents {
@@ -830,7 +850,7 @@ impl AppState {
             self.show_structured_document(panel_index, location, entry, path.to_path_buf(), format, select_output);
             return;
         }
-        let text_key = path.filter(|p| is_text(p)).and_then(|p| self.text_key(location, p));
+        let mut text_key = path.filter(|p| is_text(p)).and_then(|p| self.text_key(location, p));
         let mut caret = self.text_offset(&text_key);
         let detailed = self.view_options.announce_extra_actions;
         let mut position_key = None;
@@ -912,6 +932,16 @@ impl AppState {
         let owner = self.hwnd;
         let nvda = self.nvda.clone();
         let bindings = self.settings.keyboard_shortcuts.clone();
+        // Standard Win32 EDIT uses two UTF-16 units for CRLF.
+        let context=if let (Some(key),Contents::Text(text))=(&text_key,&contents) && text.len()<=8*1024*1024{
+            let index=ContextIndex::new(text);
+            if let Some(saved)=self.settings.audio_positions.iter().find(|saved|saved.path==key.path && saved.offset.is_some())
+                && !key.same_file(saved) && let Some(ctx)=&saved.context
+                && let Some(found)=index.locate(ctx,saved.offset.unwrap_or_default() as i32){
+                caret=found as u64;
+            }
+            Some(index)
+        }else{None};
         let autoplay = self.view_options.audio_autoplay;
         let announce_audio = self.view_options.audio_announcements;
         let mut convert = |preview| {
@@ -960,6 +990,7 @@ impl AppState {
             }
         }
         if audio_was_text {
+            if let (Some(key),Some(index))=(&mut text_key,context){key.context=index.capture(caret as i32);}
             self.store_text_offset(text_key, caret);
         }
         if settings_changed {
@@ -1069,7 +1100,12 @@ impl AppState {
                         }
                     } else {
                         bytes.truncate(limit);
-                        document_preview::from_text(format, &title, decode_text(&bytes), shortened)
+                        let source = if format == Format::Html {
+                            document_preview::html_source(&bytes, shortened)?
+                        } else {
+                            decode_prefix(&bytes,shortened)?
+                        };
+                        document_preview::from_text(format, &title, source, shortened)
                     }
                 },
             )
@@ -1535,7 +1571,7 @@ fn text_preview_help(conversion: Option<&shortcut_bindings::Bindings>) -> Vec<St
         if !label.is_empty() {
             lines.push(format!("{label} – konwertuj dokument. Po konwersji lub anulowaniu wrócisz do podglądu."));
         }
-        lines.push("Tab – przejdź do przycisku „Konwertuj…”.".to_owned());
+        lines.push("Tab – przejdź do przycisku „Konwertuj…”. Dla wyniku Markdown możesz wybrać kodowanie i końce wierszy.".to_owned());
     }
     lines
 }
@@ -1925,7 +1961,7 @@ mod tests {
     fn text_preview_accepts_utf8_and_utf16_boms() {
         let text = "Zażółć";
         assert_eq!(
-            decode_text([&[0xef, 0xbb, 0xbf], text.as_bytes()].concat().as_slice()),
+            decode_text([&[0xef, 0xbb, 0xbf], text.as_bytes()].concat().as_slice()).unwrap(),
             text
         );
         let data = [
@@ -1933,7 +1969,7 @@ mod tests {
             text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
         ]
         .concat();
-        assert_eq!(decode_text(&data), text);
+        assert_eq!(decode_text(&data).unwrap(), text);
     }
 
     #[test]
@@ -2058,4 +2094,92 @@ mod tests {
         assert_eq!(audio_transport(u16::from(b'5'), Modifiers::NONE, false), Some(Transport::SeekPercent(50)));
         assert_eq!(state.time_report(Transport::TimeRemaining, true).as_deref(), Some("Pozostało 1:30"));
     }
+}
+
+#[test]
+fn old_polish_and_split_unicode() {
+    let s = "Zażółć gęślą jaźń\rŁódź";
+    for p in crate::polish_text::Legacy::ALL {
+        let bytes = p.encode(s).unwrap();
+        assert_eq!(decode_text(&bytes).unwrap(), s);
+        assert_eq!(format_text_preview(bytes), s.replace('\r', "\r\n"));
+    }
+    assert_eq!(decode_prefix(b"ABC\xf0\x9f", true).unwrap(), "ABC");
+    assert!(decode_text(b"\xff\xfe\x00").is_err());
+    assert!(decode_text(b"\xef\xbb\xbf\xff").is_err());
+}
+
+struct ContextIndex {
+    compact: String,
+    offsets: Vec<(usize, i32)>,
+    len: i32,
+}
+impl ContextIndex {
+    fn new(text: &str) -> Self {
+        let mut compact = String::new();
+        let mut offsets = Vec::new();
+        let mut len = 0;
+        for c in text.chars() {
+            if !c.is_whitespace() && c != '\u{ad}' {
+                offsets.push((compact.len(), len));
+                compact.push(c);
+            }
+            len += c.len_utf16() as i32;
+        }
+        Self { compact, offsets, len }
+    }
+    fn at(&self, index: usize) -> (usize, i32) {
+        self.offsets
+            .get(index)
+            .copied()
+            .unwrap_or((self.compact.len(), self.len))
+    }
+    fn capture(&self, pos: i32) -> Option<(String, String, i32)> {
+        if !(0..=self.len).contains(&pos) || self.offsets.len() < 8 {
+            return None;
+        }
+        let i = self.offsets.partition_point(|&(_, p)| p < pos);
+        let (b, p) = self.at(i);
+        let left = self.at(i.saturating_sub(24)).0;
+        let right = self.at(i + 32).0;
+        Some((
+            self.compact[left..b].to_owned(),
+            self.compact[b..right].to_owned(),
+            p - pos,
+        ))
+    }
+    fn locate(&self, ctx: &(String, String, i32), old: i32) -> Option<i32> {
+        if self.capture(old).as_ref() == Some(ctx) {
+            return Some(old);
+        }
+        let (before, after, gap) = ctx;
+        let needle = format!("{before}{after}");
+        if needle.chars().count() < 8 {
+            return None;
+        }
+        let found = self.compact.find(&needle)?;
+        if self.compact.rfind(&needle) != Some(found) {
+            return None;
+        }
+        let at = found + before.len();
+        let i = self.offsets.binary_search_by_key(&at, |v| v.0).unwrap_or_else(|i| i);
+        let (_, pos) = self.at(i);
+        let prev = if i == 0 {
+            0
+        } else {
+            let (b, p) = self.at(i - 1);
+            p + self.compact[b..].chars().next()?.len_utf16() as i32
+        };
+        Some(pos.saturating_sub((*gap).max(0)).clamp(prev, pos))
+    }
+}
+
+#[test]
+fn edit_context_recovers_crlf_position() {
+    let s = "Opis\r\nŻółte jabłko i gruszka.";
+    let index = ContextIndex::new(s);
+    let context = index.capture(6).unwrap();
+    let moved = format!("📕\r\n{s}");
+    assert_eq!(ContextIndex::new(&moved).locate(&context, 6), Some(10));
+    assert_eq!(ContextIndex::new(&moved.repeat(2)).locate(&context, 6), None);
 }

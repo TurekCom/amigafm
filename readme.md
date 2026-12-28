@@ -1,5 +1,25 @@
 # Amiga FM
 
+### Tekst, kodowanie i wzory
+
+F3 – otwórz podgląd tekstu lub dokumentu.
+
+F4 – otwórz istniejący plik w przypisanym edytorze. Zasady zapisu określa edytor.
+
+Shift+F4 – utwórz pusty plik tekstowy. Przy włączonym otwieraniu po utworzeniu program przekazuje go edytorowi.
+
+Alt+Shift+K – otwórz konwersję plików. Po wybraniu TXT lub Markdown jako formatu docelowego przejdź klawiszem Tab do ustawień kodowania i końców wierszy.
+
+Program rozpoznaje UTF-8 i oznaczenia BOM dla UTF-8 oraz UTF-16. W starszych tekstach porównuje Windows-1250, ISO-8859-2, DOS Latin 2 (CP852) i Mazovię (CP667). W krótkich lub wielojęzycznych dokumentach rozpoznanie może być niejednoznaczne. Przed konwersją sprawdź kilka słów z polskimi literami. Dla HTML program odczytuje także deklarację kodowania w nagłówku.
+
+Domyślnie wynik tekstowy używa UTF-8 bez BOM i układu konwertera. Do wyboru są również UTF-8 z BOM, UTF-16 LE lub BE z BOM oraz wymienione cztery dawne kodowania. Jeżeli nie da się zachować wszystkich znaków, wybierz UTF-8. Nie powstanie uszkodzona kopia. Końce wierszy można zmienić na CRLF dla Windows, LF dla Linuksa i współczesnego macOS lub CR dla klasycznego Maca.
+
+W podglądzie Markdown prosty nagłówek metadanych zawierający tytuł lub autorów jest oddzielony od tekstu. Wzory między znakami dolara mają zapis MathML. Sposób czytania zależy od obsługi matematyki w czytniku ekranu. W kopii TXT pozostaje zapis TeX.
+
+Wznowienie czytania lokalnego tekstu w zwykłym podglądzie może odnaleźć miejsce po zmianach w pliku. Przy włączonym zapamiętywaniu pozycji ustawienia przechowują krótki fragment tekstu wokół kursora. Dotyczy to tekstu do 8 MiB w UTF-8. Gdy po zmianie nie ma jednoznacznego dopasowania, czytanie zaczyna się od początku. Podgląd przeglądarkowy pamięta przewinięcie niezmienionego dokumentu.
+
+Przy konwersji PDF do TXT możesz zaznaczyć pomijanie powtarzających się nagłówków i stopek oraz scalanie podzielonych słów. Opcja jest domyślnie wyłączona. Przed użyciem wyniku sprawdź podział stron i wyrazy z łącznikami. Na stronach z dużym obrazem i samą numeracją program próbuje użyć dostępnego w Windows rozpoznawania tekstu.
+
 ### Przenoszenie plików w folderach synchronizowanych
 
 - Ctrl+X – wytnij zaznaczone pliki do schowka.

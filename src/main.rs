@@ -1,6 +1,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod formula;
+mod polish_text;
+mod reading;
 mod zero_key;
 mod admin_launch;
 mod application_update;

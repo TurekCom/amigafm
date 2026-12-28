@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Podgląd i konwersja starszych polskich tekstów, metadanych Markdown i deklaracji kodowania HTML. Wybór kodowania i końców wierszy przy zapisie TXT lub Markdown.
+- Wzory MathML w podglądzie Markdown, odtwarzanie miejsca w zmienionym tekście lokalnym i opcjonalne porządkowanie tekstu PDF. Rozpoznawanie skanów z numeracją stron.
+
 ## 0.6.4 - 2026-12-23
 
 - Plik: „Pobierz z linku” z odczytem schowka, logowaniem HTTP Basic i osobnym odtwarzaczem strumieni. Nagrywanie z limitem czasu, wyciszeniem odsłuchu i podziałem po zmianie tytułu ICY.

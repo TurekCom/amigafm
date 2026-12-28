@@ -46,7 +46,7 @@ impl Engine {
         if bytes.len() > media_window::TEXT_LIMIT {
             return Err(io::Error::other("Dokument Markdown przekracza rozmiar obsługiwany przez konwersję."));
         }
-        let text = media_window::decode_text(&bytes);
+        let text = media_window::decode_text(&bytes)?;
         let source_folder = source.parent().and_then(|directory| directory.canonicalize().ok());
         let safe_text = prepare_markdown(&text, source_folder.as_deref(), canceled)?;
         let title = source.file_stem().and_then(|name| name.to_str()).unwrap_or("Dokument");

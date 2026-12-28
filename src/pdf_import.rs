@@ -101,11 +101,29 @@ fn read_pages(path: &Path) -> Result<PdfText, String> {
         document.decrypt("").map_err(pdf_error)?;
     }
     let mut pages = pdf_text_layout::read_pages(&document);
+    // A scan may still contain selectable pagination. Require a substantial
+    // image, and keep the original text if OCR fails or finds no new content.
+    let originals=pages.iter().map(|p|p.text.clone()).collect::<Vec<_>>();
+    let running=crate::reading::repeated(&originals);
+    for (page,id) in pages.iter_mut().zip(document.get_pages().into_values()){
+        if !page.text.trim().is_empty() && page.links.is_empty()
+            && crate::reading::marginal_text(&page.text,&running)
+            && document.get_page_images(id).is_ok_and(|images|images.iter().any(|img|img.width>=600 && img.height>=600 && img.width.saturating_mul(img.height)>=900_000)){
+            page.text.clear();
+        }
+    }
     let mut notice = if pages.iter().any(|page| page.text.trim().is_empty()) {
         pdf_ocr::fill_unreadable_pages(&bytes, &mut pages).err()
     } else {
         None
     };
+    for (page,original) in pages.iter_mut().zip(originals){
+        if !original.trim().is_empty() && page.text!=original &&
+            (page.text.trim().is_empty() || crate::reading::marginal_text(&page.text,&running)){
+            page.text=original;
+            page.recognized=false;
+        }
+    }
     if pages.len() < document.get_pages().len() && notice.is_none() {
         notice = Some("Nie udało się odczytać wszystkich stron PDF.".into());
     }
@@ -179,6 +197,14 @@ pub(super) fn extract(path: &Path, canceled: &AtomicBool) -> io::Result<PdfText>
     }
     serde_json::from_slice::<Result<PdfText, String>>(&bytes)
         .map_err(io::Error::other)?.map_err(io::Error::other)
+}
+
+pub(super) fn clean_text(mut document: PdfText) -> String {
+    let rows = document.pages.iter().map(|page| page.text.clone()).collect::<Vec<_>>();
+    for (page, text) in document.pages.iter_mut().zip(crate::reading::clean(&rows)) {
+        page.text = text;
+    }
+    into_text(&document)
 }
 
 pub(super) fn into_text(document: &PdfText) -> String {
