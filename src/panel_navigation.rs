@@ -114,10 +114,11 @@ impl PanelHistory {
         }
     }
 
+    // The panel shows kept results again, also after a folder that did not open and without a step.
     fn finish_step(&mut self) {
+        self.left_results = false;
         if let Some(target) = self.pending.take() {
             self.cursor = Some(target);
-            self.left_results = false;
         }
     }
 
@@ -763,10 +764,22 @@ mod tests {
         history.save_cursor(Some(&PanelEntry::loading()));
         assert!(history.can_step(false));
         let back = history.start_step(false).unwrap();
-        assert!(back.results.is_some() && matches!(back.selection, Some(Position::Path(path)) if path == selected));
+        assert!(back.results.is_some() && matches!(&back.selection, Some(Position::Path(path)) if *path == selected));
         history.finish_step();
         assert_eq!(history.cursor, place);
         assert!(history.start_step(false).unwrap().results.is_none());
+        history.pending = None;
+
+        // The panel can also go back to the results by itself, without a step in the history.
+        history.keep_results(back.clone());
+        history.finish_step();
+        assert_eq!(history.cursor, place);
+        assert_eq!(history.next_index(false), place.map(|place| place - 1));
+        history.keep_results(back);
+        history.finish_step();
+        let origin = history.visits[place.unwrap() - 1].clone();
+        history.close_results(&origin);
+        assert_eq!(history.pending, place.map(|place| place - 1));
     }
 
     #[test]

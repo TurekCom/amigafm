@@ -18256,9 +18256,9 @@ fn save_settings_file(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let known = connections_in(saved);
+    let known = serde_json::from_value(saved.clone()).unwrap_or_default();
     let mut mine = persist_app_settings(settings)?;
-    keep_secret_texts(&mut mine.network_resources, &known);
+    keep_secret_texts(&mut mine, &known);
     let mine = serde_json::to_value(mine).map_err(io::Error::other)?;
     let _lock = settings_io::lock_profile(path)?;
     let mut merged = None;
@@ -18270,13 +18270,16 @@ fn save_settings_file(
             }
         }
         let mut current = persist_app_settings(&current)?;
-        keep_secret_texts(&mut current.network_resources, &known);
+        keep_secret_texts(&mut current, &known);
         let document = settings_merge::merge(saved, &mine, &serde_json::to_value(current).map_err(io::Error::other)?);
         // Loading applies the usual limits and settles keys assigned in both windows.
         merged = Some(serde_json::from_value::<PersistedAppSettings>(document).map_err(io::Error::other)?.into_runtime());
     }
     let mut persisted = persist_app_settings(merged.as_ref().unwrap_or(settings))?;
-    keep_secret_texts(&mut persisted.network_resources, &connections_in(&mine));
+    // The texts already in the file go last, so a save without changes leaves the file alone.
+    for texts in [Ok(mine.clone()), read_settings_document(path)].into_iter().flatten() {
+        keep_secret_texts(&mut persisted, &serde_json::from_value(texts).unwrap_or_default());
+    }
     let contents = serde_json::to_string_pretty(&persisted)
         .map_err(|error| io::Error::other(error.to_string()))?;
     settings_io::write_changed_settings(path, contents.as_bytes())?;
@@ -18284,15 +18287,22 @@ fn save_settings_file(
     Ok((mine, copy))
 }
 
-fn connections_in(document: &serde_json::Value) -> Vec<PersistedNetworkResource> {
-    serde_json::from_value(document["network_resources"].clone()).unwrap_or_default()
-}
-
 /// Encryption gives a different text each time. Where the password is still the same,
 /// take the text from `known`, so that comparing the texts shows only real changes.
-fn keep_secret_texts(resources: &mut [PersistedNetworkResource], known: &[PersistedNetworkResource]) {
-    for resource in resources {
-        let Some(known) = known.iter().find(|known| known.profile_id == resource.profile_id) else { continue; };
+fn keep_secret_texts(settings: &mut PersistedAppSettings, known: &PersistedAppSettings) {
+    let connections = settings.network_resources.iter_mut().filter_map(|resource| {
+        let known = known.network_resources.iter().find(|known| known.profile_id == resource.profile_id)?;
+        Some((resource, known))
+    });
+    let panels = [
+        (&mut settings.left_panel_location, &known.left_panel_location),
+        (&mut settings.right_panel_location, &known.right_panel_location),
+    ].into_iter().filter_map(|places| match places {
+        (Some(PersistedPanelLocation::Remote { resource, .. }), Some(PersistedPanelLocation::Remote { resource: known, .. })) =>
+            Some((resource, known)),
+        _ => None,
+    });
+    for (resource, known) in connections.chain(panels) {
         for (text, known) in [
             (&mut resource.encrypted_password, &known.encrypted_password),
             (&mut resource.encrypted_root_password, &known.encrypted_root_password),
@@ -26293,7 +26303,8 @@ mod tests {
         assert_eq!(Window::open(&path).settings.favorites.files, [PathBuf::from("C:\\Plik.txt")]);
 
         // Equal passwords must not look equal in the file, and an unchanged one keeps its text.
-        let secrets = |path: &Path| connections_in(&read_settings_document(path).unwrap()).into_iter()
+        let secrets = |path: &Path| serde_json::from_value::<PersistedAppSettings>(read_settings_document(path).unwrap()).unwrap()
+            .network_resources.into_iter()
             .map(|resource| (resource.host, resource.encrypted_password)).collect::<std::collections::BTreeMap<_, _>>();
         let mut second = Window::open(&path);
         second.settings.network_resources = vec![connection("a", "takie samo"), connection("b", "takie samo")];
@@ -26318,6 +26329,25 @@ mod tests {
             .map(|resource| (resource.host, resource.password)).collect();
         result.sort();
         assert_eq!(result, [("a", "nowe"), ("b", "takie samo"), ("c", "tajne")].map(|(host, password)| (host.to_owned(), password.to_owned())));
+
+        // A panel left on a server does not undo the place saved by the other window.
+        let server = second.settings.network_resources.iter().find(|resource| !resource.password.is_empty()).unwrap().clone();
+        second.settings.left_panel_location = Some(PanelLocation::Remote(RemoteLocation {
+            resource: server.clone(), original_resource: server, path: "/dane".into(), sftp_privilege_mode: SftpPrivilegeMode::Normal,
+        }));
+        second.save();
+        let written = fs::read(&path).unwrap();
+        let mut third = Window::open(&path);
+        for window in [&mut second, &mut third] {
+            window.save();
+            assert!(fs::read(&path).unwrap() == written, "nothing has changed");
+        }
+        let place = PanelLocation::Filesystem("C:\\Inny".into());
+        third.settings.left_panel_location = Some(place.clone());
+        third.save();
+        second.settings.view_options.show_size ^= true;
+        second.save();
+        assert_eq!(Window::open(&path).settings.left_panel_location, Some(place));
 
         // Without the recovery copy the settings themselves are still saved.
         let copy = settings_io::recovery_path(&path);
