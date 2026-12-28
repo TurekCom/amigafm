@@ -683,6 +683,7 @@ impl AppState {
             Some(&self.nvda),
             false,
             true,
+            None,
         )?;
         Some((name, password))
     }

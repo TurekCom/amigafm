@@ -7874,13 +7874,12 @@ impl AppState {
             if let Some(password) = self.remembered_sftp_root_password(resource) {
                 password
             } else {
-                self.notify("hasło roota sftp, pole edycji");
-                let password = show_input_dialog(
+                let password = show_password_dialog(
                     self.hwnd,
                     "Uprawnienia root SFTP",
                     "Hasło roota:",
-                    "",
                     Some(&self.nvda),
+                    None,
                 )?;
                 let trimmed = password.trim().to_string();
                 if trimmed.is_empty() {
@@ -7914,15 +7913,13 @@ impl AppState {
                 trimmed
             }
         } else {
-            self.notify("zapisane hasło roota jest nieaktualne, podaj nowe hasło");
             self.clear_sftp_root_password(resource);
-            self.notify("hasło roota sftp, pole edycji");
-            let password = show_input_dialog(
+            let password = show_password_dialog(
                 self.hwnd,
                 "Uprawnienia root SFTP",
                 "Hasło roota:",
-                "",
                 Some(&self.nvda),
+                Some("Zapisane hasło roota jest nieaktualne. Podaj nowe hasło."),
             )?;
             let trimmed = password.trim().to_string();
             if trimmed.is_empty() {
@@ -8009,13 +8006,12 @@ impl AppState {
                 if !accepted {
                     return None;
                 }
-                self.notify("hasło sudo sftp, pole edycji");
-                let password = show_input_dialog(
+                let password = show_password_dialog(
                     self.hwnd,
                     "Uprawnienia sudo SFTP",
                     "Hasło sudo:",
-                    "",
                     Some(&self.nvda),
+                    None,
                 )?;
                 let trimmed = password.trim().to_string();
                 if trimmed.is_empty() {
@@ -8049,15 +8045,13 @@ impl AppState {
                 trimmed
             }
         } else {
-            self.notify("zapisane hasło sudo jest nieaktualne, podaj nowe hasło");
             self.clear_sftp_sudo_password(resource);
-            self.notify("hasło sudo sftp, pole edycji");
-            let password = show_input_dialog(
+            let password = show_password_dialog(
                 self.hwnd,
                 "Uprawnienia sudo SFTP",
                 "Hasło sudo:",
-                "",
                 Some(&self.nvda),
+                Some("Zapisane hasło sudo jest nieaktualne. Podaj nowe hasło."),
             )?;
             let trimmed = password.trim().to_string();
             if trimmed.is_empty() {
@@ -14235,7 +14229,29 @@ unsafe fn show_input_dialog_with_labels(
     initial: &str,
     nvda: Option<&NvdaController>,
 ) -> Option<String> {
-    run_input_dialog(owner, labels, initial, nvda, false, false)
+    run_input_dialog(owner, labels, initial, nvda, false, false, None)
+}
+
+// Ask again and say why the previous entry was not accepted.
+unsafe fn show_input_dialog_again(
+    owner: HWND,
+    labels: InputDialogLabels<'_>,
+    initial: &str,
+    nvda: Option<&NvdaController>,
+    reason: Option<&str>,
+) -> Option<String> {
+    run_input_dialog(owner, labels, initial, nvda, false, false, reason)
+}
+
+unsafe fn show_password_dialog(
+    owner: HWND,
+    title: &str,
+    field: &str,
+    nvda: Option<&NvdaController>,
+    reason: Option<&str>,
+) -> Option<String> {
+    let labels = InputDialogLabels { title, field, instructions: None, accept: "OK", cancel: "Anuluj" };
+    run_input_dialog(owner, labels, "", nvda, false, true, reason)
 }
 
 unsafe fn show_rename_dialog(
@@ -14243,7 +14259,7 @@ unsafe fn show_rename_dialog(
     name: &str,
     nvda: Option<&NvdaController>,
 ) -> Option<String> {
-    run_input_dialog(owner, RENAME_DIALOG, name, nvda, true, false)
+    run_input_dialog(owner, RENAME_DIALOG, name, nvda, true, false, None)
 }
 
 unsafe fn run_input_dialog(
@@ -14253,11 +14269,13 @@ unsafe fn run_input_dialog(
     nvda: Option<&NvdaController>,
     preserve_name: bool,
     password: bool,
+    reason: Option<&str>,
 ) -> Option<String> {
-    let prompt_lines = match labels.instructions {
+    let mut prompt_lines = match labels.instructions {
         Some(text) => dialog_lines(text),
         None => vec![format!("Uzupełnij pole {}.", labels.field.trim().trim_end_matches(':'))],
     };
+    prompt_lines.splice(..0, reason.map(str::to_owned));
     let mut state = Box::new(InputDialogState {
         owner,
         password,
@@ -14279,7 +14297,7 @@ unsafe fn run_input_dialog(
     let ptr = &mut *state as *mut InputDialogState;
     EnableWindow(owner, 0);
     // The edit itself exposes the full value on focus. Do not speak over it.
-    if let Some(nvda) = nvda.filter(|_| !preserve_name) {
+    if let Some(nvda) = nvda.filter(|_| !preserve_name && reason.is_none()) {
         let guidance = labels.instructions.unwrap_or(labels.field);
         nvda.speak_non_interrupting(&format!("{}, {guidance}", labels.title));
     }
@@ -14305,6 +14323,10 @@ unsafe fn run_input_dialog(
     }
 
     SetFocus(state.edit_hwnd);
+    // NVDA drops pending speech when a window opens.
+    if let (Some(nvda), Some(reason)) = (nvda, reason) {
+        nvda.speak_non_interrupting(reason);
+    }
     let mut message: MSG = std::mem::zeroed();
     while !state.done && GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
         if message.message == WM_KEYDOWN {
