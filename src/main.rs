@@ -8704,9 +8704,13 @@ impl AppState {
                 self.notify("Kopia robocza dokumentu WebDAV jest niedostępna");
                 return None;
             }
-            return Some(launch(copy));
+            let copy = copy.to_path_buf();
+            return self.settle_webdav_copy(&key, &display_name(&path)).then(|| launch(&copy));
         }
 
+        // An existing copy is only read here. The comparison with the server comes later.
+        let saved = remote_edit::is_saved(&key);
+        let name = display_name(&path);
         let result = Arc::new(Mutex::new(None));
         let worker_result = result.clone();
         let worker_key = key.clone();
@@ -8717,6 +8721,7 @@ impl AppState {
             Some(&self.nvda),
             ProgressDialogOptions {
                 auto_close_on_success: true,
+                defer_open: saved,
                 ..ProgressDialogOptions::default()
             },
             move |hwnd, sender, cancel, conflict| {
@@ -8731,7 +8736,8 @@ impl AppState {
                         Ok(edit) => {
                             *worker_result.lock().expect("working copy result") = Some(edit);
                             progress.finish(
-                                "Kopia robocza jest gotowa.", "kopia robocza jest gotowa".to_owned(),
+                                "Kopia robocza jest gotowa.",
+                                if saved { String::new() } else { "kopia robocza jest gotowa".to_owned() },
                                 WorkerOutcome::Success,
                             );
                         }
@@ -8749,17 +8755,16 @@ impl AppState {
                     self.report_error("Nie można otworzyć kopii roboczej");
                     return None;
                 };
-                if let Err(error) = launch(&edit.document) {
-                    return Some(Err(error));
-                }
-                let document = edit.document.clone();
-                if let Err(error) = self.remote_edits.start(key, edit, self.hwnd as usize, WM_REMOTE_EDIT_EVENT) {
-                    self.report_error(format!(
+                let (document, fresh) = (edit.document.clone(), edit.fresh);
+                match self.remote_edits.start(key.clone(), edit, self.hwnd as usize, WM_REMOTE_EDIT_EVENT) {
+                    Ok(()) if fresh || self.settle_webdav_copy(&key, &name) => {}
+                    Ok(()) => return None,
+                    Err(error) => self.report_error(format!(
                         "Zmiany pozostaną w kopii roboczej {}. {error}",
                         document.display()
-                    ));
+                    )),
                 }
-                return Some(Ok(()));
+                return Some(launch(&document));
             }
             Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
             Ok(WorkerOutcome::Error(message)) => self.set_status(message),

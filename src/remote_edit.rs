@@ -98,6 +98,10 @@ fn workspaces() -> PathBuf {
     base.join("AmigaFmNative").join("WebDAV")
 }
 
+pub(super) fn is_saved(key: &str) -> bool {
+    workspaces().join(key).join(STATE).is_file()
+}
+
 struct WorkingCopy {
     label: String,
     document: PathBuf,
@@ -137,7 +141,8 @@ fn copies(directory: &Path, profiles: &[&NetworkResource]) -> io::Result<Vec<Wor
             let origin = journal
                 .conflict
                 .then(|| {
-                    let expected = root.file_name()?.to_str()?;
+                    // A copy set aside after a conflict has a number after the key.
+                    let expected = root.file_name()?.to_str()?.split('-').next()?;
                     let resource = profiles.iter().copied().find(|resource| {
                         supports(resource, &original)
                             && key(resource, &original).is_ok_and(|value| value == expected)
@@ -163,7 +168,85 @@ fn copies(directory: &Path, profiles: &[&NetworkResource]) -> io::Result<Vec<Wor
     Ok(copies)
 }
 
+enum CopyChoice {
+    Local,
+    Server,
+    Cancel,
+}
+
 impl crate::AppState {
+    /// Compares an existing working copy with the server before it is opened.
+    pub(super) unsafe fn settle_webdav_copy(&mut self, key: &str, name: &str) -> bool {
+        let mut take_server = false;
+        loop {
+            let Some(answer) = self.remote_edits.ask(key, take_server) else {
+                self.report_error(format!("Nie można sprawdzić kopii roboczej pliku {name}"));
+                return false;
+            };
+            let result = crate::run_read_only_worker(
+                self.hwnd,
+                "Sprawdzanie dokumentu na serwerze",
+                vec![format!("Porównywanie pliku {name} z wersją na serwerze.")],
+                &self.nvda,
+                move |_| {
+                    answer
+                        .recv()
+                        .unwrap_or_else(|_| Err(io::Error::other("Nie udało się dokończyć sprawdzania")))
+                },
+            );
+            let freshness = match result {
+                Ok(Some(Ok(freshness))) => freshness,
+                Ok(None) => return false,
+                Ok(Some(Err(error))) | Err(error) => {
+                    self.report_error(format!("Nie można sprawdzić pliku {name}. {error}"));
+                    return false;
+                }
+            };
+            match freshness {
+                Freshness::Current => return true,
+                Freshness::Updated => {
+                    self.notify_non_interrupting(format!("Pobrano aktualną wersję z serwera: {name}"));
+                    return true;
+                }
+                other => match self.ask_about_webdav_copy(&other, name) {
+                    CopyChoice::Local => return true,
+                    CopyChoice::Server => take_server = true,
+                    CopyChoice::Cancel => {
+                        self.notify("anulowano");
+                        return false;
+                    }
+                },
+            }
+        }
+    }
+
+    unsafe fn ask_about_webdav_copy(&self, freshness: &Freshness, name: &str) -> CopyChoice {
+        use crate::{DialogButton, ID_DIALOG_CANCEL, ID_DIALOG_NO, ID_DIALOG_YES};
+        let (lines, server) = question(freshness, name);
+        let mut buttons = vec![DialogButton {
+            id: ID_DIALOG_YES,
+            label: "Otwórz &kopię lokalną",
+            is_default: true,
+        }];
+        if server {
+            buttons.push(DialogButton {
+                id: ID_DIALOG_NO,
+                label: "Otwórz wersję z &serwera",
+                is_default: false,
+            });
+        }
+        buttons.push(DialogButton {
+            id: ID_DIALOG_CANCEL,
+            label: "&Anuluj",
+            is_default: false,
+        });
+        match crate::show_choice_prompt(self.hwnd, "Dokument WebDAV", lines, buttons, Some(&self.nvda)) {
+            ID_DIALOG_YES => CopyChoice::Local,
+            ID_DIALOG_NO => CopyChoice::Server,
+            _ => CopyChoice::Cancel,
+        }
+    }
+
     pub(super) unsafe fn show_webdav_copies(&mut self, panel: usize) {
         use crate::command_picker::{Entry, Mode, Target};
         let profiles = self
@@ -478,7 +561,61 @@ pub(super) struct Edit {
     pub(super) document: PathBuf,
     journal: Journal,
     clean_stamp: Option<LocalPathState>,
+    /// Downloaded just now, so there is nothing to compare with the server.
+    pub(super) fresh: bool,
+    /// The server version waiting in the staging file for the user's choice.
+    fetched: Option<Revision>,
     _lock: File,
+}
+
+pub(super) enum Freshness {
+    /// The local copy is based on the version on the server.
+    Current,
+    /// The server version has replaced the local copy.
+    Updated,
+    /// Both sides have changed.
+    Conflict,
+    /// The server has another version, but a program holds the local copy.
+    InUse,
+    Server(io::Error),
+}
+
+fn question(freshness: &Freshness, name: &str) -> (Vec<String>, bool) {
+    match freshness {
+        Freshness::Server(error) if error.kind() == io::ErrorKind::NotFound => (
+            vec![
+                format!("Na serwerze nie ma już pliku {name}."),
+                "Kopia lokalna jest nadal na tym komputerze.".to_owned(),
+            ],
+            false,
+        ),
+        Freshness::Server(error) => (
+            vec![
+                format!("Nie można sprawdzić pliku {name} na serwerze. {}", crate::error_text::for_display(error.to_string())),
+                "Możesz otworzyć kopię lokalną z tego komputera. Plik na serwerze może być nowszy.".to_owned(),
+            ],
+            false,
+        ),
+        Freshness::InUse => (
+            vec![
+                format!("Na serwerze jest inna wersja pliku {name}, ale kopia lokalna jest teraz używana przez inny program."),
+                "Aby pobrać wersję z serwera, zamknij dokument w tym programie i otwórz plik ponownie.".to_owned(),
+            ],
+            false,
+        ),
+        _ => (
+            vec![
+                format!("Plik {name} zmienił się na serwerze, a kopia lokalna ma zmiany, których tam nie ma."),
+                format!("Kopia lokalna: jej zmiany nie zastąpią pliku na serwerze. Możesz ją wysłać pod inną nazwą. W menu Plik wybierz „{COPIES_LABEL}”, a potem „Zapisz obie kopie”."),
+                format!("Wersja z serwera: kopia lokalna zostanie zachowana na liście „{COPIES_LABEL}”."),
+            ],
+            true,
+        ),
+    }
+}
+
+fn in_use(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
 pub(super) fn prepare(
@@ -548,6 +685,7 @@ impl Edit {
                 }
             })?;
         let mut clean_stamp = None;
+        let mut fresh = false;
         let journal = match fs::read(root.join(STATE)) {
             Ok(data) => serde_json::from_slice::<Journal>(&data).map_err(|_| {
                 io::Error::other(format!(
@@ -590,6 +728,7 @@ impl Edit {
                 save_journal(&root, &journal)?;
                 crate::transfer_io::rename_new(&staging, &document)?;
                 clean_stamp = LocalPathState::regular_file(&document)?;
+                fresh = true;
                 journal
             }
             Err(_) => {
@@ -622,8 +761,121 @@ impl Edit {
             document,
             journal,
             clean_stamp,
+            fresh,
+            fetched: None,
             _lock: lock,
         })
+    }
+
+    fn check(&mut self) -> io::Result<Freshness> {
+        let response = match self.endpoint.download() {
+            Ok(response) => response,
+            Err(error) => return Ok(Freshness::Server(error)),
+        };
+        let tag = response_tag(&response);
+        if !self.journal.conflict && tag.is_some() && tag == self.journal.original.tag {
+            return Ok(Freshness::Current);
+        }
+        let stage = self.root.join(DOWNLOAD);
+        let file = File::create(&stage)?;
+        let digest = match fingerprint(response, &file) {
+            Ok(downloaded) => downloaded.digest,
+            Err(error) => {
+                drop(file);
+                let _ = fs::remove_file(stage);
+                return Ok(Freshness::Server(error));
+            }
+        };
+        file.sync_all()?;
+        drop(file);
+        let remote = Revision { tag, digest };
+        let local = fingerprint(File::open(&self.document)?, io::sink())?;
+        let saved = self.journal.pending.as_ref().is_some_and(|pending| pending.digest == remote.digest);
+        // Our own save can have arrived without a confirmation.
+        let current = saved
+            || local.digest == remote.digest
+            || !self.journal.conflict && remote.digest == self.journal.original.digest;
+        if current {
+            let _ = fs::remove_file(stage);
+            if saved || local.digest == remote.digest {
+                self.confirm(remote)?;
+            } else {
+                self.journal.original = remote;
+                save_journal(&self.root, &self.journal)?;
+            }
+            return Ok(Freshness::Current);
+        }
+        if !self.journal.conflict
+            && self.journal.pending.is_none()
+            && local.digest == self.journal.original.digest
+        {
+            return self.take_server_version(remote);
+        }
+        self.conflict()?;
+        self.fetched = Some(remote);
+        Ok(Freshness::Conflict)
+    }
+
+    fn take_server_version(&mut self, remote: Revision) -> io::Result<Freshness> {
+        // Editors cannot write while this is open, so no save can be lost in the swap.
+        let mut held = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(&self.document)?;
+        let local = fingerprint(&mut held, io::sink())?;
+        if self.journal.conflict
+            || self.journal.pending.is_some()
+            || local.digest != self.journal.original.digest
+        {
+            use std::io::Seek;
+            held.rewind()?;
+            self.set_aside(held, &local)?;
+        } else {
+            drop(held);
+        }
+        fs::rename(self.root.join(DOWNLOAD), &self.document)?;
+        // After a crash here the next check finds the same content on both sides.
+        self.confirm(remote)?;
+        Ok(Freshness::Updated)
+    }
+
+    /// Saves the local document as a separate entry on the list of working copies.
+    fn set_aside(&self, document: File, expected: &Pending) -> io::Result<()> {
+        let key = self.root.file_name().unwrap_or_default().to_string_lossy();
+        let mut number = 1;
+        let root = loop {
+            let root = self.root.with_file_name(format!("{key}-{number}"));
+            match fs::create_dir(&root) {
+                Ok(()) => break root,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
+                Err(error) => return Err(error),
+            }
+        };
+        let result = (|| {
+            let folder = root.join("Dokument");
+            fs::create_dir(&folder)?;
+            let output = File::create_new(folder.join(&self.journal.source.file_name))?;
+            if fingerprint(document, &output)?.digest != expected.digest {
+                return Err(io::Error::other("Nie można zachować kopii lokalnej"));
+            }
+            output.sync_all()?;
+            save_journal(
+                &root,
+                &Journal {
+                    source: self.journal.source.clone(),
+                    original: Revision {
+                        tag: self.journal.original.tag.clone(),
+                        digest: self.journal.original.digest.clone(),
+                    },
+                    pending: None,
+                    conflict: true,
+                },
+            )
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(root);
+        }
+        result
     }
 
     fn stage_save(&mut self, stable: &LocalPathState) -> io::Result<bool> {
@@ -738,7 +990,12 @@ enum SyncState {
     Conflict,
 }
 
-fn watch(mut edit: Edit, stop: Receiver<()>, sync_gate: &RwLock<()>, report: impl Fn(String)) {
+struct Request {
+    take_server: bool,
+    answer: Sender<io::Result<Freshness>>,
+}
+
+fn watch(mut edit: Edit, requests: Receiver<Request>, sync_gate: &RwLock<()>, report: impl Fn(String)) {
     let location = edit.document.display().to_string();
     let name = crate::display_name(&edit.document);
     let preserve = |message: &str| report(format!("{message} Kopia robocza: {location}"));
@@ -747,20 +1004,57 @@ fn watch(mut edit: Edit, stop: Receiver<()>, sync_gate: &RwLock<()>, report: imp
     let mut retry_at = Instant::now();
     let mut reconcile = edit.journal.pending.is_some();
     let mut waiting = false;
-    if edit.journal.conflict {
-        preserve("Plik na serwerze zmienił się lub został usunięty.");
-    } else if edit.journal.original.tag.is_none() {
-        preserve("Serwer nie podał silnego znacznika wersji. Zapis zostanie w kopii roboczej.");
+    let mut queued = None;
+    const NO_TAG: &str = "Serwer nie podał silnego znacznika wersji. Zapis zostanie w kopii roboczej.";
+    if !edit.journal.conflict && edit.journal.original.tag.is_none() {
+        preserve(NO_TAG);
     }
-    while stop.recv_timeout(POLL) == Err(RecvTimeoutError::Timeout) {
-        if edit.journal.conflict || edit.journal.original.tag.is_none() || Instant::now() < retry_at
+    loop {
+        let request: Option<Request> = match queued.take() {
+            Some(request) => Some(request),
+            None => match requests.recv_timeout(POLL) {
+                Ok(request) => Some(request),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+        };
+        if request.is_none()
+            && (edit.journal.conflict || edit.journal.original.tag.is_none() || Instant::now() < retry_at)
         {
             continue;
         }
         let _sync = sync_gate.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         // An update can stop this worker while it waits for the exclusive lock.
-        if stop.try_recv() != Err(TryRecvError::Empty) {
-            break;
+        match requests.try_recv() {
+            Ok(request) => queued = Some(request),
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => break,
+        }
+        if let Some(request) = request {
+            let had_tag = edit.journal.original.tag.is_some();
+            let result = match edit.fetched.take() {
+                Some(remote) if request.take_server => edit.take_server_version(remote),
+                _ => edit.check(),
+            };
+            if had_tag && edit.journal.original.tag.is_none() {
+                preserve(NO_TAG);
+            }
+            if matches!(result, Ok(Freshness::Server(_))) {
+                if edit.journal.conflict {
+                    preserve("Plik na serwerze zmienił się lub został usunięty. Zmiany nie są wysyłane.");
+                }
+            } else {
+                retry_at = Instant::now();
+                waiting = false;
+            }
+            stable = None;
+            processed = None;
+            reconcile = edit.journal.pending.is_some();
+            let _ = request.answer.send(match result {
+                Err(error) if in_use(&error) => Ok(Freshness::InUse),
+                result => result,
+            });
+            continue;
         }
         let result = (|| {
             if edit.journal.pending.is_none() {
@@ -819,9 +1113,15 @@ fn watch(mut edit: Edit, stop: Receiver<()>, sync_gate: &RwLock<()>, report: imp
     }
 }
 
+struct Session {
+    document: PathBuf,
+    requests: Sender<Request>,
+    watcher: std::thread::JoinHandle<()>,
+}
+
 #[derive(Default)]
 pub(super) struct Sessions {
-    active: HashMap<String, (PathBuf, Sender<()>)>,
+    active: HashMap<String, Session>,
     sync_gate: Arc<RwLock<()>>,
     messages: Option<Receiver<String>>,
     sender: Option<Sender<String>>,
@@ -829,7 +1129,18 @@ pub(super) struct Sessions {
 
 impl Sessions {
     pub(super) fn local_copy(&self, key: &str) -> Option<&Path> {
-        self.active.get(key).map(|(path, _)| path.as_path())
+        self.active
+            .get(key)
+            .filter(|session| !session.watcher.is_finished())
+            .map(|session| session.document.as_path())
+    }
+
+    /// Asks the watcher, which owns the copy, to compare it with the server or to replace it.
+    fn ask(&self, key: &str, take_server: bool) -> Option<Receiver<io::Result<Freshness>>> {
+        let (answer, receiver) = mpsc::channel();
+        let request = Request { take_server, answer };
+        self.active.get(key)?.requests.send(request).ok()?;
+        Some(receiver)
     }
 
     pub(super) fn has_open_copies(&self) -> bool {
@@ -859,10 +1170,10 @@ impl Sessions {
                 sender
             })
             .clone();
-        let (stop, receiver) = mpsc::channel();
+        let (requests, receiver) = mpsc::channel();
         let path = edit.document.clone();
         let sync_gate = self.sync_gate();
-        std::thread::Builder::new()
+        let watcher = std::thread::Builder::new()
             .name("webdav-edit".to_owned())
             .spawn(move || {
                 watch(edit, receiver, &sync_gate, |message| {
@@ -875,7 +1186,7 @@ impl Sessions {
                     }
                 });
             })?;
-        self.active.insert(key, (path, stop));
+        self.active.insert(key, Session { document: path, requests, watcher });
         Ok(())
     }
 
@@ -894,7 +1205,7 @@ mod tests {
     use std::net::TcpListener;
     use std::thread::{self, JoinHandle};
 
-    struct Request {
+    struct Expected {
         method: &'static str,
         tag: Option<&'static str>,
         body: &'static [u8],
@@ -903,8 +1214,8 @@ mod tests {
         response: &'static [u8],
     }
 
-    fn get(tag: Option<&'static str>, response: &'static [u8]) -> Request {
-        Request {
+    fn get(tag: Option<&'static str>, response: &'static [u8]) -> Expected {
+        Expected {
             method: "GET",
             tag: None,
             body: b"",
@@ -919,8 +1230,8 @@ mod tests {
         body: &'static [u8],
         status: Option<&'static str>,
         response_tag: Option<&'static str>,
-    ) -> Request {
-        Request {
+    ) -> Expected {
+        Expected {
             method: "PUT",
             tag: Some(tag),
             body,
@@ -930,7 +1241,7 @@ mod tests {
         }
     }
 
-    fn server(script: Vec<Request>) -> (NetworkResource, JoinHandle<()>) {
+    fn server(script: Vec<Expected>) -> (NetworkResource, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -1141,7 +1452,7 @@ mod tests {
             output.recv_timeout(Duration::from_secs(6)).unwrap(),
             "Zapisano na serwerze: Żółć 50%.txt"
         );
-        stop.send(()).unwrap();
+        drop(stop);
         watcher.join().unwrap();
         server.join().unwrap();
         let journal: Journal =
@@ -1199,6 +1510,120 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    fn reopen(resource: &NetworkResource, root: &Path) -> (Edit, Freshness) {
+        let mut edit = edit(resource, root);
+        assert!(!edit.fresh);
+        let freshness = edit.check().unwrap();
+        (edit, freshness)
+    }
+
+    #[test]
+    fn reopening_a_clean_copy_downloads_only_a_changed_server_version() {
+        let (resource, server) = server(vec![
+            get(Some("\"1\""), b"original"),
+            get(Some("\"1\""), b"original"),
+            get(Some("\"2\""), b"newer"),
+            get(Some("\"3\""), b"newest"),
+        ]);
+        let root = fixture_dir("refresh");
+        assert!(edit(&resource, &root).fresh);
+        assert!(matches!(reopen(&resource, &root).1, Freshness::Current));
+        let (mut work, freshness) = reopen(&resource, &root);
+        assert!(matches!(freshness, Freshness::Updated));
+        assert_eq!(fs::read(&work.document).unwrap(), b"newer");
+        // An editor that holds the document keeps it, and nothing is lost.
+        let editor = OpenOptions::new().write(true).share_mode(FILE_SHARE_READ).open(&work.document).unwrap();
+        assert!(work.check().is_err_and(|error| in_use(&error)));
+        drop(editor);
+        assert_eq!(fs::read(&work.document).unwrap(), b"newer");
+        server.join().unwrap();
+        // The server is gone now.
+        let Freshness::Server(error) = work.check().unwrap() else { panic!("expected a connection error") };
+        let (lines, _) = question(&Freshness::Server(error), "Żółć 50%.txt");
+        assert!(lines[0].starts_with("Nie można sprawdzić pliku Żółć 50%.txt na serwerze. "), "{}", lines[0]);
+        assert_eq!(fs::read(&work.document).unwrap(), b"newer");
+        drop(work);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_conflict_keeps_both_versions_and_can_continue_from_the_server_one() {
+        let (resource, server) = server(vec![
+            get(Some("\"1\""), b"original"),
+            get(Some("\"2\""), b"theirs"),
+            get(Some("\"2\""), b"theirs"),
+            put("\"2\"", b"merged", Some("204 No Content"), Some("\"3\"")),
+        ]);
+        let base = fixture_dir("both-changed");
+        let root = base.join(key(&resource, Path::new("/Żółć 50%.txt")).unwrap());
+        let document = edit(&resource, &root).document.clone();
+        fs::write(&document, b"mine").unwrap();
+        let (work, freshness) = reopen(&resource, &root);
+        assert!(matches!(freshness, Freshness::Conflict));
+        assert!(question(&freshness, "plik").1);
+        assert_eq!(fs::read(&document).unwrap(), b"mine");
+        drop(work);
+
+        let (mut work, _) = reopen(&resource, &root);
+        let remote = work.fetched.take().unwrap();
+        assert!(matches!(work.take_server_version(remote).unwrap(), Freshness::Updated));
+        assert_eq!(fs::read(&document).unwrap(), b"theirs");
+        let listed = copies(&base, &[&resource]).unwrap();
+        assert_eq!(listed.len(), 2);
+        let kept = listed.iter().find(|copy| copy.document != document).unwrap();
+        assert_eq!(fs::read(&kept.document).unwrap(), b"mine");
+        assert!(kept.label.contains("Konflikt wersji") && kept.origin.is_some());
+
+        stage(&mut work, b"merged");
+        assert!(work.send_pending(false).unwrap() == SyncState::Saved);
+        drop(work);
+        server.join().unwrap();
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn unsent_changes_stay_when_only_they_are_new_or_the_server_already_has_them() {
+        let (resource, server) = server(vec![
+            get(Some("\"1\""), b"original"),
+            get(Some("\"1b\""), b"original"),
+            get(Some("\"2\""), b"mine"),
+        ]);
+        let root = fixture_dir("unsent");
+        let document = edit(&resource, &root).document.clone();
+        fs::write(&document, b"mine").unwrap();
+        let (mut work, freshness) = reopen(&resource, &root);
+        assert!(matches!(freshness, Freshness::Current));
+        assert_eq!(work.journal.original.tag.as_deref(), Some("\"1b\""));
+        // The upload arrived, but its confirmation did not.
+        stage(&mut work, b"mine");
+        assert!(matches!(work.check().unwrap(), Freshness::Current));
+        assert!(work.journal.pending.is_none() && !work.journal.conflict);
+        assert_eq!(fs::read(&document).unwrap(), b"mine");
+        drop(work);
+        server.join().unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_open_session_answers_questions_about_its_copy() {
+        let (resource, server) = server(vec![
+            get(Some("\"1\""), b"original"),
+            get(Some("\"2\""), b"newer"),
+        ]);
+        let root = fixture_dir("session");
+        let mut sessions = Sessions::default();
+        sessions.start("k".to_owned(), edit(&resource, &root), 0, 0).unwrap();
+        let document = sessions.local_copy("k").unwrap().to_owned();
+        let answer = sessions.ask("k", false).unwrap().recv_timeout(Duration::from_secs(6)).unwrap();
+        assert!(matches!(answer, Ok(Freshness::Updated)));
+        assert_eq!(fs::read(&document).unwrap(), b"newer");
+        assert!(sessions.ask("other", false).is_none());
+        let watcher = sessions.active.remove("k").unwrap().watcher;
+        watcher.join().unwrap();
+        server.join().unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn weak_tag_opens_a_working_copy_without_upload() {
         let (resource, server) = server(vec![get(Some("W/\"1\""), b"original")]);
@@ -1221,7 +1646,7 @@ mod tests {
         );
         fs::write(&document, b"local only").unwrap();
         assert!(output.recv_timeout(POLL * 2).is_err());
-        stop.send(()).unwrap();
+        drop(stop);
         watcher.join().unwrap();
         server.join().unwrap();
         assert_eq!(fs::read(&document).unwrap(), b"local only");
