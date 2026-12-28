@@ -203,6 +203,7 @@ pub(super) struct Snapshot {
     pub can_seek: bool,
     pub rate: Option<u16>,
     pub control_feedback: Option<ControlFeedback>,
+    failure: Option<String>,
 }
 
 impl Snapshot {
@@ -216,6 +217,18 @@ impl Snapshot {
             can_seek: false,
             rate: None,
             control_feedback: None,
+            failure: None,
+        }
+    }
+
+    pub fn failed(reason: &str) -> Self {
+        Self { failure: Some(error_text::for_display(reason)), ..Self::new(PlaybackStatus::Failed) }
+    }
+
+    fn status_text(&self) -> String {
+        match &self.failure {
+            Some(reason) => format!("{}. {reason}", self.status.label()),
+            None => self.status.label().to_owned(),
         }
     }
 
@@ -253,7 +266,7 @@ impl Snapshot {
     }
 
     fn text(&self) -> String {
-        let mut parts = vec![self.status.label().to_owned()];
+        let mut parts = vec![self.status_text()];
         parts.extend(self.time_label());
         parts.extend(self.bitrate.map(|n| format!("{n} kb/s")));
         parts.extend(self.rate.map(rate_label));
@@ -264,7 +277,7 @@ impl Snapshot {
         let mut parts = Vec::new();
         parts.extend(self.bitrate.filter(|n| *n > 0).map(|n| format!("{n} kbps")));
         parts.extend(self.time_label());
-        parts.push(self.status.label().to_owned());
+        parts.push(self.status_text());
         parts.extend(self.rate.map(rate_label));
         parts.join(", ")
     }
@@ -1826,7 +1839,7 @@ unsafe fn update_audio(view: &mut View<'_>) {
         SetFocus(next);
     }
     if announce && (view.announce_audio || state.status == PlaybackStatus::Failed) {
-        view.nvda.speak(state.status.label());
+        view.nvda.speak(&state.status_text());
     }
 }
 
@@ -1964,6 +1977,43 @@ mod tests {
         assert_eq!(state.time_report(Transport::TimeRemaining, false).as_deref(), Some("1:30"));
         assert_eq!(state.time_report(Transport::TimeTotal, false).as_deref(), Some("2:30"));
         assert!(!state.text().contains("kb/s"));
+    }
+
+    #[test]
+    fn failed_playback_gives_a_short_reason_in_f3_and_without_a_window_in_the_list() {
+        let bass = format!("BASS nie otworzył pliku: {}", bass_error_message(41));
+        let reason = playback_failure(Some(&bass), "nie udało się uruchomić ffplay");
+        assert_eq!(reason, "Podgląd nie obsługuje formatu tego pliku.");
+        assert_eq!(playback_failure(None, "Brak ffplay."), "Brak ffplay.");
+        let state = Snapshot::failed(&reason);
+        assert_eq!(state.bar_text(), "Nie udało się odtworzyć pliku. Podgląd nie obsługuje formatu tego pliku.");
+        assert_eq!(state.text(), state.bar_text());
+
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.media_preview = Some(MediaPreviewController::start(null_mut()));
+        let preview = app.media_preview.as_mut().unwrap();
+        preview.enabled = true;
+        preview.follow_selection = true;
+        preview.current_id = Some(77);
+        preview.event_sender.send(MediaPreviewEvent::Error { id: 77, message: reason }).unwrap();
+        // An error window would block this call.
+        app.process_media_preview_messages();
+        assert_eq!(app.status_line, "Nie można odtworzyć. Podgląd nie obsługuje formatu tego pliku.");
+        assert!(app.media_preview.as_ref().unwrap().enabled);
+    }
+
+    #[test]
+    fn a_finished_background_track_no_longer_counts_as_playing() {
+        let mut preview = MediaPreviewController::start(null_mut());
+        for follows in [false, true] {
+            preview.enabled = true;
+            preview.follow_selection = follows;
+            preview.current_id = Some(5);
+            preview.mark_finished(4);
+            assert!(preview.enabled);
+            preview.mark_finished(5);
+            assert_eq!(preview.enabled, follows);
+        }
     }
 
     #[test]
