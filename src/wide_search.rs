@@ -326,7 +326,7 @@ pub(super) fn recheck_results(rows: &mut Vec<PanelEntry>, query: &Pattern, show_
                 *row = PanelEntry::with_metadata(path.clone(), metadata);
                 true
             }
-            Err(error) => error.kind() != io::ErrorKind::NotFound,
+            Err(error) => !path_is_gone(&error),
         }
     });
 }

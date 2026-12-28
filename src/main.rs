@@ -5890,8 +5890,12 @@ impl AppState {
                 }
             }
             // The shortcut itself also keeps the arguments, the working folder and the administrator flag.
-            match admin_launch::open(self.hwnd, &path) {
-                Ok(()) => {
+            let opened = admin_launch::open_shortcut(&path, target.as_deref(),
+                |shortcut| admin_launch::open(self.hwnd, shortcut),
+                |target| choose_system_application(&target.display().to_string()));
+            match opened {
+                Ok(admin_launch::Opened::Chooser) => {}
+                Ok(admin_launch::Opened::Shortcut) => {
                     let target = target.unwrap_or(path);
                     if target.is_file() {
                         self.record_local_file_open(&target);
@@ -16911,7 +16915,14 @@ fn resolve_windows_shortcut(path: &Path) -> io::Result<PathBuf> {
 
 // Other errors, such as no access, do not prove that the target is gone.
 fn shortcut_target_missing(target: &Path) -> bool {
-    target.is_absolute() && target.symlink_metadata().is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    target.is_absolute() && !is_network_path(target) && target.ancestors().last().is_some_and(Path::is_dir)
+        && target.symlink_metadata().is_err_and(|error| path_is_gone(&error))
+}
+
+// `ErrorKind::NotFound` also covers a server that does not answer and a disconnected drive.
+fn path_is_gone(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    error.raw_os_error().is_some_and(|code| [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND].contains(&(code as u32)))
 }
 
 fn local_path_is_directory(path: &Path) -> bool {
@@ -25507,17 +25518,9 @@ mod tests {
         assert_eq!(Window::open(&path).settings.favorites.files, [PathBuf::from("C:\\Plik.txt")]);
     }
 
-    fn private_window_station() -> bool {
-        use windows_sys::Win32::System::StationsAndDesktops::{GetProcessWindowStation, GetUserObjectInformationW, UOI_NAME};
-        let mut name = [0u16; 64];
-        unsafe {
-            GetUserObjectInformationW(GetProcessWindowStation() as _, UOI_NAME, name.as_mut_ptr().cast(), 126, null_mut());
-        }
-        !String::from_utf16_lossy(&name).starts_with("WinSta0")
-    }
-
+    // Nothing here may start through the shell: its windows open on the user's desktop.
     #[test]
-    fn shortcut_keeps_its_arguments_and_folder_and_a_broken_one_is_recognized() {
+    fn shortcut_targets_are_found_and_a_broken_one_is_recognized() {
         use windows::Win32::UI::Shell::{IShellLinkW, ShellLink as NewLink};
         use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER as INPROC, CoCreateInstance as create, IPersistFile};
         use windows::core::{HSTRING, Interface};
@@ -25525,40 +25528,42 @@ mod tests {
         let root = directory.path().canonicalize().unwrap();
         let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
         let _com = unsafe { ComApartment::new().unwrap() };
-        let shortcut = |name: &str, target: &Path, arguments: &str| unsafe {
+        let shortcut = |name: &str, target: &Path| unsafe {
             let link: IShellLinkW = create(&NewLink, None, INPROC).unwrap();
             link.SetPath(&HSTRING::from(target)).unwrap();
-            link.SetArguments(&HSTRING::from(arguments)).unwrap();
-            link.SetWorkingDirectory(&HSTRING::from(root.as_path())).unwrap();
-            link.SetShowCmd(windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE).unwrap();
             let path = root.join(name);
             link.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(path.as_path()), true).unwrap();
             path
         };
-        let shell = PathBuf::from(std::env::var_os("ComSpec").unwrap());
-        let program = shortcut("program.lnk", &shell, "/c echo argument>wynik.txt");
-        assert_eq!(resolve_windows_shortcut(&program).unwrap().file_name().unwrap().to_ascii_lowercase(), "cmd.exe");
-        // A console program cannot start on the private window station of some test runs.
-        if private_window_station() {
-            eprintln!("The shortcut was not started: no interactive window station.");
-        } else {
-            admin_launch::open(null_mut(), &program).unwrap();
-            let result = root.join("wynik.txt");
-            let started = Instant::now();
-            while !fs::read_to_string(&result).is_ok_and(|text| text.contains("argument")) {
-                assert!(started.elapsed() < Duration::from_secs(20), "the shortcut did not run");
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
+        let own = std::env::current_exe().unwrap();
+        let program = shortcut("program.lnk", &own);
+        assert_eq!(resolve_windows_shortcut(&program).unwrap().file_name(), own.file_name());
 
         let folder = root.join("Folder");
         fs::create_dir(&folder).unwrap();
-        let to_folder = shortcut("folder.lnk", &folder, "");
+        let to_folder = shortcut("folder.lnk", &folder);
         assert!(local_path_is_directory(&resolve_windows_shortcut(&to_folder).unwrap()));
         let moved = root.join("Przeniesiony");
-        let missing = shortcut("brak.lnk", &moved.join("plik.txt"), "");
+        let missing = shortcut("brak.lnk", &moved.join("plik.txt"));
         assert!(shortcut_target_missing(&resolve_windows_shortcut(&missing).unwrap()));
-        assert!(!shortcut_target_missing(&shell));
+        assert!(!shortcut_target_missing(&own));
+
+        let old = root.join("przed.txt");
+        fs::write(&old, "").unwrap();
+        let to_moved = shortcut("przeniesiony.lnk", &old);
+        let new = folder.join("po.txt");
+        fs::rename(&old, &new).unwrap();
+        assert_eq!(resolve_windows_shortcut(&to_moved).unwrap().file_name(), new.file_name());
+
+        // A server or a drive that is away does not prove that the file is gone.
+        assert!(!shortcut_target_missing(Path::new(r"\\127.0.0.1\brak-takiego-udzialu\plik.txt")));
+        let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+        if let Some(free) = (0..26u8).find(|letter| mask & (1 << letter) == 0) {
+            assert!(!shortcut_target_missing(Path::new(&format!("{}:\\plik.txt", (b'A' + free) as char))));
+        }
+        for (code, gone) in [(2, true), (3, true), (5, false), (15, false), (53, false), (67, false)] {
+            assert_eq!(path_is_gone(&io::Error::from_raw_os_error(code)), gone);
+        }
     }
 
     #[test]
