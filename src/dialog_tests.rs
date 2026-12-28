@@ -3,7 +3,7 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_UP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, CB_SHOWDROPDOWN, EnumThreadWindows, GUITHREADINFO, GetDlgItem, GetGUIThreadInfo,
-    GetParent,
+    GetParent, GetWindow, GW_CHILD, GW_HWNDNEXT,
     LB_GETTEXT,
 };
 
@@ -223,6 +223,29 @@ fn connection_form_handles_enter_an_open_list_and_a_listed_server() {
 }
 
 #[test]
+fn network_form_fields_have_different_access_keys() {
+    drive(ID_NET_PROTOCOL, || unsafe {
+        let _ = register_class(NETWORK_DIALOG_CLASS, Some(network_dialog_proc));
+        let _ = show_network_connection_dialog(null_mut(), "Połączenie", "Dodaj", None, Vec::new());
+    }, |form| {
+        let mut keys = Vec::new();
+        unsafe {
+            let mut control = GetWindow(form.window, GW_CHILD);
+            while !control.is_null() {
+                let text = read_window_text(control).to_lowercase();
+                keys.extend(text.split_once('&').and_then(|(_, rest)| rest.chars().next()));
+                control = GetWindow(control, GW_HWNDNEXT);
+            }
+        }
+        keys.sort_unstable();
+        let count = keys.len();
+        keys.dedup();
+        assert!(count >= 7 && keys.len() == count, "{keys:?}");
+        form.press(VK_ESCAPE);
+    });
+}
+
+#[test]
 fn enter_on_cancel_does_not_add_a_found_server() {
     let chosen = |cancel: bool| drive(ID_NET_DISCOVERY_LIST, || unsafe {
         let _ = register_class(DISCOVERY_DIALOG_CLASS, Some(discovery_dialog_proc));
@@ -295,6 +318,7 @@ fn a_rejected_name_or_pattern_returns_with_the_text_and_the_reason() {
     fs::write(root.join("zajęty.txt"), "").unwrap();
     let base = root.clone();
     let shown = answer_in_turn(vec!["zajęty.txt", "a?b", "nowy.txt", "nowy.txt", "Folder", "re:(", "*.TXT"], move || unsafe {
+        let _ = register_class(INPUT_DIALOG_CLASS, Some(input_dialog_proc));
         let mut app = AppState::with_settings(AppSettings::default()).unwrap();
         assert_eq!(app.rename_path_with_dialog(&base.join("stary.txt"), "stary.txt", None), Some(base.join("nowy.txt")));
         app.panels[0].location = PanelLocation::Filesystem(base.clone());
@@ -315,4 +339,3 @@ fn a_rejected_name_or_pattern_returns_with_the_text_and_the_reason() {
     assert_eq!(shown[6].1, "re:(");
     assert_ne!(shown[6].0, shown[5].0);
 }
-        let _ = register_class(INPUT_DIALOG_CLASS, Some(input_dialog_proc));

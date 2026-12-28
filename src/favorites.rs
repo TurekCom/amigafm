@@ -1105,7 +1105,7 @@ impl AppState {
                             ))
                         }
                     } else {
-                        self.check_local_favorite(PathBuf::from(value.trim()))
+                        self.check_local_favorite(PathBuf::from(panel_navigation::without_quotes(&value)))
                     };
                     match updated {
                         Ok(None) => {}

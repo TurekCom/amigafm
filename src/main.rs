@@ -12215,7 +12215,7 @@ unsafe extern "system" fn network_dialog_proc(
             let display_label = CreateWindowExW(
                 0,
                 wide("STATIC").as_ptr(),
-                wide(&make_access_label("Nazwa wyświetlana:")).as_ptr(),
+                wide("Nazwa &wyświetlana:").as_ptr(),
                 WS_CHILD | WS_VISIBLE,
                 field_left,
                 row + 4,
