@@ -6922,16 +6922,10 @@ impl AppState {
             moving,
             false,
         );
-        if !committed.is_empty() {
-            let done = committed.len();
-            let total = clipboard.entries.len();
+        // An incomplete transfer has already reported how much it saved.
+        if committed.len() == clipboard.entries.len() {
             let verb = if moving { "Przeniesiono" } else { "Wklejono" };
-            let count = if done == total {
-                pluralized_elements(done)
-            } else {
-                format!("{done} z {total}")
-            };
-            self.notify_non_interrupting(format!("{verb} {count}."));
+            self.notify_result(format!("{verb} {}.", pluralized_elements(committed.len())));
         }
         if !moving {
             return HashSet::new();
@@ -7600,6 +7594,8 @@ impl AppState {
         let partial_destination = partial_destination.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let mut committed: HashSet<_> = settled.iter().filter(|(_, done)| **done).map(|(path, _)| path.clone()).collect();
         let mut local_moves = std::mem::take(&mut *local_moves.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let canceled = outcome == WorkerOutcome::Canceled;
+        let skipped = settled.values().filter(|done| !**done).count();
         let finished = match outcome {
             WorkerOutcome::Success => true,
             WorkerOutcome::Canceled => false,
@@ -7674,12 +7670,16 @@ impl AppState {
         let reloaded = self.retarget_local_panels(&moved_paths);
         self.update_local_file_references(&local_moves, undoable);
 
+        let summary = partial_transfer_summary(move_mode, canceled, committed.len(), skipped, targets.len());
         if committed.is_empty() {
             if let Some(path) = partial_destination
                 && let Some(panel_index) = destination_panel_index
                 && let Err(error) = self.refresh_panel_after_mutation(panel_index, Some(path))
             {
                 self.report_error(error);
+            }
+            if let Some(summary) = summary {
+                self.notify_result(summary);
             }
             return committed;
         }
@@ -7742,6 +7742,9 @@ impl AppState {
                 let verb = if move_mode { "Przeniesiono" } else { "Skopiowano" };
                 self.notify_result(format!("{verb}. {}", pluralized_elements(committed.len())));
             }
+        }
+        if let Some(summary) = summary {
+            self.notify_result(summary);
         }
         committed
     }
@@ -10588,6 +10591,7 @@ impl AppState {
                     show_info_prompt(self.hwnd, "Wynik przenoszenia do archiwum", lines, Some(&self.nvda));
                 }
             }
+            Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
             Ok(_) => {}
             Err(error) => self.report_error(error),
         }
@@ -22524,6 +22528,25 @@ fn after_result(result: Option<String>, message: &str) -> String {
     }
 }
 
+// Complete transfers are confirmed separately. This tells what a canceled,
+// failed or partly skipped one has done.
+fn partial_transfer_summary(move_mode: bool, canceled: bool, done: usize, skipped: usize, total: usize) -> Option<String> {
+    if done == total {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if canceled {
+        parts.push("Anulowano".to_owned());
+    }
+    if done > 0 {
+        parts.push(format!("{} {done} z {total}", if move_mode { "Przeniesiono" } else { "Skopiowano" }));
+    }
+    if skipped > 0 {
+        parts.push(format!("Pominięto {}", pluralized_elements(skipped)));
+    }
+    (!parts.is_empty()).then(|| parts.join(". "))
+}
+
 fn pluralized_elements(count: usize) -> String {
     if count == 1 {
         "1 element".to_string()
@@ -24396,6 +24419,20 @@ fn last_error_message(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unfinished_transfers_say_what_was_done() {
+        for (move_mode, canceled, done, skipped, total, expected) in [
+            (false, false, 5, 0, 5, None),
+            (false, true, 0, 0, 5, Some("Anulowano")),
+            (false, true, 4, 0, 10, Some("Anulowano. Skopiowano 4 z 10")),
+            (true, false, 3, 2, 5, Some("Przeniesiono 3 z 5. Pominięto 2 elementy")),
+            (false, false, 0, 1, 1, Some("Pominięto 1 element")),
+            (false, false, 0, 0, 3, None),
+        ] {
+            assert_eq!(partial_transfer_summary(move_mode, canceled, done, skipped, total).as_deref(), expected);
+        }
+    }
 
     #[test]
     fn startup_checks_only_local_folders_before_the_window_exists() {

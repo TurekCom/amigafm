@@ -155,8 +155,10 @@ impl AppState {
                     }
                 }
             });
-        if let Err(error) = outcome {
-            self.report_error(error);
+        match outcome {
+            Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
+            Err(error) => self.report_error(error),
+            _ => {}
         }
         completed.try_recv().ok()
     }
@@ -194,7 +196,9 @@ impl AppState {
 
     pub(super) unsafe fn create_folder_in_archive(&mut self, panel: usize, archive: ArchiveLocation) {
         let previous = self.panels[panel].selected_entry().and_then(|entry| entry.path.clone());
-        let Some(name) = show_input_dialog_with_labels(self.hwnd, NEW_FOLDER_DIALOG, "", Some(&self.nvda)) else { return; };
+        let Some(name) = show_input_dialog_with_labels(self.hwnd, NEW_FOLDER_DIALOG, "", Some(&self.nvda)) else {
+            return self.notify("anulowano");
+        };
         let name = name.trim().to_owned();
         if file_apps::validate_filename(&name).is_err() {
             self.report_error("Podaj samą nazwę folderu zgodną z zasadami Windows");
@@ -220,7 +224,9 @@ impl AppState {
         let Some(entry) = self.panels[panel].selected_entry().filter(|entry| entry.is_operable()) else { return; };
         let Some(source) = entry.path.clone() else { return; };
         let old_name = entry.name.clone();
-        let Some(name) = show_rename_dialog(self.hwnd, &old_name, Some(&self.nvda)) else { return; };
+        let Some(name) = show_rename_dialog(self.hwnd, &old_name, Some(&self.nvda)) else {
+            return self.notify("anulowano");
+        };
         let name = name.trim().to_owned();
         if let Err(message) = file_apps::validate_filename(&name) {
             self.report_error(message);
@@ -258,6 +264,7 @@ impl AppState {
             DialogButton { id: ID_DIALOG_CANCEL, label: "&Anuluj", is_default: false },
         ];
         if show_choice_prompt(self.hwnd, "Usuń z archiwum", info.clone(), buttons, Some(&self.nvda)) != ID_DIALOG_OK {
+            self.notify("anulowano");
             return;
         }
         let worker_targets = targets.clone();
