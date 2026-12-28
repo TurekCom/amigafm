@@ -3462,6 +3462,8 @@ enum ConflictBackup {
     Merge,
     /// A folder is in the way and can be neither joined nor replaced.
     Folder,
+    /// A file and a folder under one name in an archive. Neither can replace the other.
+    ArchiveMixed,
     Server,
     /// Without the Recycle Bin: other volumes, shares, downloads and administrator rights.
     Permanent,
@@ -3477,6 +3479,7 @@ impl ConflictBackup {
         match self {
             Self::Merge => Some("Połączenie zachowa pozycje, które są tylko w folderze docelowym. O zajęte nazwy plików w środku program zapyta."),
             Self::Folder => Some("Tego folderu nie można zastąpić, bo zniknęłaby jego zawartość."),
+            Self::ArchiveMixed => None,
             Self::Server => Some("Po wybraniu Zastąp poprzednia wersja zostanie trwale usunięta z serwera. Nie będzie można jej przywrócić."),
             Self::Permanent => Some("Po wybraniu Zastąp poprzednia wersja zostanie trwale usunięta, bez Kosza Windows. Ctrl+Z jej nie przywróci."),
             Self::Archive => Some("Po wybraniu Zastąp nowa wersja zajmie w archiwum miejsce poprzedniej."),
@@ -11058,7 +11061,7 @@ impl AppState {
                     ItemCounts::default(), conflicts);
                 let canceled = progress.cancel_flag.clone();
                 let added = archive_incoming::add_to_existing(&archive, &targets, &base_dir, move_mode, &canceled,
-                    &mut |taken, details| progress.request_conflict(taken, true, ConflictBackup::Archive, details));
+                    &mut |taken, backup, details| progress.request_conflict(taken, true, backup, details));
                 match added {
                     Ok(result) => {
                         result.renamed.iter().for_each(|path| progress.record_numbered_copy(path));
@@ -16023,8 +16026,7 @@ unsafe fn choose_transfer_conflict(
         let result = show_choice_prompt(owner, "Konflikt nazw", lines.clone(), conflict_buttons(can_keep_both, backup, false), nvda);
         if result == ID_DIALOG_CONFLICT_ALL {
             let result = show_choice_prompt(owner, "Wykonaj dla wszystkich",
-                vec![if merge { "Wybór dotyczy tego i kolejnych istniejących folderów w tej operacji." }
-                    else { "Wybór dotyczy tego i kolejnych konfliktów w tej operacji. O łączenie folderów program pyta osobno." }.to_owned()],
+                vec![for_all_description(backup).to_owned()],
                 conflict_buttons(can_keep_both, backup, true), nvda);
             if result == ID_DIALOG_CANCEL {
                 continue;
@@ -16032,6 +16034,15 @@ unsafe fn choose_transfer_conflict(
             return (conflict_choice(result), true);
         }
         return (conflict_choice(result), false);
+    }
+}
+
+fn for_all_description(backup: ConflictBackup) -> &'static str {
+    match backup {
+        ConflictBackup::Merge => "Wybór dotyczy tego i kolejnych istniejących folderów w tej operacji.",
+        ConflictBackup::Archive => "Wybór dotyczy tego i kolejnych konfliktów w tej operacji, także plików w folderach.",
+        ConflictBackup::ArchiveMixed => "Wybór dotyczy tego i kolejnych konfliktów w tej operacji.",
+        _ => "Wybór dotyczy tego i kolejnych konfliktów w tej operacji. O łączenie folderów program pyta osobno.",
     }
 }
 
@@ -16060,7 +16071,7 @@ fn conflict_buttons(can_keep_both: bool, backup: ConflictBackup, applying_to_all
             label: if applying_to_all { "Połącz wszystkie &foldery" } else { "Połącz &foldery" },
             is_default: false,
         }),
-        ConflictBackup::Folder => {}
+        ConflictBackup::Folder | ConflictBackup::ArchiveMixed => {}
         _ => buttons.push(DialogButton {
             id: ID_DIALOG_REPLACE,
             label: if applying_to_all { "&Zastąp wszystkie" } else { "&Zastąp" },
@@ -16106,6 +16117,7 @@ mod conflict_policy_tests {
         assert!(server.for_conflict(false, ConflictBackup::Server) == Some(ConflictChoice::Replace));
         for policy in [server, replace, cloud] {
             assert!(policy.for_conflict(true, ConflictBackup::Folder).is_none());
+            assert!(policy.for_conflict(true, ConflictBackup::ArchiveMixed).is_none());
         }
         assert!(replace.for_conflict(true, ConflictBackup::Permanent).is_none());
     }
@@ -16124,18 +16136,21 @@ mod conflict_policy_tests {
     #[test]
     fn the_default_button_never_replaces_or_joins() {
         use ConflictBackup::*;
-        for backup in [Merge, Folder, Server, Permanent, Archive, Cloud, Recycled, Undoable] {
+        for backup in [Merge, Folder, ArchiveMixed, Server, Permanent, Archive, Cloud, Recycled, Undoable] {
             for (can_keep_both, applying_to_all) in [(true, false), (false, false), (true, true), (false, true)] {
                 let buttons = conflict_buttons(can_keep_both, backup, applying_to_all);
                 let defaults: Vec<_> = buttons.iter().filter(|button| button.is_default).map(|button| button.id).collect();
                 assert_eq!(defaults, [if can_keep_both && !applying_to_all { ID_DIALOG_KEEP_BOTH } else { ID_DIALOG_SKIP }]);
                 let offered = |id| buttons.iter().any(|button| button.id == id);
-                assert_eq!(offered(ID_DIALOG_REPLACE), !matches!(backup, Merge | Folder));
-                assert!(backup.description().is_some_and(|text| !offered(ID_DIALOG_REPLACE) || text.contains("poprzedni")));
+                assert_eq!(offered(ID_DIALOG_REPLACE), !matches!(backup, Merge | Folder | ArchiveMixed));
+                assert!(backup.description().map_or(backup == ArchiveMixed, |text| !offered(ID_DIALOG_REPLACE) || text.contains("poprzedni")));
                 assert_eq!(offered(ID_DIALOG_MERGE), backup == Merge);
             }
         }
         assert!(Server.description().unwrap().contains("trwale usunięta z serwera"));
+        for (backup, asks_about_joining) in [(Archive, false), (ArchiveMixed, false), (Permanent, true), (Server, true)] {
+            assert_eq!(for_all_description(backup).contains("łączenie folderów"), asks_about_joining);
+        }
     }
 }
 
