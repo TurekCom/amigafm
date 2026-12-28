@@ -277,18 +277,22 @@ fn protected_archive_asks_until_the_password_fits_and_escape_returns_to_its_fold
     let output = Command::new(seven_zip_executable().unwrap()).current_dir(folder.path())
         .args(["a", "-pdobre", "-mhe=on", "Sejf.7z", "tajne.txt"]).creation_flags(CREATE_NO_WINDOW_FLAG).output().unwrap();
     assert!(output.status.success());
-    let open = |archive: PathBuf| move || unsafe {
+    let open = |archive: PathBuf, before: Option<PathBuf>| move || unsafe {
         let _ = register_class(INPUT_DIALOG_CLASS, Some(input_dialog_proc));
         let mut app = AppState::with_settings(AppSettings::default()).unwrap();
         let parent = CreateWindowExW(0, wide("STATIC").as_ptr(), null(), 0, 0, 0, 800, 600,
             null_mut(), null_mut(), GetModuleHandleW(null()), null());
         app.hwnd = parent;
         app.create_controls().unwrap();
-        app.panels[0].location = PanelLocation::Archive(ArchiveLocation::root(archive.clone()));
-        app.start_panel_load(0, None);
-        while app.panels[0].loading {
-            app.process_panel_load_messages();
-            thread::sleep(Duration::from_millis(1));
+        for location in before.map(PanelLocation::Filesystem).into_iter()
+            .chain([PanelLocation::Archive(ArchiveLocation::root(archive.clone()))])
+        {
+            app.panels[0].location = location;
+            app.start_panel_load(0, None);
+            while app.panels[0].loading {
+                app.process_panel_load_messages();
+                thread::sleep(Duration::from_millis(1));
+            }
         }
         let known = archive_password::is_known(&archive);
         let names: Vec<_> = app.panels[0].entries.iter().map(|entry| entry.name.clone()).collect();
@@ -303,7 +307,7 @@ fn protected_archive_asks_until_the_password_fits_and_escape_returns_to_its_fold
         DeleteObject(app.background_brush as _);
         (inside, known, forgotten, names, selected)
     };
-    let (inside, known, forgotten, names, _) = drive(ID_DIALOG_EDIT, open(archive.clone()), |form| {
+    let (inside, known, forgotten, names, _) = drive(ID_DIALOG_EDIT, open(archive.clone(), None), |form| {
         form.type_into(ID_DIALOG_EDIT, "złe");
         form.press(VK_RETURN);
         let again = next_dialog(form, ID_DIALOG_EDIT);
@@ -315,7 +319,15 @@ fn protected_archive_asks_until_the_password_fits_and_escape_returns_to_its_fold
     assert!(inside && known && forgotten);
     assert!(names.contains(&"tajne.txt".to_owned()));
 
-    let (inside, known, _, _, selected) = drive(ID_DIALOG_EDIT, open(archive), |form| form.press(VK_ESCAPE));
+    let (inside, known, _, _, selected) = drive(ID_DIALOG_EDIT, open(archive.clone(), None), |form| form.press(VK_ESCAPE));
     assert!(!inside && !known);
     assert_eq!(selected, "Sejf.7z");
+
+    // Opened from another place, for example from favorites, it returns there.
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::write(elsewhere.path().join("inny.txt"), b"").unwrap();
+    let before = Some(elsewhere.path().to_path_buf());
+    let (inside, known, _, names, _) = drive(ID_DIALOG_EDIT, open(archive, before), |form| form.press(VK_ESCAPE));
+    assert!(!inside && !known);
+    assert!(names.contains(&"inny.txt".to_owned()) && !names.contains(&"Sejf.7z".to_owned()), "{names:?}");
 }

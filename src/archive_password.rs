@@ -9,6 +9,8 @@ static PASSWORDS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
 pub(super) enum Problem {
     Needed,
     Wrong,
+    // 7-Zip cannot tell a wrong password from damaged encrypted data.
+    WrongOrDamaged,
 }
 
 impl std::fmt::Display for Problem {
@@ -16,6 +18,7 @@ impl std::fmt::Display for Problem {
         f.write_str(match self {
             Self::Needed => "Archiwum jest chronione hasłem",
             Self::Wrong => "Hasło do archiwum jest nieprawidłowe",
+            Self::WrongOrDamaged => "Hasło jest nieprawidłowe albo archiwum jest uszkodzone",
         })
     }
 }
@@ -112,8 +115,11 @@ pub(super) fn explain(stderr: &str, stdout: &str) -> Option<io::Error> {
     if stderr.lines().any(|line| line.trim() == "Break signaled") {
         return Some(io::Error::other(Problem::Needed));
     }
-    if stderr.lines().any(|line| line.contains("Wrong password?") || line.starts_with("ERROR: Wrong password")) {
+    if stderr.lines().any(|line| line.starts_with("ERROR: Wrong password")) {
         return Some(io::Error::other(Problem::Wrong));
+    }
+    if stderr.lines().any(|line| line.contains("Wrong password?")) {
+        return Some(io::Error::other(Problem::WrongOrDamaged));
     }
     let named = |text: &str, prefix: &str| text.lines().find_map(|line| line.trim().strip_prefix(prefix))
         .map(|rest| display_name(Path::new(rest.split(" : ").next().unwrap_or(rest).trim())));
@@ -163,7 +169,11 @@ impl AppState {
     /// Asks for the password of an archive. False means that the user gave up.
     pub(super) unsafe fn ask_archive_password(&mut self, archive: &Path, problem: Problem) -> bool {
         let field = format!("Hasło do {}", display_name(archive));
-        let reason = (problem == Problem::Wrong).then_some("Hasło jest nieprawidłowe. Wpisz je jeszcze raz.");
+        let reason = match problem {
+            Problem::Needed => None,
+            Problem::Wrong => Some("Hasło jest nieprawidłowe. Wpisz je jeszcze raz."),
+            Problem::WrongOrDamaged => Some("Hasło jest nieprawidłowe albo archiwum jest uszkodzone. Wpisz hasło jeszcze raz."),
+        };
         match show_password_dialog(self.hwnd, "Archiwum chronione hasłem", &field, Some(&self.nvda), reason) {
             Some(password) => {
                 remember(archive, password);
@@ -236,8 +246,10 @@ impl AppState {
         }
         panel.loading = false;
         panel.pending_location_name = None;
-        if let Some(previous) = panel.history.cancel_failed_step() {
-            self.request_visit(index, previous);
+        let elsewhere = |visit: &panel_navigation::Visit| !matches!(visit.location(),
+            PanelLocation::Archive(shown) if shown.archive_path == archive);
+        if let Some(previous) = panel.history.cancel_failed_step().or_else(|| panel.history.current()).filter(elsewhere) {
+            self.return_to_visit(index, previous);
         } else {
             let folder = archive.parent().unwrap_or(Path::new(".")).to_path_buf();
             panel.last_filesystem_path = folder.clone();
@@ -256,10 +268,13 @@ mod tests {
     fn reports_of_7_zip_become_plain_sentences() {
         let said = |stderr: &str, stdout: &str| explain(stderr, stdout).map(|error| (problem(&error), error.to_string()));
         assert_eq!(said("\r\n\r\nBreak signaled\r\n", "Enter password").unwrap().0, Some(Problem::Needed));
-        for wrong in ["ERROR: D:\\a\\x.7z : Cannot open encrypted archive. Wrong password?", "ERROR: Wrong password : a.txt",
-            "ERROR: Data Error in encrypted file. Wrong password? : a.txt"]
+        assert_eq!(said("ERROR: Wrong password : a.txt", "").unwrap().0, Some(Problem::Wrong));
+        // The same words appear when the password is right and the data is damaged.
+        for unclear in ["ERROR: D:\\a\\x.7z : Cannot open encrypted archive. Wrong password?",
+            "ERROR: Data Error in encrypted file. Wrong password? : a.txt", "ERROR: CRC Failed in encrypted file. Wrong password? : a.txt"]
         {
-            assert_eq!(said(wrong, "").unwrap().0, Some(Problem::Wrong), "{wrong}");
+            assert_eq!(said(unclear, "").unwrap(),
+                (Some(Problem::WrongOrDamaged), "Hasło jest nieprawidłowe albo archiwum jest uszkodzone".into()), "{unclear}");
         }
         let damaged = "ERROR: D:\\a\\Losowe.bin.7z : D:\\a\\Losowe.bin.7z\r\nOpen ERROR: Cannot open the file as [7z] archive\r\n\r\nERRORS:\r\nIs not archive\r\n";
         assert_eq!(said(damaged, "").unwrap(),
@@ -279,7 +294,7 @@ mod tests {
         fs::write(&archive, b"").unwrap();
         let command = |path: &Path| {
             let mut command = Command::new("7z.exe");
-            command.args(["l", "--"]).arg(path);
+            command.args(["l", "--"]).arg(path).creation_flags(CREATE_NO_WINDOW_FLAG);
             command
         };
         remember(&archive, "tajne".into());
@@ -325,10 +340,22 @@ mod tests {
         sources(root);
         let cancel = AtomicBool::new(false);
         // 7-Zip accepts only plain characters in ZIP passwords.
-        for (name, format, password) in [("a.7z", ArchiveFormat::SevenZip, " żółć \"a\\ "), ("a.zip", ArchiveFormat::Zip, " x \"y\\ ")] {
-            let archive = pack(root, name, format, password);
+        for (name, format, password) in [("a.7z", Some(ArchiveFormat::SevenZip), " żółć \"a\\ "),
+            ("a.zip", Some(ArchiveFormat::Zip), " x \"y\\ "), ("jawne nazwy.7z", None, "hasło")]
+        {
+            let archive = match format {
+                Some(format) => pack(root, name, format, password),
+                // Other programs leave the names visible.
+                None => {
+                    let output = seven_zip_command().unwrap().current_dir(root).args(["a", "-phasło", "--", name, "Dane"]).output().unwrap();
+                    checked_7z_output(output).unwrap();
+                    root.join(name)
+                }
+            };
             assert!(!is_known(&archive));
-            let hidden_names = format == ArchiveFormat::SevenZip;
+            let hidden_names = format == Some(ArchiveFormat::SevenZip);
+            // Only ZIP keeps a check of the password itself.
+            let wrong = Some(if format == Some(ArchiveFormat::Zip) { Problem::Wrong } else { Problem::WrongOrDamaged });
             let small = Path::new("Dane/mały.txt");
             let output = root.join("kopia.txt");
             let read = || read_7z_item_prefix(&archive, small, Some(10), 100, &cancel);
@@ -337,8 +364,8 @@ mod tests {
             assert_eq!(parse_archive_list(&archive).is_err(), hidden_names);
 
             remember(&archive, "złe".into());
-            assert_eq!(check(&archive, &cancel).map_err(|error| problem(&error)), Err(Some(Problem::Wrong)));
-            assert_eq!(problem(&extract_archive_copy(&archive, small, Some(10), &output, &cancel).unwrap_err()), Some(Problem::Wrong));
+            assert_eq!(check(&archive, &cancel).map_err(|error| problem(&error)), Err(wrong));
+            assert_eq!(problem(&extract_archive_copy(&archive, small, Some(10), &output, &cancel).unwrap_err()), wrong);
             assert!(!output.exists());
 
             remember(&archive, password.into());
