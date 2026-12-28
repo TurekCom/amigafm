@@ -5928,45 +5928,43 @@ impl AppState {
             return;
         };
 
-        if let Some(target) = entry.link_target.clone() {
-            match resolve_remote_link_target(&remote, &target) {
-                Ok((resolved, EntryKind::Directory)) => {
-                    self.enter_directory(panel_index, resolved.clone());
-                    self.notify(format!("otwieram link do {}", remote_shell_path(&resolved)));
-                    return;
-                }
-                Ok((resolved, _)) => {
-                    self.open_remote_file_in_background(remote, resolved, display_name(&target));
-                    return;
-                }
-                Err(error) if is_sftp_retry_error(&error) => {
-                    self.open_remote_file_in_background(remote, target, entry.name);
-                    return;
-                }
-                Err(error) => {
+        let link = entry.link_target.is_some();
+        let target = entry.link_target.clone().unwrap_or(path);
+        let worker_remote = remote.clone();
+        let worker_target = target.clone();
+        let result = run_read_only_worker(
+            self.hwnd,
+            "Sprawdzanie pliku na serwerze",
+            vec![format!("Plik: {}", entry.name)],
+            &self.nvda,
+            move |_| inspect_remote_target(&worker_remote, &worker_target, link),
+        );
+        let found = match result {
+            Ok(Some(Ok(found))) => found,
+            Ok(Some(Err(error))) => {
+                if is_sftp_retry_error(&error)
+                    && let Some(candidate) = self.next_sftp_retry_remote(&remote, &error.to_string())
+                {
+                    self.open_remote_file_or_link(panel_index, candidate, entry);
+                } else {
                     self.report_error(error);
-                    return;
                 }
-            }
-        }
-
-        match remote_path_is_directory(&remote, &path) {
-            Ok(true) => {
-                self.enter_directory(panel_index, path.clone());
-                self.notify(format!("otwieram katalog {}", remote_shell_path(&path)));
                 return;
             }
-            Ok(false) => {}
-            Err(error) if is_sftp_retry_error(&error) => {
-                if let Some(candidate) = self.next_sftp_retry_remote(&remote, &error.to_string()) {
-                    self.open_remote_file_or_link(panel_index, candidate, entry);
-                    return;
-                }
+            Ok(None) => return,
+            Err(error) => {
+                self.report_error(error);
+                return;
             }
-            Err(_) => {}
+        };
+        if found.directory {
+            let kind = if link { "link do" } else { "katalog" };
+            self.enter_directory(panel_index, found.path.clone());
+            self.notify(format!("otwieram {kind} {}", remote_shell_path(&found.path)));
+            return;
         }
-
-        self.open_remote_file_in_background(remote, path, entry.name);
+        let name = if link { display_name(&target) } else { entry.name };
+        self.open_remote_file_in_background(remote, found.path, name, found.client);
     }
 
     unsafe fn open_selected(&mut self, panel_index: usize) {
@@ -8534,6 +8532,7 @@ impl AppState {
         remote: RemoteLocation,
         path: PathBuf,
         entry_name: String,
+        client: Option<RemoteClient>,
     ) {
         if remote_edit::supports(&remote.resource, &path) {
             self.open_webdav_edit(remote.resource, path);
@@ -8548,7 +8547,7 @@ impl AppState {
                 Err(_) => {}
             }
         }
-        let Some(copy) = self.prepare_remote_application_copy(remote, &path, None) else {
+        let Some(copy) = self.prepare_remote_application_copy(remote, &path, None, client) else {
             return;
         };
         match open_with_system(&copy) {
@@ -8562,6 +8561,7 @@ impl AppState {
         mut remote: RemoteLocation,
         path: &Path,
         destination: Option<PathBuf>,
+        mut client: Option<RemoteClient>,
     ) -> Option<PathBuf> {
         let entry_name = display_name(path);
         let temporary = destination.is_none();
@@ -8580,6 +8580,7 @@ impl AppState {
         };
         loop {
             let remote_for_worker = remote.clone();
+            let client_for_worker = client.take();
             let path_for_worker = path.to_path_buf();
             let target_for_worker = target.clone();
             let worker_entry_name = entry_name.clone();
@@ -8611,7 +8612,7 @@ impl AppState {
                     let result = transfer_io::stage_converted_file(
                         &target_for_worker, false, &cancel_flag, |staged| {
                             download_remote_application_payload(
-                                &remote_for_worker, &path_for_worker, staged,
+                                &remote_for_worker, client_for_worker, &path_for_worker, staged,
                                 &target_for_worker, &cancel_flag, &mut progress,
                             )
                         },
@@ -16854,62 +16855,50 @@ fn remote_client_path_is_directory(client: &mut RemoteClient, path: &Path) -> io
     }
 }
 
-fn remote_path_is_directory(remote: &RemoteLocation, path: &Path) -> io::Result<bool> {
-    if is_sftp_sudo_location(remote) {
-        return stat_sftp_path_via_sudo(remote, path).map(|(kind, _)| kind.is_navigable_directory());
-    }
-    let mut client = connect_remote_client(&remote.resource)?;
-    let result = remote_client_path_is_directory(&mut client, path);
-    client.disconnect();
-    result
+struct RemoteTarget {
+    path: PathBuf,
+    directory: bool,
+    /// Still open, so that reading the file does not have to connect again.
+    client: Option<RemoteClient>,
 }
 
-fn resolve_remote_link_target(
-    remote: &RemoteLocation,
-    initial_target: &Path,
-) -> io::Result<(PathBuf, EntryKind)> {
+fn inspect_remote_target(remote: &RemoteLocation, initial: &Path, link: bool) -> io::Result<RemoteTarget> {
     if is_sftp_sudo_location(remote) {
-        let (kind, _) = stat_sftp_path_via_sudo(remote, initial_target)?;
-        if kind == SudoItemKind::DanglingLink {
-            return Err(broken_sudo_link(initial_target));
+        let (kind, _) = stat_sftp_path_via_sudo(remote, initial)?;
+        if link && kind == SudoItemKind::DanglingLink {
+            return Err(broken_sudo_link(initial));
         }
-        return Ok((
-            initial_target.to_path_buf(),
-            if kind.is_navigable_directory() {
-                EntryKind::Directory
-            } else {
-                EntryKind::File
-            },
-        ));
+        return Ok(RemoteTarget {
+            path: initial.to_path_buf(),
+            directory: kind.is_navigable_directory(),
+            client: None,
+        });
     }
 
     let mut client = connect_remote_client(&remote.resource)?;
-    let mut target = initial_target.to_path_buf();
+    let mut path = initial.to_path_buf();
     let result = (|| {
+        if !link {
+            return remote_client_path_is_directory(&mut client, &path);
+        }
         for _ in 0..8 {
-            let entry = client.stat(&target)?;
+            let entry = client.stat(&path)?;
             if entry.metadata().is_symlink() {
                 if let Some(next_target) = &entry.metadata().symlink {
-                    target = resolve_remote_symlink_path(&target, next_target);
+                    path = resolve_remote_symlink_path(&path, next_target);
                     continue;
                 }
             }
-            let is_dir = entry.is_dir() || remote_client_path_is_directory(&mut client, &target)?;
-            return Ok((
-                target,
-                if is_dir {
-                    EntryKind::Directory
-                } else {
-                    EntryKind::File
-                },
-            ));
+            return Ok(entry.is_dir() || remote_client_path_is_directory(&mut client, &path)?);
         }
         Err(io::Error::other(
             "zbyt wiele zagnieżdżonych linków symbolicznych",
         ))
     })();
-    client.disconnect();
-    result
+    if !matches!(result, Ok(false)) {
+        client.disconnect();
+    }
+    result.map(|directory| RemoteTarget { path, directory, client: (!directory).then_some(client) })
 }
 
 fn polish_month(month: u16) -> &'static str {
@@ -21151,6 +21140,7 @@ fn archive_extract_counts(listing: &[ArchiveListItem], selected_items: &[PathBuf
 
 fn download_remote_application_payload(
     remote: &RemoteLocation,
+    client: Option<RemoteClient>,
     path: &Path,
     staged: &Path,
     destination: &Path,
@@ -21173,7 +21163,10 @@ fn download_remote_application_payload(
         let _ = fs::remove_file(temporary);
         return result;
     }
-    let mut client = connect_remote_client(&remote.resource)?;
+    let mut client = match client {
+        Some(client) => client,
+        None => connect_remote_client(&remote.resource)?,
+    };
     let result = (|| {
         let entry = client.stat(path)?;
         if entry.is_dir() {

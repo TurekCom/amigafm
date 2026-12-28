@@ -727,8 +727,32 @@ fn canceled_server_rename_changes_nothing_after_connecting() {
 fn opening_a_remote_file_does_not_list_it_as_a_folder() {
     let server = FtpFixture::new(true);
     server.files.lock().unwrap().insert("plik.txt".into(), b"tresc".to_vec());
-    assert!(!remote_path_is_directory(&server.location(), Path::new("/plik.txt")).unwrap());
+    let found = inspect_remote_target(&server.location(), Path::new("/plik.txt"), false).unwrap();
+    assert!(!found.directory);
     assert_eq!(server.count("LIST"), 1);
+
+    let folder = unique_temp_file_path("AmigaFmTests", "remote-open").unwrap();
+    fs::create_dir(&folder).unwrap();
+    let staged = folder.join("plik.txt");
+    let (mut progress, _) = network_transfer_progress(None, 0);
+    download_remote_application_payload(
+        &server.location(), found.client, Path::new("/plik.txt"), &staged, &staged,
+        &AtomicBool::new(false), &mut progress,
+    ).unwrap();
+    assert_eq!(fs::read(&staged).unwrap(), b"tresc");
+    assert_eq!(server.count("USER"), 1);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn opening_a_file_reports_the_first_connection_error() {
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let remote = NetworkResource {
+        host: closed.to_string(),
+        protocol: NetworkProtocol::Ftp,
+        ..Default::default()
+    }.as_remote_location().unwrap();
+    assert!(inspect_remote_target(&remote, Path::new("/plik.txt"), false).is_err());
 }
 
 // Answers each request with the given status and body, then returns the request lines.
@@ -773,7 +797,7 @@ fn closing_the_program_mentions_only_unsent_webdav_changes() {
 fn webdav_file_is_not_a_folder_even_when_its_listing_succeeds() {
     let (resource, server) = webdav_replies(vec![webdav_listing("/plik.txt")]);
     let remote = resource.as_remote_location().unwrap();
-    assert!(!remote_path_is_directory(&remote, Path::new("/plik.txt")).unwrap());
+    assert!(!inspect_remote_target(&remote, Path::new("/plik.txt"), false).unwrap().directory);
     assert_eq!(server.join().unwrap(), ["PROPFIND /plik.txt"]);
 }
 
