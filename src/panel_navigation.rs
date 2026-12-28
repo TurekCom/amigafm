@@ -35,26 +35,25 @@ pub(super) struct SearchResults {
 }
 
 impl SearchResults {
-    fn follow_local_moves(&mut self, changes: &file_undo::Changes) {
-        self.state.origin.follow_local_moves(changes);
+    fn follow_local_moves(&mut self, changes: &file_undo::Changes, moves: &file_undo::Moves<'_>) {
+        self.state.origin.follow_local_moves(changes, moves);
         for root in &mut self.state.definition.roots {
-            changes.follow_moves(root);
+            moves.follow(root);
         }
         for entry in &mut self.entries {
             if let Some(path) = &mut entry.path {
-                changes.follow_moves(path);
+                moves.follow(path);
             }
         }
     }
 
-    // The selected result, or the nearest one when it no longer exists.
-    fn landing(&self, selection: Option<&Position>) -> Option<PathBuf> {
-        const NEARBY: usize = 50;
-        let Some(Position::Path(path)) = selection else { return None; };
-        let row = self.entries.iter().position(|entry| entry.path.as_ref() == Some(path))?;
+    // The selected result, or the nearest one that is still among the checked rows.
+    pub(super) fn landing(&self, selected: &Path, checked: &[PanelEntry]) -> Option<PathBuf> {
+        let left: HashSet<_> = checked.iter().filter_map(|entry| entry.path.as_deref()).collect();
+        let row = self.entries.iter().position(|entry| entry.path.as_deref() == Some(selected))?;
         let (before, after) = self.entries.split_at(row);
-        after.iter().take(NEARBY).chain(before.iter().rev().take(NEARBY)).filter_map(|entry| entry.path.as_ref())
-            .find(|path| !path.symlink_metadata().is_err_and(|error| error.kind() == io::ErrorKind::NotFound))
+        after.iter().chain(before.iter().rev()).filter_map(|entry| entry.path.as_ref())
+            .find(|path| left.contains(path.as_path()))
             .cloned()
     }
 }
@@ -68,10 +67,10 @@ impl Visit {
         Self::to_location(panel.location.clone(), panel.selected_entry().map(Position::at))
     }
 
-    fn follow_local_moves(&mut self, changes: &file_undo::Changes) {
+    pub(super) fn follow_local_moves(&mut self, changes: &file_undo::Changes, moves: &file_undo::Moves<'_>) {
         self.location.follow_local_moves(changes);
         if let Some(results) = &mut self.results {
-            Arc::make_mut(results).follow_local_moves(changes);
+            Arc::make_mut(results).follow_local_moves(changes, moves);
         }
         if !matches!(self.location, PanelLocation::Remote(_))
             && let Some(Position::Path(path)) = &mut self.selection
@@ -94,16 +93,22 @@ pub(super) struct PanelHistory {
     visits: Vec<Visit>,
     cursor: Option<usize>,
     pending: Option<usize>,
+    // A folder opened from the results at the cursor has not loaded, so going back means the results.
+    left_results: bool,
 }
 
 impl PanelHistory {
     fn follow_local_moves(&mut self, changes: &file_undo::Changes) {
+        let moves = changes.moves();
         for visit in &mut self.visits {
-            visit.follow_local_moves(changes);
+            visit.follow_local_moves(changes, &moves);
         }
     }
 
     pub fn save_cursor(&mut self, entry: Option<&PanelEntry>) {
+        if self.left_results {
+            return;
+        }
         if let (Some(cursor), Some(entry)) = (self.cursor, entry) {
             self.visits[cursor].selection = Some(Position::at(entry));
         }
@@ -112,6 +117,7 @@ impl PanelHistory {
     fn finish_step(&mut self) {
         if let Some(target) = self.pending.take() {
             self.cursor = Some(target);
+            self.left_results = false;
         }
     }
 
@@ -119,6 +125,8 @@ impl PanelHistory {
         let cursor = self.cursor?;
         if forward {
             (cursor + 1 < self.visits.len()).then_some(cursor + 1)
+        } else if self.left_results {
+            Some(cursor)
         } else {
             cursor.checked_sub(1)
         }
@@ -154,12 +162,14 @@ impl PanelHistory {
     fn keep_results(&mut self, visit: Visit) {
         if let Some(cursor) = self.cursor.filter(|_| self.at_results()) {
             self.visits[cursor] = visit;
+            self.left_results = true;
             return;
         }
         if self.pending.is_some() {
             return;
         }
         self.push(visit);
+        self.left_results = true;
         let mut kept = 0;
         for index in (0..self.visits.len()).rev() {
             kept += usize::from(self.visits[index].results.is_some());
@@ -199,6 +209,7 @@ impl PanelHistory {
     }
 
     pub fn loaded(&mut self, location: &PanelLocation, entry: Option<&PanelEntry>) {
+        self.left_results = false;
         let selection = entry.map(Position::at);
         if let Some(target) = self.pending.take()
             && self.visits[target].location == *location
@@ -272,7 +283,7 @@ impl AppState {
             changes.follow_moves(&mut panel.last_filesystem_path);
             let mut scope_changed = false;
             if let Some(search) = &mut panel.search_state {
-                search.origin.follow_local_moves(changes);
+                search.origin.follow_local_moves(changes, &changes.moves());
                 for root in &mut search.definition.roots {
                     scope_changed |= changes.follow_moves(root);
                 }
@@ -445,7 +456,7 @@ impl AppState {
     }
 
     // Show the kept list again. The usual check drops items that are gone meanwhile.
-    unsafe fn return_to_results(&mut self, panel_index: usize, results: &SearchResults, selection: Option<&Position>) {
+    unsafe fn return_to_results(&mut self, panel_index: usize, results: &Arc<SearchResults>, selection: Option<&Position>) {
         self.reset_panel_filter(panel_index);
         let panel = &mut self.panels[panel_index];
         panel.leave_search_for_folder();
@@ -457,7 +468,12 @@ impl AppState {
         panel.loading = false;
         panel.fallback_to_drives_on_load_error = false;
         panel.history.finish_step();
-        self.request_panel_entries(panel_index, results.landing(selection), true, None);
+        let selected = selection.and_then(|selection| match selection {
+            Position::Path(path) => Some(path.clone()),
+            Position::Named(..) => None,
+        });
+        self.request_panel_entries(panel_index, selected, true, None);
+        self.panels[panel_index].returned_results = Some(results.clone());
     }
 
     pub(super) unsafe fn request_visit(&mut self, panel_index: usize, visit: Visit) {
@@ -691,7 +707,7 @@ mod tests {
             fs::remove_dir(&paths[2]).unwrap();
             app.step_panel_history(0, false);
             assert!(app.panels[0].is_search_active() && app.panels[0].loading);
-            assert_eq!(app.panels[0].pending_select.as_ref(), Some(&paths[3]));
+            assert_eq!(app.panels[0].pending_select.as_ref(), Some(&paths[2]));
             assert_eq!(app.panels[0].search_state.as_ref().unwrap().definition.pattern, "album");
             let message = loop {
                 let message = app.panel_load_receiver.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -699,6 +715,11 @@ mod tests {
             };
             assert_eq!(message.entries.iter().filter_map(|entry| entry.path.clone()).collect::<Vec<_>>(),
                 [paths[0].clone(), paths[1].clone(), paths[3].clone()]);
+            let results = app.panels[0].returned_results.clone().unwrap();
+            assert_eq!(results.landing(&paths[2], &message.entries).as_ref(), Some(&paths[3]));
+            assert_eq!(results.landing(&paths[2], &message.entries[..2]).as_ref(), Some(&paths[1]));
+            assert_eq!(results.landing(&paths[0], &message.entries).as_ref(), Some(&paths[0]));
+            assert_eq!(results.landing(&paths[0], &[]), None);
             finish(&mut app, message.entries);
             app.panels[0].pending_select = None;
 
@@ -734,6 +755,42 @@ mod tests {
         assert!(history.start_step(false).unwrap().results.is_some());
         history.finish_step();
         assert!(history.at_results());
+
+        // The next folder cannot be opened. Going back shows the results, not the place before them.
+        let (place, visit) = (history.cursor, history.visits[history.cursor.unwrap()].clone());
+        let selected = PathBuf::from(r"C:\Próba\Album");
+        history.keep_results(Visit { selection: Some(Position::Path(selected.clone())), ..visit });
+        history.save_cursor(Some(&PanelEntry::loading()));
+        assert!(history.can_step(false));
+        let back = history.start_step(false).unwrap();
+        assert!(back.results.is_some() && matches!(back.selection, Some(Position::Path(path)) if path == selected));
+        history.finish_step();
+        assert_eq!(history.cursor, place);
+        assert!(history.start_step(false).unwrap().results.is_none());
+    }
+
+    #[test]
+    fn long_result_lists_follow_many_moves_quickly_and_exactly() {
+        let mut changes = file_undo::Changes::default();
+        for n in 0..1000 {
+            changes.record_move(Path::new(&format!(r"D:\Stare\{n}")), Path::new(&format!(r"D:\Nowe\{n}")));
+        }
+        // Moved twice, inside a moved folder and back to an old name.
+        changes.record_move(Path::new(r"D:\Nowe\7"), Path::new(r"E:\Siedem"));
+        changes.record_move(Path::new(r"E:\Siedem\a"), Path::new(r"D:\Stare\7"));
+        let paths = (0..2000).map(|n| PathBuf::from(format!(r"D:\Stare\{n}\a\plik.txt")))
+            .chain([r"D:\Stare", r"D:\Stare\70x", r"D:\Nowe\7", "D:\\"].map(PathBuf::from));
+        let moves = changes.moves();
+        let mut fast = Duration::ZERO;
+        for path in paths {
+            let (mut one, mut two) = (path.clone(), path);
+            let expected = changes.follow_moves(&mut one);
+            let start = Instant::now();
+            assert_eq!(moves.follow(&mut two), expected);
+            fast += start.elapsed();
+            assert_eq!(one, two);
+        }
+        println!("2004 rows, 1002 moves: {fast:?}");
     }
 
     #[test]

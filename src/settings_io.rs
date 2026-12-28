@@ -146,6 +146,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_lock_of_another_process_is_waited_for_and_ends_with_it() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const PROFILE: &str = "AMIGAFM_TEST_LOCKED_PROFILE";
+        // The second process runs this test too and only holds the lock.
+        if let Some(profile) = std::env::var_os(PROFILE) {
+            let _lock = lock_profile(Path::new(&profile)).unwrap();
+            fs::write(Path::new(&profile).with_extension("ready"), "").unwrap();
+            let _ = io::stdin().read(&mut [0]);
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("settings.json");
+        let mut other = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "settings_io::tests::a_lock_of_another_process_is_waited_for_and_ends_with_it"])
+            .env(PROFILE, &profile).creation_flags(super::super::CREATE_NO_WINDOW_FLAG).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().unwrap();
+        let started = Instant::now();
+        while !profile.with_extension("ready").exists() {
+            assert!(started.elapsed() < Duration::from_secs(20) && other.try_wait().unwrap().is_none());
+            thread::sleep(Duration::from_millis(10));
+        }
+        let started = Instant::now();
+        assert!(lock_profile(&profile).unwrap_err().to_string().starts_with("Drugie okno"));
+        assert!((LOCK_WAIT..LOCK_WAIT * 2).contains(&started.elapsed()));
+
+        // A process that ends without unlocking does not block the next save.
+        let waiting = thread::spawn(move || lock_profile(&profile).is_ok());
+        thread::sleep(Duration::from_millis(200));
+        assert!(!waiting.is_finished());
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert!(waiting.join().unwrap());
+    }
+
+    #[test]
     fn legacy_write_restores_missing_shortcuts_and_preserves_explicit_choices() {
         use serde_json::json;
         let backup = json!({

@@ -87,9 +87,91 @@ fn settings(name: &str) -> Shape {
 
 /// Apply the changes between `base` and `mine` to `current`, the state saved by another window.
 pub(super) fn merge(base: &Value, mine: &Value, current: &Value) -> Value {
-    let mut merged = merge_value(Shape::Fields(settings), base, mine, current);
-    keep_custom_filters(&mut merged, base, current);
+    let (base, mine) = with_shared_connections(base, mine, current);
+    let mut merged = merge_value(Shape::Fields(settings), &base, &mine, current);
+    keep_changed_favorites(&mut merged, &base, &mine);
+    keep_custom_filters(&mut merged, &base, current);
     merged
+}
+
+fn profile_id(resource: &Value) -> &str {
+    resource["profile_id"].as_str().unwrap_or_default()
+}
+
+/// The same fields as in `NetworkResource::stable_key`, which must be unique.
+fn address(resource: &Value) -> [String; 3] {
+    ["protocol", "host", "default_directory"]
+        .map(|name| resource[name].as_str().unwrap_or_default().trim().to_lowercase())
+}
+
+/// Both windows can add the same connection, each with its own identifier. Use the saved one.
+fn with_shared_connections(base: &Value, mine: &Value, current: &Value) -> (Value, Value) {
+    let [old, new, saved] = [base, mine, current].map(|value| items(&value["network_resources"]));
+    let has = |list: &[Value], id: &str| list.iter().any(|resource| profile_id(resource) == id);
+    let mut names: HashMap<&str, &str> = HashMap::new();
+    for resource in old.iter().chain(new) {
+        let id = profile_id(resource);
+        if id.is_empty() || has(saved, id) || names.contains_key(id) {
+            continue;
+        }
+        let same = saved.iter().find(|other| address(other) == address(resource)).map(profile_id)
+            .filter(|other| !other.is_empty() && !has(old, other) && !has(new, other));
+        if let Some(same) = same && !names.values().any(|taken| *taken == same) {
+            names.insert(id, same);
+        }
+    }
+    let [base, mut mine] = [base, mine].map(|value| if names.is_empty() { value.clone() } else { renamed(value, &names) });
+    // A field left empty here must not erase what the other window has saved.
+    for resource in mine["network_resources"].as_array_mut().into_iter().flatten() {
+        let id = profile_id(resource).to_owned();
+        if has(items(&base["network_resources"]), &id) || !names.values().any(|name| *name == id) {
+            continue;
+        }
+        let (Some(fields), Some(Value::Object(other))) =
+            (resource.as_object_mut(), saved.iter().find(|other| profile_id(other) == id)) else { continue; };
+        for (name, value) in fields {
+            if *value == "" && let Some(other) = other.get(name) {
+                value.clone_from(other);
+            }
+        }
+    }
+    (base, mine)
+}
+
+fn renamed(value: &Value, names: &HashMap<&str, &str>) -> Value {
+    match value {
+        Value::String(text) => (*names.get(text.as_str()).unwrap_or(&text.as_str())).into(),
+        Value::Array(items) => items.iter().map(|item| renamed(item, names)).collect(),
+        Value::Object(fields) => fields.iter().map(|(name, item)| (name.clone(), renamed(item, names))).collect::<Map<_, _>>().into(),
+        other => other.clone(),
+    }
+}
+
+/// A favorite renamed or given a key here stays, also when the other window has removed it.
+fn keep_changed_favorites(merged: &mut Value, base: &Value, mine: &Value) {
+    let options = |value: &'static str, from: &'_ Value| items(&from["favorite_options"][value]).to_vec();
+    let used = |from: &Value| {
+        let mut used: Vec<_> = options("shortcuts", from).into_iter().chain(options("extra_shortcuts", from)).enumerate()
+            .filter(|(_, favorite)| !favorite.is_null())
+            .map(|(slot, favorite)| (Value::from(slot), favorite)).collect();
+        used.extend(options("aliases", from).into_iter().map(|alias| (alias["label"].clone(), alias["favorite"].clone())));
+        used
+    };
+    let before = used(base);
+    for (_, favorite) in used(mine).into_iter().filter(|entry| !before.contains(entry)) {
+        let (list, item) = if favorite["profile_id"].is_string() {
+            ("/favorite_options/remote", favorite)
+        } else if favorite["kind"] == "folder" {
+            ("/favorite_directories", favorite["path"].clone())
+        } else {
+            ("/favorite_files", favorite["path"].clone())
+        };
+        if mine.pointer(list).is_some_and(|list| items(list).contains(&item))
+            && let Some(Value::Array(list)) = merged.pointer_mut(list) && !list.contains(&item)
+        {
+            list.push(item);
+        }
+    }
 }
 
 fn merge_value(shape: Shape, base: &Value, mine: &Value, current: &Value) -> Value {
@@ -160,11 +242,13 @@ fn merge_list(list: List, base: &Value, mine: &Value, current: &Value) -> Vec<Va
     let mut place = base.len();
     let mut placed: Vec<_> = mine.iter().enumerate().rev().filter_map(|(index, (key, item))| {
         let Some(&(old, before)) = before.get(key) else { return Some(index); };
-        if old < place {
+        let moved = old >= place;
+        if !moved {
             place = old;
-            return (list.recent && before != *item).then_some(index);
         }
-        list.recent.then_some(index)
+        // An entry edited here comes back even if the other window has removed it.
+        let edited = before != *item;
+        (if list.recent { moved || edited } else { edited && !merged.iter().any(|(other, _)| other == &key) }).then_some(index)
     }).collect();
     placed.reverse();
     for index in placed {
@@ -188,8 +272,15 @@ fn keep_custom_filters(merged: &mut Value, base: &Value, current: &Value) {
         .filter(|filter| !items(&base["quick_filters"]).contains(filter) && !items(&merged["quick_filters"]).contains(filter))
         .cloned().collect();
     let Some(slots) = merged.get_mut("quick_filters").and_then(Value::as_array_mut) else { return; };
-    for (slot, filter) in slots.iter_mut().filter(|slot| slot.is_null()).zip(lost) {
-        *slot = filter;
+    let old = items(&base["quick_filters"]);
+    for filter in lost {
+        // Built-in filters can always be assigned again. One not chosen just now goes first.
+        let place = slots.iter().position(Value::is_null)
+            .or_else(|| slots.iter().enumerate().rposition(|(slot, item)| item["type"] != "custom" && old.get(slot) == Some(item)))
+            .or_else(|| slots.iter().rposition(|item| item["type"] != "custom"));
+        if let Some(place) = place {
+            slots[place] = filter;
+        }
     }
 }
 
@@ -210,7 +301,10 @@ mod tests {
         assert_eq!(merged("favorite_files", json!(["b", "a"]), json!(["a", "b", "c"]), json!(["b"])), json!(["b", "c"]));
         assert_eq!(merged("search_library", json!({"saved": [{"name": "Raport", "definition": 1}]}),
             json!({"saved": [{"name": "Raport", "definition": 2}]}), json!({"saved": [], "history": ["x"]})),
-            json!({"saved": [], "history": ["x"]}));
+            json!({"saved": [{"name": "Raport", "definition": 2}], "history": ["x"]}));
+        // But moving an unchanged one does not.
+        assert_eq!(merged("search_library", json!({"saved": [{"name": "a"}, {"name": "b"}]}),
+            json!({"saved": [{"name": "b"}, {"name": "a"}]}), json!({"saved": [{"name": "b"}]})), json!({"saved": [{"name": "b"}]}));
         assert_eq!(merged("favorite_directories", Value::Null, json!(["a"]), json!(["b"])), json!(["a", "b"]));
     }
 
@@ -237,7 +331,40 @@ mod tests {
         let server = |id: &str, name: &str, password: &str| json!({"profile_id": id, "display_name": name, "encrypted_password": password});
         assert_eq!(merged("network_resources", json!([server("1", "dom", ""), server("2", "praca", "")]),
             json!([server("1", "dom", "x"), server("2", "praca", "y"), server("3", "nowy", "")]), json!([server("1", "Dom", "")])),
-            json!([server("1", "Dom", "x"), server("3", "nowy", "")]));
+            json!([server("1", "Dom", "x"), server("2", "praca", "y"), server("3", "nowy", "")]));
+    }
+
+    #[test]
+    fn a_connection_added_in_both_windows_is_one() {
+        let server = |id: &str, host: &str, password: &str| json!({"profile_id": id, "protocol": "sftp", "host": host, "encrypted_password": password});
+        let remote = |id: &str| json!({"kind": "folder", "path": "/dane", "profile_id": id});
+        let document = |servers: Value, favorites: Value| json!({"network_resources": servers, "favorite_options": {"remote": favorites}});
+        let empty = document(json!([]), json!([]));
+        let mine = document(json!([server("A", "Dom", "")]), json!([remote("A")]));
+        let current = document(json!([server("B", "dom ", "hasło")]), json!([]));
+        let first = merge(&empty, &mine, &current);
+        assert_eq!(first["network_resources"], json!([server("B", "Dom", "hasło")]));
+        assert_eq!(first["favorite_options"]["remote"], json!([remote("B")]));
+        // This window keeps its identifier and later saves still find the connection.
+        let edited = document(json!([server("A", "Dom2", "nowe")]), json!([remote("A")]));
+        let second = merge(&mine, &edited, &first);
+        assert_eq!(second["network_resources"], json!([server("B", "Dom2", "nowe")]));
+        let removed = merge(&mine, &document(json!([]), json!([])), &first);
+        assert_eq!(removed["network_resources"], json!([]));
+        assert_eq!(removed["favorite_options"]["remote"], json!([]));
+    }
+
+    #[test]
+    fn a_favorite_named_here_survives_its_removal_elsewhere() {
+        let document = |folders: Value, label: Option<&str>| json!({"favorite_directories": folders, "favorite_options": {
+            "aliases": label.map(|label| json!({"favorite": {"kind": "folder", "path": "a"}, "label": label})).into_iter().collect::<Vec<_>>(),
+        }});
+        let base = document(json!(["a", "b"]), Some("Stara"));
+        let removed = document(json!(["b"]), None);
+        assert_eq!(merge(&base, &document(json!(["a", "b"]), Some("Nowa")), &removed), document(json!(["b", "a"]), Some("Nowa")));
+        let mut other = base.clone();
+        other["favorite_files"] = json!(["c"]);
+        assert_eq!(merge(&base, &other, &removed)["favorite_directories"], json!(["b"]));
     }
 
     #[test]
@@ -246,5 +373,11 @@ mod tests {
         assert_eq!(merged("quick_filters", json!([1, null, null]), json!([1, custom("a"), null]), json!([1, custom("b"), null])),
             json!([1, custom("a"), custom("b")]));
         assert_eq!(merged("quick_filters", json!([custom("a"), null]), json!([null, null]), json!([custom("a"), 2])), json!([null, 2]));
+        // With all digits taken a built-in filter gives its place, but not the one assigned just now.
+        let built_in = |kind: &str| json!({"type": "built_in", "kind": kind});
+        assert_eq!(merged("quick_filters", json!([null, built_in("audio"), custom("c"), null]),
+            json!([custom("a"), built_in("audio"), custom("c"), built_in("images")]),
+            json!([custom("b"), built_in("audio"), custom("c"), null])),
+            json!([custom("a"), custom("b"), custom("c"), built_in("images")]));
     }
 }

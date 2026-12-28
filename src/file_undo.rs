@@ -82,7 +82,41 @@ pub(super) enum PathChange {
     Updated(PathBuf),
 }
 
+/// Finds the moves of many paths at once. One comparison with every move
+/// for each row of long lists would stop the window for seconds.
+pub(super) struct Moves<'a> {
+    changes: &'a [PathChange],
+    places: HashMap<&'a Path, Vec<usize>>,
+}
+
+impl Moves<'_> {
+    /// The same result as `Changes::follow_moves`, also for a path moved more than once.
+    pub(super) fn follow(&self, path: &mut PathBuf) -> bool {
+        let mut next = 0;
+        let mut changed = false;
+        while let Some(index) = path.ancestors()
+            .filter_map(|folder| self.places.get(folder)?.iter().copied().find(|&index| index >= next)).min()
+        {
+            if let PathChange::Moved { from, to } = &self.changes[index] {
+                changed |= redirect_path(path, from, to);
+            }
+            next = index + 1;
+        }
+        changed
+    }
+}
+
 impl Changes {
+    pub(super) fn moves(&self) -> Moves<'_> {
+        let mut places: HashMap<&Path, Vec<usize>> = HashMap::new();
+        for (index, change) in self.0.iter().enumerate() {
+            if let PathChange::Moved { from, .. } = change {
+                places.entry(from).or_default().push(index);
+            }
+        }
+        Moves { changes: &self.0, places }
+    }
+
     pub(super) fn is_empty(&self) -> bool { self.0.is_empty() }
 
     pub(super) fn append(&mut self, other: Self) { self.0.extend(other.0); }
