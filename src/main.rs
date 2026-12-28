@@ -12965,6 +12965,12 @@ unsafe extern "system" fn archive_create_dialog_proc(
                             refuse_archive_options(state, reason, state.format_hwnd);
                             return 0;
                         }
+                        let password = read_window_text(state.password_hwnd);
+                        if let Some(reason) = archive_password_error(encrypted, !password.is_empty()) {
+                            let field = if encrypted { state.password_hwnd } else { state.encrypted_hwnd };
+                            refuse_archive_options(state, reason, field);
+                            return 0;
+                        }
                         let level_index =
                             SendMessageW(state.level_hwnd, CB_GETCURSEL, 0, 0).max(0) as usize;
                         let level = [0u8, 1, 5, 9].get(level_index).copied().unwrap_or(5);
@@ -12981,7 +12987,7 @@ unsafe extern "system" fn archive_create_dialog_proc(
                             compression_level: level,
                             encrypted,
                             encryption: encryption.to_string(),
-                            password: read_window_text(state.password_hwnd),
+                            password,
                             volume_size: read_window_text(state.volume_hwnd).trim().to_string(),
                         };
                         if let Some(reason) = archive_name_error(&archive_output_path(&state.base_dir, &options)) {
@@ -20294,6 +20300,14 @@ fn archive_create_option_error(
         return Some("Szyfrowanie jest dostępne dla 7z i zip.");
     }
     None
+}
+
+fn archive_password_error(encrypted: bool, has_password: bool) -> Option<&'static str> {
+    match (encrypted, has_password) {
+        (true, false) => Some("Podaj hasło albo odznacz Szyfruj archiwum."),
+        (false, true) => Some("Zaznacz Szyfruj archiwum albo wyczyść hasło."),
+        _ => None,
+    }
 }
 
 // 7-Zip would update an archive that already has this name.
