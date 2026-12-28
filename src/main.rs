@@ -6678,7 +6678,7 @@ impl AppState {
             self.notify("anulowano");
             return;
         };
-        let normalized = extension.trim().trim_start_matches('.').to_lowercase();
+        let normalized = extension.trim().trim_start_matches(['*', '.']).to_lowercase();
         if normalized.is_empty() {
             self.notify("rozszerzenie nie może być puste");
             return;
