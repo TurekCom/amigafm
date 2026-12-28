@@ -17,14 +17,16 @@ pub(super) struct Login {
 pub(super) enum Refusal {
     /// Windows keeps one account per server, and it already uses another one.
     OtherAccount,
+    /// The form has no password, and Windows does not know one for this user.
+    NoPassword,
     Error(String),
 }
 
 impl Login {
-    /// Without a full login Windows signs in on its own, also with a password it remembers.
+    /// Without a user name Windows signs in on its own, as before.
     pub(super) fn from_form(resource: &NetworkResource) -> Option<Self> {
         let username = resource.username.trim();
-        if resource.protocol != NetworkProtocol::Smb || resource.anonymous || username.is_empty() || resource.password.is_empty() {
+        if resource.protocol != NetworkProtocol::Smb || resource.anonymous || username.is_empty() {
             return None;
         }
         let share = resource
@@ -50,10 +52,13 @@ impl Login {
         self.connect_with(add_connection)
     }
 
-    fn connect_with(&self, add: impl FnOnce(&str, &str, &str) -> u32) -> Result<(), Refusal> {
-        match add(&self.target(), &self.username, &self.password) {
+    fn connect_with(&self, add: impl FnOnce(&str, &str, Option<&str>) -> u32) -> Result<(), Refusal> {
+        // An empty field means the password Windows has for this user, not an empty password.
+        let password = Some(self.password.as_str()).filter(|password| !password.is_empty());
+        match add(&self.target(), &self.username, password) {
             0 => Ok(()),
             1219 => Err(Refusal::OtherAccount),
+            86 | 1326 if password.is_none() => Err(Refusal::NoPassword),
             code => Err(Refusal::Error(self.explain(code))),
         }
     }
@@ -79,6 +84,13 @@ impl Login {
         }
     }
 
+    fn no_password_question(&self) -> Vec<String> {
+        vec![
+            format!("Połączenie nie ma hasła, a serwer {} nie przyjął logowania jako {}.", self.server, self.username),
+            "Możesz otworzyć zasób na koncie, które wybierze Windows. Aby zalogować się jako ten użytkownik, wpisz hasło w danych połączenia.".to_owned(),
+        ]
+    }
+
     fn other_account_question(&self) -> Vec<String> {
         vec![
             format!("Windows jest już połączony z serwerem {} na innym koncie i nie pozwala zalogować się drugi raz jako {}.", self.server, self.username),
@@ -88,14 +100,15 @@ impl Login {
 }
 
 /// Makes a connection without a drive letter. Windows forgets it after signing out.
-fn add_connection(target: &str, username: &str, password: &str) -> u32 {
+fn add_connection(target: &str, username: &str, password: Option<&str>) -> u32 {
     let mut target = wide(target);
-    let (username, password) = (wide(username), wide(password));
+    let (username, password) = (wide(username), password.map(wide));
     unsafe {
         let mut resource: NETRESOURCEW = std::mem::zeroed();
         resource.dwType = RESOURCETYPE_ANY;
         resource.lpRemoteName = target.as_mut_ptr();
-        WNetAddConnection2W(&resource, password.as_ptr(), username.as_ptr(), CONNECT_TEMPORARY)
+        let password = password.as_ref().map_or(std::ptr::null(), |password| password.as_ptr());
+        WNetAddConnection2W(&resource, password, username.as_ptr(), CONNECT_TEMPORARY)
     }
 }
 
@@ -117,13 +130,18 @@ impl super::AppState {
         );
         match result {
             Ok(Some((_, Ok(())))) => true,
-            Ok(Some((login, Err(Refusal::OtherAccount)))) => {
+            Ok(Some((login, Err(refusal @ (Refusal::OtherAccount | Refusal::NoPassword))))) => {
+                let (question, open) = if refusal == Refusal::OtherAccount {
+                    (login.other_account_question(), "&Otwórz na obecnym koncie")
+                } else {
+                    (login.no_password_question(), "&Otwórz na koncie z Windows")
+                };
                 super::show_choice_prompt(
                     self.hwnd,
                     "Logowanie do serwera",
-                    login.other_account_question(),
+                    question,
                     vec![
-                        DialogButton { id: ID_DIALOG_YES, label: "&Otwórz na obecnym koncie", is_default: true },
+                        DialogButton { id: ID_DIALOG_YES, label: open, is_default: true },
                         DialogButton { id: ID_DIALOG_CANCEL, label: "&Anuluj", is_default: false },
                     ],
                     Some(&self.nvda),
@@ -167,13 +185,20 @@ mod tests {
         ] {
             let login = Login::from_form(&form(directory)).unwrap();
             let result = login.connect_with(|share, username, password| {
-                assert_eq!((share, username, password), (target, "FIRMA\\jan", "taj ne"));
+                assert_eq!((share, username, password), (target, "FIRMA\\jan", Some("taj ne")));
                 0
             });
             assert_eq!(result, Ok(()));
         }
-        // Windows signs in on its own when the form has no full login.
-        assert!(Login::from_form(&NetworkResource { password: String::new(), ..form("dane") }).is_none());
+        // Windows looks for its own password of this user, and the user hears when it fails.
+        let login = Login::from_form(&NetworkResource { password: String::new(), ..form("dane") }).unwrap();
+        let result = login.connect_with(|_, username, password| {
+            assert_eq!((username, password), ("FIRMA\\jan", None));
+            1326
+        });
+        assert_eq!(result, Err(Refusal::NoPassword));
+        assert!(login.no_password_question()[0].contains("jako FIRMA\\jan"));
+        // Windows signs in on its own when the form has no user.
         assert!(Login::from_form(&NetworkResource { username: " ".to_owned(), ..form("dane") }).is_none());
         assert!(Login::from_form(&NetworkResource { anonymous: true, ..form("dane") }).is_none());
         assert!(Login::from_form(&NetworkResource { protocol: NetworkProtocol::Sftp, ..form("dane") }).is_none());
