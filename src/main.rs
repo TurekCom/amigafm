@@ -23327,6 +23327,13 @@ unsafe fn run_elevated_local_operation(operation: ElevatedLocalOperation) -> io:
 }
 
 unsafe fn run_elevated_local_request(operation: ElevatedLocalOperation) -> io::Result<Option<ElevatedLocalRequestFile>> {
+    // The folders of this window would stop the administrator process as well.
+    let _released: Vec<_> = match &operation {
+        ElevatedLocalOperation::Rename { source, .. } => std::slice::from_ref(source),
+        ElevatedLocalOperation::DeleteTargets { targets } => targets.as_slice(),
+        ElevatedLocalOperation::CopyMove { sources, move_mode: true, .. } => sources.as_slice(),
+        _ => &[],
+    }.iter().map(|path| panel_watch::release_below(path)).collect();
     let request_path = unique_temp_file_path("AmigaFmNativeElevated", "request.json")?;
     let request = ElevatedLocalRequestFile {
         operation,
@@ -24285,6 +24292,7 @@ fn delete_local_path(
     if progress.as_ref().is_some_and(|reporter| reporter.is_canceled()) {
         return Ok(OperationResult::Canceled);
     }
+    let _released = panel_watch::release_below(path);
     delete_local_entry(path, &fs::symlink_metadata(path)?, progress, changed)
 }
 

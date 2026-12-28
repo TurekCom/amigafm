@@ -1,5 +1,7 @@
 use super::*;
+use std::cell::Cell;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::{Condvar, MutexGuard, PoisonError};
 use windows_sys::Win32::{
     Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
     Storage::FileSystem::{
@@ -8,7 +10,7 @@ use windows_sys::Win32::{
         FindFirstChangeNotificationW, FindNextChangeNotification,
     },
     System::Threading::{
-        CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+        CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
     },
     UI::{
         Input::KeyboardAndMouse::IsWindowEnabled,
@@ -20,6 +22,74 @@ use windows_sys::Win32::{
 };
 
 const SETTLE: Duration = Duration::from_millis(350);
+const RELEASE_LIMIT: Duration = Duration::from_secs(2);
+
+fn event(manual_reset: i32) -> Option<OwnedHandle> {
+    unsafe {
+        let event = CreateEventW(null(), manual_reset, 0, null());
+        (!event.is_null()).then(|| OwnedHandle::from_raw_handle(event))
+    }
+}
+
+// A watcher holds its folder open, and Windows then refuses to rename, move or delete
+// any folder above it. Each open watcher is listed here so that it can be asked to let go.
+static LEASES: Mutex<Vec<Arc<Lease>>> = Mutex::new(Vec::new());
+
+struct Lease {
+    path: PathBuf,
+    state: Mutex<LeaseState>,
+    changed: Condvar,
+    // Wakes the watcher; set while somebody holds it back.
+    asked: Option<OwnedHandle>,
+}
+
+struct LeaseState {
+    open: bool,
+    holds: usize,
+}
+
+impl Lease {
+    fn lock(&self) -> MutexGuard<'_, LeaseState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn comparable(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy().to_lowercase();
+    PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+}
+
+/// Keeps the watchers in a folder away from it. They come back when this is dropped,
+/// whether the operation succeeded or not.
+pub(super) struct Released(Vec<Arc<Lease>>);
+
+pub(super) fn release_below(folder: &Path) -> Released {
+    let folder = comparable(folder);
+    let leases = LEASES.lock().unwrap_or_else(PoisonError::into_inner);
+    let below: Vec<_> = leases.iter().filter(|lease| lease.path.starts_with(&folder)).cloned().collect();
+    drop(leases);
+    for lease in &below {
+        lease.lock().holds += 1;
+        if let Some(asked) = &lease.asked {
+            unsafe { SetEvent(asked.as_raw_handle()) };
+        }
+    }
+    let deadline = Instant::now() + RELEASE_LIMIT;
+    for lease in &below {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let _ = lease.changed.wait_timeout_while(lease.lock(), left, |state| state.open);
+    }
+    Released(below)
+}
+
+impl Drop for Released {
+    fn drop(&mut self) {
+        for lease in &self.0 {
+            lease.lock().holds -= 1;
+            lease.changed.notify_all();
+        }
+    }
+}
 
 // A loader sleeps on a quiet folder until something changes, possibly for hours.
 // Canceling it therefore has to wake the thread, not only set the flag.
@@ -34,10 +104,6 @@ pub(super) struct LoadToken {
 
 impl LoadToken {
     pub(super) fn new(sort: PanelSort) -> Self {
-        let event = |manual_reset| unsafe {
-            let event = CreateEventW(null(), manual_reset, 0, null());
-            (!event.is_null()).then(|| OwnedHandle::from_raw_handle(event))
-        };
         Self {
             canceled: AtomicBool::new(false),
             wake: event(1),
@@ -70,22 +136,6 @@ impl LoadToken {
         }
     }
 
-    // Sleep while nobody can see the list. False means that the loader was canceled.
-    fn wait_until_shown(&self, owner: HWND) -> bool {
-        while !owner.is_null() && unsafe { IsIconic(owner) } != 0 {
-            if let (Some(wake), Some(shown)) = (&self.wake, &self.shown) {
-                let handles = [wake.as_raw_handle(), shown.as_raw_handle()];
-                unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-            } else {
-                self.pause(SETTLE);
-            }
-            if self.canceled.load(Ordering::Acquire) {
-                return false;
-            }
-        }
-        true
-    }
-
     // Sleep for a while. True means that the loader was canceled.
     fn pause(&self, time: Duration) -> bool {
         match &self.wake {
@@ -104,15 +154,25 @@ impl LoadToken {
 
 pub(super) struct Watch<'a> {
     path: &'a Path,
-    handle: HANDLE,
+    handle: Cell<HANDLE>,
+    lease: Arc<Lease>,
 }
 
 impl Drop for Watch<'_> {
     fn drop(&mut self) {
-        unsafe {
-            FindCloseChangeNotification(self.handle);
-        }
+        LEASES.lock().unwrap_or_else(PoisonError::into_inner).retain(|lease| !Arc::ptr_eq(lease, &self.lease));
+        self.close(&mut self.lease.lock());
     }
+}
+
+fn first_change(path: &Path) -> Option<HANDLE> {
+    let flags = FILE_NOTIFY_CHANGE_FILE_NAME
+        | FILE_NOTIFY_CHANGE_DIR_NAME
+        | FILE_NOTIFY_CHANGE_ATTRIBUTES
+        | FILE_NOTIFY_CHANGE_SIZE
+        | FILE_NOTIFY_CHANGE_LAST_WRITE;
+    let handle = unsafe { FindFirstChangeNotificationW(path_wide(path).as_ptr(), 0, flags) };
+    (handle != INVALID_HANDLE_VALUE).then_some(handle)
 }
 
 impl<'a> Watch<'a> {
@@ -120,34 +180,89 @@ impl<'a> Watch<'a> {
         if is_unc_path(path) || !file_details::is_local_volume(path) {
             return None;
         }
-        let flags = FILE_NOTIFY_CHANGE_FILE_NAME
-            | FILE_NOTIFY_CHANGE_DIR_NAME
-            | FILE_NOTIFY_CHANGE_ATTRIBUTES
-            | FILE_NOTIFY_CHANGE_SIZE
-            | FILE_NOTIFY_CHANGE_LAST_WRITE;
-        let handle = unsafe { FindFirstChangeNotificationW(path_wide(path).as_ptr(), 0, flags) };
-        if handle == INVALID_HANDLE_VALUE {
-            return None;
+        let handle = first_change(path)?;
+        let lease = Arc::new(Lease {
+            path: comparable(path),
+            state: Mutex::new(LeaseState { open: true, holds: 0 }),
+            changed: Condvar::new(),
+            asked: event(1),
+        });
+        LEASES.lock().unwrap_or_else(PoisonError::into_inner).push(lease.clone());
+        Some(Self { path, handle: Cell::new(handle), lease })
+    }
+
+    fn close(&self, state: &mut LeaseState) {
+        let handle = self.handle.replace(INVALID_HANDLE_VALUE);
+        if handle != INVALID_HANDLE_VALUE {
+            unsafe { FindCloseChangeNotification(handle) };
         }
-        Some(Self { path, handle })
+        state.open = false;
+        self.lease.changed.notify_all();
+    }
+
+    // Let go of the folder while somebody works on a folder above it. True means that
+    // changes may have been missed, None that the loader was canceled or the folder is gone.
+    fn step_aside(&self, token: &LoadToken) -> Option<bool> {
+        let mut state = self.lease.lock();
+        if state.holds == 0 {
+            return Some(false);
+        }
+        self.close(&mut state);
+        // A replaced folder can be missing for a moment after its watcher is let back.
+        let mut attempts = 20;
+        while attempts > 0 {
+            if token.canceled.load(Ordering::Acquire) {
+                return None;
+            }
+            if state.holds == 0 {
+                if let Some(handle) = first_change(self.path) {
+                    self.handle.set(handle);
+                    state.open = true;
+                    if let Some(asked) = &self.lease.asked {
+                        unsafe { ResetEvent(asked.as_raw_handle()) };
+                    }
+                    return Some(true);
+                }
+                attempts -= 1;
+            }
+            state = self.lease.changed.wait_timeout(state, Duration::from_millis(100))
+                .unwrap_or_else(PoisonError::into_inner).0;
+        }
+        None
+    }
+
+    // Sleep while nobody can see the list. False means that the loader has to end.
+    fn wait_until_shown(&self, token: &LoadToken, owner: HWND) -> bool {
+        while !owner.is_null() && unsafe { IsIconic(owner) } != 0 {
+            if let (Some(wake), Some(shown), Some(asked)) = (&token.wake, &token.shown, &self.lease.asked) {
+                let handles = [wake.as_raw_handle(), shown.as_raw_handle(), asked.as_raw_handle()];
+                unsafe { WaitForMultipleObjects(3, handles.as_ptr(), 0, INFINITE) };
+            } else {
+                token.pause(SETTLE);
+            }
+            if token.canceled.load(Ordering::Acquire) || self.step_aside(token).is_none() {
+                return false;
+            }
+        }
+        true
     }
 
     fn changed(&self) -> bool {
-        unsafe { WaitForSingleObject(self.handle, 0) == WAIT_OBJECT_0 }
+        unsafe { WaitForSingleObject(self.handle.get(), 0) == WAIT_OBJECT_0 }
     }
 
-    // Sleep until the folder changes. False means that the loader was canceled.
+    // Sleep until the folder changes. False means that the loader was canceled or asked to let go.
     fn wait_for_change(&self, token: &LoadToken) -> bool {
-        let Some(wake) = &token.wake else {
-            while !token.pause(SETTLE) {
+        let (Some(wake), Some(asked)) = (&token.wake, &self.lease.asked) else {
+            while !token.pause(SETTLE) && self.lease.lock().holds == 0 {
                 if self.changed() {
                     return true;
                 }
             }
             return false;
         };
-        let handles = [wake.as_raw_handle(), self.handle];
-        unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) == WAIT_OBJECT_0 + 1 }
+        let handles = [wake.as_raw_handle(), self.handle.get(), asked.as_raw_handle()];
+        unsafe { WaitForMultipleObjects(3, handles.as_ptr(), 0, INFINITE) == WAIT_OBJECT_0 + 1 }
     }
 
     // Keep the original loader alive. Its cancellation token and generation also
@@ -168,14 +283,19 @@ impl<'a> Watch<'a> {
         // The notification fires once and then stays quiet until it is armed again.
         let mut armed = true;
         while !cancel.load(Ordering::Relaxed) {
+            match self.step_aside(token) {
+                None => break,
+                Some(true) => (dirty, armed) = (true, true),
+                Some(false) => {}
+            }
             if !dirty {
                 if !self.wait_for_change(token) {
-                    break;
+                    continue;
                 }
                 dirty = true;
                 armed = false;
             }
-            if !token.wait_until_shown(owner) {
+            if !self.wait_until_shown(token, owner) {
                 break;
             }
             // Do not wait forever for a quiet folder during a download.
@@ -225,7 +345,7 @@ impl<'a> Watch<'a> {
     }
 
     fn arm(&self) -> bool {
-        unsafe { FindNextChangeNotification(self.handle) != 0 }
+        unsafe { FindNextChangeNotification(self.handle.get()) != 0 }
     }
 }
 
@@ -498,6 +618,47 @@ mod tests {
         assert!(next().unwrap().is_empty());
         token.cancel();
         task.join().unwrap();
+    }
+
+    #[test]
+    fn a_watched_folder_does_not_block_operations_on_the_folders_above() {
+        let dir = tempfile::tempdir().unwrap();
+        let album = dir.path().join("Album");
+        let disc = album.join("CD1");
+        fs::create_dir_all(&disc).unwrap();
+        let token = Arc::new(LoadToken::new(PanelSort::default()));
+        let (stop, watched) = (token.clone(), disc.clone());
+        let (tx, rx) = mpsc::channel();
+        let task = thread::spawn(move || {
+            let watcher = Watch::open(&watched).expect("local folder");
+            tx.send(0).unwrap();
+            watcher.run(&stop, null_mut(), false, false, |rows, _| tx.send(rows.len()).is_ok());
+        });
+        let next = || rx.recv_timeout(Duration::from_secs(20)).expect("folder update");
+        next();
+        let moved = dir.path().join("Nowy album");
+        // The handle of the watcher really is in the way.
+        assert_eq!(fs::rename(&album, &moved).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+        // A failed operation leaves the watcher working.
+        fs::write(&moved, b"occupied").unwrap();
+        assert!(transfer_io::rename_new(&album, &moved).is_err());
+        assert_eq!(next(), 0);
+        fs::write(disc.join("1.txt"), b"").unwrap();
+        while next() != 1 {}
+        fs::remove_file(&moved).unwrap();
+
+        transfer_io::rename_new(&album, &moved).unwrap();
+        // The folder comes back under its name, for example when it is replaced or undone.
+        transfer_io::rename_new(&moved, &album).unwrap();
+        fs::write(disc.join("2.txt"), b"").unwrap();
+        while next() != 2 {}
+
+        assert!(delete_local_path(&album, &mut None, &mut false).unwrap() == OperationResult::Done);
+        assert!(!album.exists());
+        token.cancel();
+        task.join().unwrap();
+        assert!(LEASES.lock().unwrap().iter().all(|lease| lease.path != comparable(&disc)));
     }
 
     #[test]

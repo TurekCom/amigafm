@@ -386,6 +386,7 @@ pub(super) fn path_exists(path: &Path) -> io::Result<bool> {
 }
 
 pub(super) fn rename_new(source: &Path, target: &Path) -> io::Result<()> {
+    let _released = super::panel_watch::release_below(source);
     let source = path_wide(&rename_path(source)?);
     let target = path_wide(&rename_path(target)?);
     if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } == 0 {
@@ -397,6 +398,7 @@ pub(super) fn rename_new(source: &Path, target: &Path) -> io::Result<()> {
 pub(super) fn rename_checked_for_undo(
     source: &Path, target: &Path, expected: &LocalPathState, expected_parent: &LocalPathState,
 ) -> io::Result<()> {
+    let _released = super::panel_watch::release_below(source);
     let parent = target.parent().ok_or_else(|| io::Error::other("Brak poprzedniego folderu"))?;
     let name = target.file_name().ok_or_else(|| io::Error::other("Brak poprzedniej nazwy"))?;
     let folder = open_undo_parent(parent, expected_parent)?;
