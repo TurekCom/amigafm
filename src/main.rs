@@ -85,6 +85,7 @@ mod transfer_preparation;
 mod windows_actions;
 mod worker_process;
 mod wide_search;
+mod word_numbering;
 use clipboard_files::{AppClipboardState, ClipboardEntry, ClipboardOperation, RemoteClipboardStaging};
 use panel_sort::{EntryDate, PanelSort, SortBy};
 

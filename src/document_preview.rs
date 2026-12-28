@@ -1,17 +1,18 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pulldown_cmark::{Options, Parser, html};
-use html5ever::tokenizer::{BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer};
+use html5ever::tokenizer::{BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer};
 use roxmltree::{Document as Xml, Node, ParsingOptions};
 use zip::ZipArchive;
 use super::text_decoding::{Decoded, decode};
 use super::transfer_io::WorkingFile;
+use super::word_numbering::{Item, Numbering, Shape, written};
 
 const XML_LIMIT: u64 = 4 * 1024 * 1024;
 pub(super) const HTML_LIMIT: usize = 900 * 1024;
@@ -316,6 +317,8 @@ fn html_sanitizer() -> ammonia::Builder<'static> {
             "summary",
         ])
         .add_generic_attributes(["id", "lang", "dir"])
+        .add_tag_attributes("ol", ["type"])
+        .add_tag_attributes("li", ["value"])
         .add_tag_attributes("nav", ["aria-label"])
         .add_tag_attribute_values("h2", "tabindex", ["-1"])
         .add_tag_attribute_values("span", "tabindex", ["-1"])
@@ -329,9 +332,37 @@ struct PlainHtml {
     space: bool,
     blank_lines: usize,
     preformatted: bool,
+    numbered: bool,
+    // The kind and the next number of every open list, nothing for bullets.
+    lists: Vec<Option<(String, u32)>>,
+    after_number: bool,
 }
 
 impl PlainHtml {
+    fn list_tag(&mut self, tag: &Tag) {
+        let attribute = |name: &str| tag.attrs.iter().find(|attr| &*attr.name.local == name).map(|attr| attr.value.to_string());
+        let number = |name| attribute(name).and_then(|value| value.parse::<u32>().ok());
+        match (tag.name.as_ref(), tag.kind) {
+            (_, TagKind::EndTag) => { self.lists.pop(); }
+            ("ol", _) => self.lists.push(Some((attribute("type").unwrap_or_default(), number("start").unwrap_or(1)))),
+            _ => self.lists.push(None),
+        }
+    }
+
+    fn item(&mut self, tag: &Tag) {
+        let value = tag.attrs.iter().find(|attr| &*attr.name.local == "value").and_then(|attr| attr.value.parse().ok());
+        if let Some(Some((kind, next))) = self.lists.last_mut() {
+            let number = value.unwrap_or(*next);
+            *next = number.saturating_add(1);
+            let format = match kind.as_str() {
+                "a" => "lowerLetter", "A" => "upperLetter", "i" => "lowerRoman", "I" => "upperRoman", _ => "decimal",
+            };
+            let label = format!("{}. ", written(number, format));
+            self.write(&label);
+            self.after_number = true;
+        }
+    }
+
     fn write(&mut self, text: &str) {
         for ch in text.chars() {
             if !self.preformatted && ch.is_whitespace() {
@@ -345,6 +376,7 @@ impl PlainHtml {
             }
             self.blank_lines = 0;
             self.space = false;
+            self.after_number = false;
             self.text.push(ch);
         }
     }
@@ -358,6 +390,9 @@ impl TokenSink for PlainHtmlSink {
 
     fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
         let mut output = self.0.borrow_mut();
+        if let Token::TagToken(tag) = &token && matches!(tag.name.as_ref(), "ol" | "ul") {
+            output.list_tag(tag);
+        }
         match token {
             Token::CharacterTokens(text) => output.write(&text),
             Token::TagToken(tag) => match (tag.name.as_ref(), tag.kind) {
@@ -366,9 +401,14 @@ impl TokenSink for PlainHtmlSink {
                     output.preformatted = kind == TagKind::StartTag;
                 }
                 ("p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "div" | "section"
-                | "article" | "blockquote" | "ul" | "ol" | "table", _) => output.blank_lines = 2,
+                | "article" | "blockquote" | "ul" | "ol" | "table", _) => {
+                    if !output.after_number { output.blank_lines = 2; }
+                }
                 ("br", TagKind::StartTag) | ("li" | "tr", _) => {
                     output.blank_lines = output.blank_lines.max(1);
+                    if output.numbered && &*tag.name == "li" && tag.kind == TagKind::StartTag {
+                        output.item(&tag);
+                    }
                 }
                 ("td" | "th", TagKind::EndTag) => output.space = true,
                 ("img", TagKind::StartTag) => {
@@ -389,9 +429,13 @@ impl TokenSink for PlainHtmlSink {
 }
 
 pub(super) fn html_to_text(markup: &str) -> String {
+    plain_text(markup, true)
+}
+
+fn plain_text(markup: &str, numbered: bool) -> String {
     let input = BufferQueue::default();
     input.push_back(clean_html(markup).to_string().into());
-    let tokenizer = Tokenizer::new(PlainHtmlSink::default(), Default::default());
+    let tokenizer = Tokenizer::new(PlainHtmlSink(RefCell::new(PlainHtml { numbered, ..PlainHtml::default() })), Default::default());
     let _ = tokenizer.feed(&input);
     tokenizer.end();
     tokenizer.sink.0.into_inner().text.trim().replace('\n', "\r\n")
@@ -538,7 +582,7 @@ pub(super) fn visit_epub_text(
         if loaded > 64 * 1024 * 1024 {
             return Err(io::Error::other("EPUB przekracza rozmiar obsługiwany przez odczyt statystyk."));
         }
-        visit(&html_to_text(&decode(&chapter, true, false).text))?;
+        visit(&plain_text(&decode(&chapter, true, false).text, false))?;
     }
     Ok(())
 }
@@ -652,17 +696,25 @@ pub(super) fn from_docx(reader: impl Read + Seek, title: &str) -> io::Result<Doc
     let body = part(&mut archive, "word/document.xml")?
         .ok_or_else(|| io::Error::other("Brak głównej części dokumentu Word."))?;
     let styles = part(&mut archive, "word/styles.xml")?;
-    let links = part(&mut archive, "word/_rels/document.xml.rels")?;
     let numbering = part(&mut archive, "word/numbering.xml")?;
+    let mut read = |path: &str| part(&mut archive, path);
+    let links = [
+        read("word/_rels/document.xml.rels")?,
+        read("word/_rels/footnotes.xml.rels")?,
+        read("word/_rels/endnotes.xml.rels")?,
+    ];
+    let notes = [read("word/footnotes.xml")?, read("word/endnotes.xml")?];
     let body = parse_xml(&body)?;
     let styles = styles.as_deref().map(parse_xml).transpose()?;
-    let links = links.as_deref().map(parse_xml).transpose()?;
     let numbering = numbering.as_deref().map(parse_xml).transpose()?;
-    let render = Word::new(styles.as_ref(), links.as_ref(), numbering.as_ref());
+    let links = links.iter().map(|part| part.as_deref().map(parse_xml).transpose()).collect::<io::Result<Vec<_>>>()?;
+    let notes = notes.iter().map(|part| part.as_deref().map(parse_xml).transpose()).collect::<io::Result<Vec<_>>>()?;
+    let render = Word::new(body.root_element(), styles.as_ref(), &links, numbering.as_ref(), &notes);
     let body = child(body.root_element(), "body")
         .ok_or_else(|| io::Error::other("Brak treści dokumentu Word."))?;
     let mut markup = String::new();
     render.blocks(body, &mut markup, 0)?;
+    render.notes(&mut markup)?;
     build_document(title, &markup, None, None, false)
 }
 
@@ -675,60 +727,127 @@ fn parse_xml(input: &str) -> io::Result<Xml<'_>> {
     Xml::parse_with_options(input, options).map_err(io::Error::other)
 }
 
-fn child<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'input>> {
+pub(super) fn child<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'input>> {
     node.children().find(|node| node.has_tag_name(name))
 }
 
-fn attr<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<&'a str> {
+pub(super) fn attr<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<&'a str> {
     node.attributes()
         .find(|attr| attr.name() == name)
         .map(|attr| attr.value())
 }
 
-fn value<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<&'a str> {
+pub(super) fn value<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<&'a str> {
     child(node, name).and_then(|node| attr(node, "val"))
+}
+
+// Footnotes and endnotes, in the order used by the arrays of parts.
+const NOTE_KINDS: [(&str, &str, &str); 2] = [
+    ("footnote", "Przypisy dolne", "decimal"),
+    ("endnote", "Przypisy końcowe", "lowerRoman"),
+];
+
+struct Note<'a, 'input> {
+    kind: usize,
+    label: String,
+    node: Node<'a, 'input>,
+}
+
+struct OpenList {
+    level: usize,
+    tag: &'static str,
+    kind: &'static str,
+    next: u32,
 }
 
 struct Word<'a, 'input> {
     styles: HashMap<&'a str, Node<'a, 'input>>,
-    links: HashMap<&'a str, &'a str>,
-    numbering: HashMap<&'a str, &'a str>,
-    abstract_numbering: HashMap<&'a str, Node<'a, 'input>>,
+    // The links of the document itself, then of its footnotes and endnotes.
+    links: Vec<HashMap<&'a str, &'a str>>,
+    part: Cell<usize>,
+    numbering: Numbering<'a, 'input>,
+    note_sources: Vec<HashMap<&'a str, Node<'a, 'input>>>,
+    note_formats: [&'a str; 2],
+    notes: RefCell<Vec<Note<'a, 'input>>>,
 }
 
 impl<'a, 'input: 'a> Word<'a, 'input> {
     fn new(
+        root: Node<'a, 'input>,
         styles: Option<&'a Xml<'input>>,
-        links: Option<&'a Xml<'input>>,
+        links: &'a [Option<Xml<'input>>],
         numbering: Option<&'a Xml<'input>>,
+        notes: &'a [Option<Xml<'input>>],
     ) -> Self {
         let nodes = |source: Option<&'a Xml<'input>>| {
             source
                 .into_iter()
                 .flat_map(|xml| xml.root_element().children())
         };
+        let format = |kind: usize| {
+            let (tag, _, usual) = NOTE_KINDS[kind];
+            let settings = if tag == "footnote" { "footnotePr" } else { "endnotePr" };
+            root.descendants().filter(|node| node.has_tag_name(settings)).find_map(|node| value(node, "numFmt")).unwrap_or(usual)
+        };
         Self {
             styles: nodes(styles)
                 .filter(|node| node.has_tag_name("style"))
                 .filter_map(|node| Some((attr(node, "styleId")?, node)))
                 .collect(),
-            links: nodes(links)
+            links: links.iter().map(|links| nodes(links.as_ref())
                 .filter(|node| {
                     node.has_tag_name("Relationship")
                         && attr(*node, "TargetMode") == Some("External")
                         && attr(*node, "Type").is_some_and(|kind| kind.ends_with("/hyperlink"))
                 })
                 .filter_map(|node| Some((attr(node, "Id")?, attr(node, "Target")?)))
-                .collect(),
-            numbering: nodes(numbering)
-                .filter(|node| node.has_tag_name("num"))
-                .filter_map(|node| Some((attr(node, "numId")?, value(node, "abstractNumId")?)))
-                .collect(),
-            abstract_numbering: nodes(numbering)
-                .filter(|node| node.has_tag_name("abstractNum"))
-                .filter_map(|node| Some((attr(node, "abstractNumId")?, node)))
-                .collect(),
+                .collect()).collect(),
+            part: Cell::new(0),
+            numbering: Numbering::new(nodes(numbering)),
+            note_sources: notes.iter().zip(NOTE_KINDS).map(|(notes, (tag, ..))| nodes(notes.as_ref())
+                .filter(|node| node.has_tag_name(tag))
+                .filter_map(|node| Some((attr(node, "id")?, node)))
+                .collect()).collect(),
+            note_formats: [format(0), format(1)],
+            notes: RefCell::default(),
         }
+    }
+
+    fn note_reference(&self, node: Node<'a, 'input>, kind: usize, out: &mut String) {
+        let Some(&source) = attr(node, "id").and_then(|id| self.note_sources.get(kind)?.get(id)) else { return; };
+        let mut notes = self.notes.borrow_mut();
+        // A mark typed by the author follows in the text and is not counted.
+        let own_mark = attr(node, "customMarkFollows").is_some_and(|value| !matches!(value, "0" | "false"));
+        let label = if own_mark {
+            "*".to_owned()
+        } else {
+            let earlier = notes.iter().filter(|note| note.kind == kind && note.label != "*").count();
+            written(earlier as u32 + 1, self.note_formats[kind])
+        };
+        notes.push(Note { kind, label: label.clone(), node: source });
+        let number = notes.len();
+        let _ = write!(out, "<a id=\"odsylacz-{number}\" href=\"#przypis-{number}\">[{}]</a>", escape(&label));
+    }
+
+    fn notes(&self, out: &mut String) -> io::Result<()> {
+        let mut sections = [String::new(), String::new()];
+        let mut index = 0;
+        // A note can itself refer to another one.
+        while let Some((kind, label, node)) = self.notes.borrow().get(index).map(|note| (note.kind, note.label.clone(), note.node)) {
+            index += 1;
+            self.part.set(kind + 1);
+            let mut text = String::new();
+            self.blocks(node, &mut text, 0)?;
+            let back = format!("<p><span id=\"przypis-{index}\" tabindex=\"-1\"></span><a href=\"#odsylacz-{index}\">[{}]</a> ", escape(&label));
+            match text.strip_prefix("<p>") {
+                Some(rest) => sections[kind].extend([back.as_str(), rest]),
+                None => sections[kind].extend([back.as_str(), "</p>", &text]),
+            }
+        }
+        for (section, (_, title, _)) in sections.iter().zip(NOTE_KINDS).filter(|(section, _)| !section.is_empty()) {
+            let _ = write!(out, "<section><h2>{title}</h2>{section}</section>");
+        }
+        Ok(())
     }
 
     fn heading(&self, properties: Node<'a, 'input>) -> Option<usize> {
@@ -759,21 +878,60 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
         None
     }
 
-    fn list(&self, properties: Node<'a, 'input>) -> Option<(&'a str, &'a str, &'static str)> {
-        let numbering = child(properties, "numPr")?;
-        let id = value(numbering, "numId").filter(|id| *id != "0")?;
-        let level = value(numbering, "ilvl").unwrap_or("0");
-        let ordered = self
-            .numbering
-            .get(id)
-            .and_then(|id| self.abstract_numbering.get(id))
-            .and_then(|node| {
-                node.children()
-                    .find(|node| node.has_tag_name("lvl") && attr(*node, "ilvl") == Some(level))
-            })
-            .and_then(|node| value(node, "numFmt"))
-            .is_some_and(|format| !matches!(format, "bullet" | "none"));
-        Some((id, level, if ordered { "ol" } else { "ul" }))
+    // Counts the paragraph when it is numbered directly or through its style.
+    fn list(&self, properties: Node<'a, 'input>) -> Option<(usize, Item)> {
+        let style = value(properties, "pStyle");
+        let own = child(properties, "numPr");
+        let mut list = own.and_then(|node| value(node, "numId"));
+        let mut level = own.and_then(|node| value(node, "ilvl")).and_then(|level| level.parse().ok());
+        let mut id = style;
+        for _ in 0..16 {
+            let Some((name, node)) = id.filter(|_| list.is_none()).and_then(|id| Some((id, *self.styles.get(id)?))) else { break; };
+            if let Some(node) = child(node, "pPr").and_then(|node| child(node, "numPr")) {
+                list = value(node, "numId");
+                level = level.or_else(|| {
+                    let tied = |style| self.numbering.style_level(list?, style, &self.styles);
+                    tied(style?).or_else(|| tied(name)).or_else(|| value(node, "ilvl")?.parse().ok())
+                });
+            }
+            id = value(node, "basedOn");
+        }
+        let list = list.filter(|id| *id != "0")?;
+        let level = level.unwrap_or(0);
+        Some((level, self.numbering.next(list, level, &self.styles)))
+    }
+
+    fn close_lists(open: &mut Vec<OpenList>, level: usize, out: &mut String) {
+        while let Some(list) = open.pop_if(|list| list.level >= level) {
+            let _ = write!(out, "</li></{}>", list.tag);
+        }
+    }
+
+    fn open_item(open: &mut Vec<OpenList>, level: usize, shape: &Shape, out: &mut String) {
+        let (tag, kind, number) = match *shape {
+            Shape::Number { kind, number } => ("ol", kind, number),
+            _ => ("ul", "", 0),
+        };
+        Self::close_lists(open, level + 1, out);
+        if let Some(list) = open.last_mut().filter(|list| list.level == level && list.tag == tag && list.kind == kind) {
+            if number == list.next {
+                out.push_str("</li><li>");
+            } else {
+                let _ = write!(out, "</li><li value=\"{number}\">");
+            }
+            list.next = number + u32::from(tag == "ol");
+            return;
+        }
+        Self::close_lists(open, level, out);
+        let _ = write!(out, "<{tag}");
+        if tag == "ol" && kind != "1" {
+            let _ = write!(out, " type=\"{kind}\"");
+        }
+        if tag == "ol" && number != 1 {
+            let _ = write!(out, " start=\"{number}\"");
+        }
+        out.push_str("><li>");
+        open.push(OpenList { level, tag, kind, next: number + u32::from(tag == "ol") });
     }
 
     fn blocks(&self, parent: Node<'a, 'input>, out: &mut String, depth: usize) -> io::Result<()> {
@@ -782,32 +940,38 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
                 "Dokument zawiera zbyt wiele zagnieżdżonych elementów.",
             ));
         }
-        let mut active_list = None;
+        let mut open = Vec::new();
         for node in parent.children().filter(Node::is_element) {
-            let properties = child(node, "pPr");
-            let list = properties.and_then(|p| self.list(p));
-            if list != active_list {
-                if let Some((_, _, tag)) = active_list {
-                    out.push_str(&format!("</{tag}>"));
-                }
-                if let Some((_, _, tag)) = list {
-                    out.push_str(&format!("<{tag}>"));
-                }
-                active_list = list;
+            let paragraph = node.has_tag_name("p");
+            let properties = child(node, "pPr").filter(|_| paragraph);
+            let heading = properties.and_then(|p| self.heading(p));
+            let item = properties.and_then(|p| self.list(p));
+            let list_level = item.as_ref().filter(|_| heading.is_none()).map(|(level, _)| *level);
+            if !paragraph && matches!(node.tag_name().name(), "sectPr" | "bookmarkStart" | "bookmarkEnd" | "proofErr") {
+                continue;
+            }
+            if list_level.is_none() {
+                Self::close_lists(&mut open, 0, out);
             }
             match node.tag_name().name() {
-                "p" => {
-                    let tag = if list.is_some() {
-                        "li".to_owned()
-                    } else if let Some(level) = properties.and_then(|p| self.heading(p)) {
-                        format!("h{level}")
-                    } else {
-                        "p".to_owned()
-                    };
-                    out.push_str(&format!("<{tag}>"));
-                    self.inline(node, out, 0)?;
-                    out.push_str(&format!("</{tag}>"));
-                }
+                "p" => match (item, list_level) {
+                    (Some((level, Item { shape: shape @ (Shape::Bullet | Shape::Number { .. }), .. })), Some(_)) => {
+                        Self::open_item(&mut open, level, &shape, out);
+                        self.inline(node, out, 0)?;
+                    }
+                    (item, _) => {
+                        if let Some(level) = list_level {
+                            Self::close_lists(&mut open, level, out);
+                        }
+                        let tag = heading.map_or_else(|| "p".to_owned(), |level| format!("h{level}"));
+                        let _ = write!(out, "<{tag}>");
+                        if let Some((_, item)) = item.filter(|(_, item)| !item.label.is_empty()) {
+                            let _ = write!(out, "{} ", escape(&item.label));
+                        }
+                        self.inline(node, out, 0)?;
+                        let _ = write!(out, "</{tag}>");
+                    }
+                },
                 "tbl" => {
                     out.push_str("<table><tbody>");
                     for row in node.children().filter(|node| node.has_tag_name("tr")) {
@@ -842,9 +1006,7 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
                 ));
             }
         }
-        if let Some((_, _, tag)) = active_list {
-            out.push_str(&format!("</{tag}>"));
-        }
+        Self::close_lists(&mut open, 0, out);
         Ok(())
     }
 
@@ -866,7 +1028,7 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
                 }
                 "hyperlink" => {
                     let link = attr(node, "id")
-                        .and_then(|id| self.links.get(id))
+                        .and_then(|id| self.links.get(self.part.get())?.get(id))
                         .map(|url| (*url).to_owned())
                         .or_else(|| attr(node, "anchor").map(|anchor| format!("#{anchor}")));
                     if let Some(url) = link.as_ref() {
@@ -880,6 +1042,8 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
                 "r" | "smartTag" | "ins" | "fldSimple" | "sdt" | "sdtContent" => {
                     self.inline(node, out, depth + 1)?
                 }
+                "footnoteReference" => self.note_reference(node, 0, out),
+                "endnoteReference" => self.note_reference(node, 1, out),
                 "drawing" => {
                     if let Some(description) = node
                         .descendants()
@@ -1106,6 +1270,93 @@ mod tests {
         assert!(from_epub(book(&[declared, guessed]), "K").unwrap().html.contains("<main><p>Uwaga: "));
         let (html, warning) = whole_epub(book(&[declared, guessed]), "K").unwrap();
         assert!(html.matches("śnieg").count() == 2 && !html.contains("Uwaga") && warning.is_some());
+    }
+
+    const W: &str = "xmlns:w='urn:w' xmlns:r='urn:r'";
+
+    fn word(body: &str, numbering: &str, styles: &str, more: &[(&str, &str)]) -> String {
+        let document = format!("<w:document {W}><w:body>{body}</w:body></w:document>");
+        let numbering = format!("<w:numbering {W}>{numbering}</w:numbering>");
+        let styles = format!("<w:styles {W}>{styles}</w:styles>");
+        let mut parts = vec![("word/document.xml", document.as_bytes()), ("word/numbering.xml", numbering.as_bytes()),
+            ("word/styles.xml", styles.as_bytes())];
+        parts.extend(more.iter().map(|(path, text)| (*path, text.as_bytes())));
+        let html = from_docx(package(&parts), "Umowa").unwrap().html;
+        let start = html.find("<main>").unwrap() + 6;
+        html[start..html.find("</main>").unwrap()].to_owned()
+    }
+
+    fn item(list: u8, level: u8, text: &str) -> String {
+        format!("<w:p><w:pPr><w:numPr><w:ilvl w:val='{level}'/><w:numId w:val='{list}'/></w:numPr></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>")
+    }
+
+    fn paragraph(style: &str, text: &str) -> String {
+        format!("<w:p><w:pPr><w:pStyle w:val='{style}'/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>")
+    }
+
+    fn level(number: u8, format: &str, text: &str, more: &str) -> String {
+        format!("<w:lvl w:ilvl='{number}'>{more}<w:numFmt w:val='{format}'/><w:lvlText w:val='{text}'/></w:lvl>")
+    }
+
+    fn lists(levels: &str, more: &str) -> String {
+        format!("<w:abstractNum w:abstractNumId='0'>{levels}</w:abstractNum><w:num w:numId='1'><w:abstractNumId w:val='0'/></w:num>{more}")
+    }
+
+    #[test]
+    fn docx_numbers_continue_over_levels_and_interrupting_paragraphs() {
+        let levels = [level(0, "decimal", "%1.", ""), level(1, "lowerLetter", "%2)", "")].concat();
+        let body = [item(1, 0, "Raz"), item(1, 1, "A"), item(1, 1, "B"), item(1, 0, "Dwa"),
+            paragraph("", "Zwykły"), item(1, 0, "Trzy"), item(1, 1, "Znowu A")].concat();
+        let html = word(&body, &lists(&levels, ""), "", &[]);
+        assert_eq!(html, "<ol><li>Raz<ol type=\"a\"><li>A</li><li>B</li></ol></li><li>Dwa</li></ol>\
+            <p>Zwykły</p><ol start=\"3\"><li>Trzy<ol type=\"a\"><li>Znowu A</li></ol></li></ol>");
+        assert_eq!(html_to_text(&html), "1. Raz\r\n\r\na. A\r\nb. B\r\n\r\n2. Dwa\r\n\r\nZwykły\r\n\r\n3. Trzy\r\n\r\na. Znowu A");
+        let markdown = html_to_markdown(&html).unwrap();
+        assert!(markdown.contains("1.  Raz") && markdown.contains("2.  Dwa") && markdown.contains("3.  Trzy"), "{markdown}");
+    }
+
+    #[test]
+    fn docx_numbers_honor_start_overrides_and_shared_definitions() {
+        let levels = [level(0, "upperRoman", "%1.", "<w:start w:val='4'/>"),
+            level(1, "decimal", "%2.", "<w:lvlRestart w:val='0'/>")].concat();
+        let more = "<w:num w:numId='2'><w:abstractNumId w:val='0'/><w:lvlOverride w:ilvl='0'><w:startOverride w:val='9'/></w:lvlOverride></w:num>\
+            <w:num w:numId='3'><w:abstractNumId w:val='0'/></w:num>";
+        let body = [item(1, 0, "x"), item(1, 1, "x"), item(3, 0, "x"), item(1, 1, "x"), item(2, 0, "x"), item(2, 0, "x")].concat();
+        assert_eq!(word(&body, &lists(&levels, more), "", &[]),
+            "<ol type=\"I\" start=\"4\"><li>x<ol><li>x</li></ol></li><li>x<ol start=\"2\"><li>x</li></ol></li><li value=\"9\">x</li><li>x</li></ol>");
+    }
+
+    #[test]
+    fn docx_numbering_from_styles_reaches_headings_and_labels_without_an_html_form() {
+        let levels = [level(0, "decimal", "§ %1.", "<w:pStyle w:val='Heading1'/>"),
+            level(1, "decimal", "%1.%2.", "<w:pStyle w:val='Ust'/>"), level(2, "bullet", "-", "")].concat();
+        let styles = "<w:style w:styleId='Heading1'><w:pPr><w:numPr><w:numId w:val='1'/></w:numPr></w:pPr></w:style>\
+            <w:style w:styleId='Ust'><w:pPr><w:numPr><w:numId w:val='1'/></w:numPr></w:pPr></w:style>\
+            <w:style w:styleId='Nowy'><w:basedOn w:val='Ust'/></w:style>";
+        let off = "<w:p><w:pPr><w:pStyle w:val='Ust'/><w:numPr><w:numId w:val='0'/></w:numPr></w:pPr><w:r><w:t>Bez</w:t></w:r></w:p>";
+        let body = [&paragraph("Heading1", "Strony"), &paragraph("Ust", "Pierwszy"), &paragraph("Nowy", "Drugi"),
+            &item(1, 2, "kropka"), off, &paragraph("Heading1", "Cena"), &paragraph("Ust", "Znowu")]
+            .map(|text: &str| text.to_owned()).concat();
+        assert_eq!(word(&body, &lists(&levels, ""), styles, &[]),
+            "<h1>§ 1. Strony</h1><p>1.1. Pierwszy</p><p>1.2. Drugi</p><ul><li>kropka</li></ul><p>Bez</p><h1>§ 2. Cena</h1><p>2.1. Znowu</p>");
+    }
+
+    #[test]
+    fn docx_notes_are_numbered_linked_and_kept_in_conversions() {
+        let reference = |kind: &str, id: u8| format!("<w:r><w:{kind}Reference w:id='{id}'/></w:r>");
+        let body = format!("<w:p><w:r><w:t>Tekst</w:t></w:r>{}<w:r><w:t> dalej</w:t></w:r>{}{}</w:p>",
+            reference("footnote", 5), reference("endnote", 2), reference("footnote", 3));
+        let notes = |tag: &str, list: &[(u8, &str)]| format!("<w:{tag}s {W}>{}</w:{tag}s>", list.iter().map(|(id, text)|
+            format!("<w:{tag} w:id='{id}'><w:p><w:r><w:{tag}Ref/></w:r>{text}</w:p></w:{tag}>")).collect::<String>());
+        let html = word(&body, "", "", &[
+            ("word/footnotes.xml", &notes("footnote", &[(0, "<w:r><w:t>separator</w:t></w:r>"), (3, "<w:r><w:t>Drugi.</w:t></w:r>"),
+                (5, "<w:hyperlink r:id='r1'><w:r><w:t>Pierwszy.</w:t></w:r></w:hyperlink>")])),
+            ("word/endnotes.xml", &notes("endnote", &[(2, "<w:r><w:t>Koniec.</w:t></w:r>")])),
+            ("word/_rels/footnotes.xml.rels", "<Relationships><Relationship Id='r1' TargetMode='External' Type='x/hyperlink' Target='https://example.test/a'/></Relationships>"),
+        ]);
+        assert!(html.contains("id=\"odsylacz-1\"") && html.contains("href=\"#przypis-1\"") && html.contains("href=\"https://example.test/a\""), "{html}");
+        assert_eq!(html_to_text(&html), "Tekst[1] dalej[i][2]\r\n\r\nPrzypisy dolne\r\n\r\n[1] Pierwszy.\r\n\r\n[2] Drugi.\r\n\r\nPrzypisy końcowe\r\n\r\n[i] Koniec.");
+        assert!(html_to_markdown(&html).unwrap().contains("Drugi."));
     }
 
     #[test]
