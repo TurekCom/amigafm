@@ -10191,7 +10191,7 @@ impl AppState {
     unsafe fn ask_and_rename_path(
         &mut self, target: &Path, name: &str, reason: Option<&str>, expected: Option<&transfer_io::LocalPathState>,
     ) -> Result<Option<PathBuf>, Rejected> {
-        let Some(new_name) = show_rename_dialog_again(self.hwnd, name, Some(&self.nvda), reason) else {
+        let Some(new_name) = show_rename_dialog(self.hwnd, name, Some(&self.nvda), reason) else {
             self.notify("anulowano");
             return Ok(None);
         };
@@ -10293,7 +10293,7 @@ impl AppState {
     unsafe fn ask_and_rename_remote(
         &mut self, panel_index: usize, remote: &RemoteLocation, kind: EntryKind, target: &Path, name: &str, reason: Option<&str>,
     ) -> Result<Option<()>, Rejected> {
-        let Some(new_name) = show_rename_dialog_again(self.hwnd, name, Some(&self.nvda), reason) else {
+        let Some(new_name) = show_rename_dialog(self.hwnd, name, Some(&self.nvda), reason) else {
             self.notify("anulowano");
             return Ok(None);
         };
@@ -14919,14 +14919,6 @@ unsafe fn show_password_dialog(
 }
 
 unsafe fn show_rename_dialog(
-    owner: HWND,
-    name: &str,
-    nvda: Option<&NvdaController>,
-) -> Option<String> {
-    show_rename_dialog_again(owner, name, nvda, None)
-}
-
-unsafe fn show_rename_dialog_again(
     owner: HWND,
     name: &str,
     nvda: Option<&NvdaController>,
@@ -26616,7 +26608,7 @@ fn rename_edit_keeps_name_on_type_tab_escape_and_reopen() {
                     if !h.is_null() && h != root as HWND { PostMessageW(h, WM_CLOSE, 0, 0); }
                     panic!("Pole zmiany nazwy nie uzyskało fokusu");
                 });
-                let answer = show_rename_dialog(owner, name, None);
+                let answer = show_rename_dialog(owner, name, None, None);
                 let (original, selection, prefixed, returned, edited) = keys.join().unwrap();
                 assert_eq!(original, name);
                 assert_eq!(selection, 0);
