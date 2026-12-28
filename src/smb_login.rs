@@ -21,10 +21,10 @@ pub(super) enum Refusal {
 }
 
 impl Login {
-    /// Without a user name Windows signs in on its own, as before.
+    /// Without a full login Windows signs in on its own, also with a password it remembers.
     pub(super) fn from_form(resource: &NetworkResource) -> Option<Self> {
         let username = resource.username.trim();
-        if resource.protocol != NetworkProtocol::Smb || resource.anonymous || username.is_empty() {
+        if resource.protocol != NetworkProtocol::Smb || resource.anonymous || username.is_empty() || resource.password.is_empty() {
             return None;
         }
         let share = resource
@@ -172,7 +172,8 @@ mod tests {
             });
             assert_eq!(result, Ok(()));
         }
-        // Windows signs in on its own when the form has no login.
+        // Windows signs in on its own when the form has no full login.
+        assert!(Login::from_form(&NetworkResource { password: String::new(), ..form("dane") }).is_none());
         assert!(Login::from_form(&NetworkResource { username: " ".to_owned(), ..form("dane") }).is_none());
         assert!(Login::from_form(&NetworkResource { anonymous: true, ..form("dane") }).is_none());
         assert!(Login::from_form(&NetworkResource { protocol: NetworkProtocol::Sftp, ..form("dane") }).is_none());
