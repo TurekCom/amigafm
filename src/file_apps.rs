@@ -1108,7 +1108,8 @@ impl AppState {
                 return Ok(false);
             };
             result?;
-            self.notify(format!("Otwieram {} w aplikacji {}", display_name(path), app.name));
+            // A message about a newer version on the server can still be read.
+            self.notify_non_interrupting(format!("Otwieram {} w aplikacji {}", display_name(path), app.name));
             return Ok(true);
         }
         if matches!(origin, Origin::Windows) {
@@ -1144,7 +1145,7 @@ impl AppState {
         };
         let copy = match origin {
             Origin::Archive(archive, size) => self.prepare_archive_copy(&archive.archive_path, path, size, destination),
-            Origin::Remote(remote) => self.prepare_remote_application_copy(remote.clone(), path, destination),
+            Origin::Remote(remote) => self.prepare_remote_application_copy(remote.clone(), path, destination, None),
             Origin::Windows => unreachable!(),
         };
         let Some(copy) = copy else {

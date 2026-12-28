@@ -727,8 +727,159 @@ fn canceled_server_rename_changes_nothing_after_connecting() {
 fn opening_a_remote_file_does_not_list_it_as_a_folder() {
     let server = FtpFixture::new(true);
     server.files.lock().unwrap().insert("plik.txt".into(), b"tresc".to_vec());
-    assert!(!remote_path_is_directory(&server.location(), Path::new("/plik.txt")).unwrap());
+    let found = inspect_remote_target(&server.location(), Path::new("/plik.txt"), false).unwrap();
+    assert!(!found.directory);
     assert_eq!(server.count("LIST"), 1);
+
+    let folder = unique_temp_file_path("AmigaFmTests", "remote-open").unwrap();
+    fs::create_dir(&folder).unwrap();
+    let staged = folder.join("plik.txt");
+    let (mut progress, _) = network_transfer_progress(None, 0);
+    download_remote_application_payload(
+        &server.location(), found.client, Path::new("/plik.txt"), &staged, &staged,
+        &AtomicBool::new(false), &mut progress,
+    ).unwrap();
+    assert_eq!(fs::read(&staged).unwrap(), b"tresc");
+    assert_eq!(server.count("USER"), 1);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_file_check_that_cannot_log_in_connects_only_once() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote = NetworkResource {
+        host: server.local_addr().unwrap().to_string(),
+        protocol: NetworkProtocol::Ftp,
+        ..Default::default()
+    }.as_remote_location().unwrap();
+    server.set_nonblocking(true).unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let stop = done.clone();
+    let fixture = thread::spawn(move || {
+        let mut connections = 0;
+        loop {
+            // Read the flag first, so that a connection made before it is still counted.
+            let last = stop.load(Ordering::Acquire);
+            while server.accept().is_ok() {
+                connections += 1;
+            }
+            if last {
+                return connections;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    assert!(inspect_remote_target(&remote, Path::new("/plik.txt"), false).is_err());
+    done.store(true, Ordering::Release);
+    assert_eq!(fixture.join().unwrap(), 1);
+}
+
+// Answers each request with the given status and body, then returns the request lines.
+pub(super) fn webdav_replies(replies: Vec<(&'static str, String)>) -> (NetworkResource, thread::JoinHandle<Vec<String>>) {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = format!("http://{}", server.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        replies.into_iter().map(|(status, body)| {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let (mut line, mut size) = (String::new(), 0);
+            while reader.read_line(&mut line).unwrap() > 2 {
+                if let Some((name, value)) = line.split_once(':') && name.eq_ignore_ascii_case("content-length") {
+                    size = value.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            reader.read_exact(&mut vec![0; size]).unwrap();
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            request.trim_end().trim_end_matches(" HTTP/1.1").to_owned()
+        }).collect()
+    });
+    (NetworkResource { host, protocol: NetworkProtocol::WebDav, ..Default::default() }, fixture)
+}
+
+// Serves one unchanged document and returns the login sent with each request.
+pub(super) fn requests_with_login(count: usize) -> (NetworkResource, thread::JoinHandle<Vec<String>>) {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = format!("http://{}", server.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        (0..count).map(|_| {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let (mut line, mut login) = (String::new(), String::new());
+            while reader.read_line(&mut line).unwrap() > 2 {
+                if let Some((_, value)) = line.split_once("Basic ") {
+                    login = value.trim().to_owned();
+                }
+                line.clear();
+            }
+            let _ = write!(socket, "HTTP/1.1 200 OK\r\nETag: \"1\"\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx");
+            login
+        }).collect()
+    });
+    (NetworkResource { host, protocol: NetworkProtocol::WebDav, ..Default::default() }, fixture)
+}
+
+pub(super) fn webdav_listing(href: &str) -> (&'static str, String) {
+    ("207 Multi-Status", format!(
+        "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>{href}</D:href><D:propstat><D:prop><D:getcontentlength>5</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"
+    ))
+}
+
+#[test]
+fn server_refusals_and_lost_connections_name_the_reason() {
+    let shown = |mut resource: NetworkResource, username: &str| {
+        resource.username = username.to_owned();
+        let error = read_remote_entries(&resource.as_remote_location().unwrap()).err().unwrap();
+        error_text::for_display(error.to_string())
+    };
+    for (status, username, reason) in [
+        ("401 Unauthorized", "jan", "nie przyjął nazwy użytkownika lub hasła"),
+        ("401 Unauthorized", "", "wymaga zalogowania"),
+        ("403 Forbidden", "jan", "odmówił dostępu do tego"),
+    ] {
+        let (resource, server) = webdav_replies(vec![(status, String::new()), (status, String::new())]);
+        let text = shown(resource, username);
+        assert!(text.contains(reason), "{text}");
+        assert_eq!(server.join().unwrap(), ["PROPFIND /", "PROPFIND /"]);
+    }
+
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    for protocol in [NetworkProtocol::WebDav, NetworkProtocol::Ftp, NetworkProtocol::Sftp, NetworkProtocol::Http] {
+        let text = shown(NetworkResource { host: closed.to_string(), protocol, ..Default::default() }, "jan");
+        assert!(text.starts_with("Nie udało się połączyć z serwerem. "), "{}: {text}", protocol.label());
+        assert!(!text.contains("error") && !text.contains("url"), "{text}");
+    }
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = server.local_addr().unwrap().to_string();
+    let fixture = thread::spawn(move || {
+        let (mut socket, _) = server.accept().unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        for answer in ["220 ready", "331 password", "530 Login incorrect."] {
+            write!(socket, "{answer}\r\n").unwrap();
+            let _ = reader.read_line(&mut String::new());
+        }
+    });
+    let text = shown(NetworkResource { host, protocol: NetworkProtocol::Ftp, ..Default::default() }, "jan");
+    assert_eq!(text, "Logowanie nie powiodło się. Sprawdź nazwę użytkownika i hasło. Odpowiedź serwera: Login incorrect.");
+    fixture.join().unwrap();
+}
+
+#[test]
+fn closing_the_program_mentions_only_unsent_webdav_changes() {
+    assert_eq!(exit_question(&[]), ["Czy zamknąć program?"]);
+    let lines = exit_question(&["plan.docx".to_owned(), "b.txt".to_owned()]);
+    assert!(lines[1].contains("plan.docx, b.txt") && lines.len() == 3);
+}
+
+#[test]
+fn webdav_file_is_not_a_folder_even_when_its_listing_succeeds() {
+    let (resource, server) = webdav_replies(vec![webdav_listing("/plik.txt")]);
+    let remote = resource.as_remote_location().unwrap();
+    assert!(!inspect_remote_target(&remote, Path::new("/plik.txt"), false).unwrap().directory);
+    assert_eq!(server.join().unwrap(), ["PROPFIND /plik.txt"]);
 }
 
 #[test]

@@ -863,7 +863,7 @@ impl AppState {
                     return;
                 }
                 FavoriteKind::File if open_file => {
-                    self.open_remote_file_in_background(remote, favorite.path.clone(), name);
+                    self.open_remote_file_in_background(remote, favorite.path.clone(), name, None);
                     return;
                 }
                 FavoriteKind::File => {

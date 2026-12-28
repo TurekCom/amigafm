@@ -77,6 +77,7 @@ mod recycle_bin;
 mod settings_io;
 mod sftp_sudo_transfer;
 mod shortcut_bindings;
+mod smb_login;
 mod temp_cleanup;
 mod transfer_destinations;
 mod transfer_io;
@@ -1078,6 +1079,33 @@ impl HttpSession {
         self.move_without_overwrite_if_match(source, destination, None)
     }
 
+    fn webdav_error(&self, error: remotefs::RemoteError, path: &Path, directory: bool) -> io::Error {
+        if error.kind != remotefs::RemoteErrorType::CouldNotOpenFile {
+            return remote_error_to_io(error);
+        }
+        // The library reports 401 and 403 alike, so ask the server again for the reason.
+        let status = self.url_for_path(path, directory).ok().and_then(|url| {
+            let method = Method::from_bytes(b"PROPFIND").expect("valid WebDAV method");
+            self.request_builder(method, url)
+                .header("Depth", "0")
+                .timeout(Duration::from_secs(15))
+                .send()
+                .ok()
+                .map(|response| response.status())
+        });
+        let login = !self.resource.anonymous && !self.resource.username.trim().is_empty();
+        io::Error::new(io::ErrorKind::PermissionDenied, match status {
+            Some(StatusCode::UNAUTHORIZED) if login => {
+                "Serwer nie przyjął nazwy użytkownika lub hasła. Sprawdź dane połączenia."
+            }
+            Some(StatusCode::UNAUTHORIZED) => {
+                "Serwer wymaga zalogowania. Podaj nazwę użytkownika i hasło w danych połączenia."
+            }
+            Some(StatusCode::FORBIDDEN) => "Serwer odmówił dostępu do tego pliku lub folderu.",
+            _ => "Serwer odmówił dostępu. Sprawdź dane połączenia i uprawnienia na serwerze.",
+        })
+    }
+
     fn webdav_file_tag(&self, path: &Path) -> io::Result<Option<String>> {
         let response = self.request_builder(Method::HEAD, self.url_for_path(path, false)?)
             .header(ACCEPT_ENCODING, "identity")
@@ -1551,7 +1579,8 @@ impl RemoteClient {
             Self::Ftp(client) => client.list_dir(path).map_err(remote_error_to_io),
             Self::Sftp(client) => client.list_dir(path).map_err(remote_error_to_io),
             Self::WebDav(client, transfer) => {
-                let entries = client.list_dir(&encoded_webdav_path(path)).map_err(remote_error_to_io)?;
+                let entries = client.list_dir(&encoded_webdav_path(path))
+                    .map_err(|error| transfer.webdav_error(error, path, true))?;
                 entries.into_iter().map(|mut file| {
                     file.path = webdav_listed_path(&transfer.base_url, &file.path)?;
                     Ok(file)
@@ -1566,8 +1595,9 @@ impl RemoteClient {
         match self {
             Self::Ftp(client) => client.stat(path).map_err(remote_error_to_io),
             Self::Sftp(client) => client.stat(path).map_err(remote_error_to_io),
-            Self::WebDav(client, _) => {
-                let mut file = client.stat(&encoded_webdav_path(path)).map_err(remote_error_to_io)?;
+            Self::WebDav(client, transfer) => {
+                let mut file = client.stat(&encoded_webdav_path(path))
+                    .map_err(|error| transfer.webdav_error(error, path, false))?;
                 file.path = path.to_path_buf();
                 Ok(file)
             }
@@ -1880,7 +1910,6 @@ impl DiscoveredServer {
             host: self.host.clone(),
             default_directory: self.default_directory.clone(),
             display_name,
-            anonymous: true,
             ..NetworkResource::default()
         }
     }
@@ -5929,45 +5958,43 @@ impl AppState {
             return;
         };
 
-        if let Some(target) = entry.link_target.clone() {
-            match resolve_remote_link_target(&remote, &target) {
-                Ok((resolved, EntryKind::Directory)) => {
-                    self.enter_directory(panel_index, resolved.clone());
-                    self.notify(format!("otwieram link do {}", remote_shell_path(&resolved)));
-                    return;
-                }
-                Ok((resolved, _)) => {
-                    self.open_remote_file_in_background(remote, resolved, display_name(&target));
-                    return;
-                }
-                Err(error) if is_sftp_retry_error(&error) => {
-                    self.open_remote_file_in_background(remote, target, entry.name);
-                    return;
-                }
-                Err(error) => {
+        let link = entry.link_target.is_some();
+        let target = entry.link_target.clone().unwrap_or(path);
+        let worker_remote = remote.clone();
+        let worker_target = target.clone();
+        let result = run_read_only_worker(
+            self.hwnd,
+            "Sprawdzanie pliku na serwerze",
+            vec![format!("Plik: {}", entry.name)],
+            &self.nvda,
+            move |_| inspect_remote_target(&worker_remote, &worker_target, link),
+        );
+        let found = match result {
+            Ok(Some(Ok(found))) => found,
+            Ok(Some(Err(error))) => {
+                if is_sftp_retry_error(&error)
+                    && let Some(candidate) = self.next_sftp_retry_remote(&remote, &error.to_string())
+                {
+                    self.open_remote_file_or_link(panel_index, candidate, entry);
+                } else {
                     self.report_error(error);
-                    return;
                 }
-            }
-        }
-
-        match remote_path_is_directory(&remote, &path) {
-            Ok(true) => {
-                self.enter_directory(panel_index, path.clone());
-                self.notify(format!("otwieram katalog {}", remote_shell_path(&path)));
                 return;
             }
-            Ok(false) => {}
-            Err(error) if is_sftp_retry_error(&error) => {
-                if let Some(candidate) = self.next_sftp_retry_remote(&remote, &error.to_string()) {
-                    self.open_remote_file_or_link(panel_index, candidate, entry);
-                    return;
-                }
+            Ok(None) => return,
+            Err(error) => {
+                self.report_error(error);
+                return;
             }
-            Err(_) => {}
+        };
+        if found.directory {
+            let kind = if link { "link do" } else { "katalog" };
+            self.enter_directory(panel_index, found.path.clone());
+            self.notify(format!("otwieram {kind} {}", remote_shell_path(&found.path)));
+            return;
         }
-
-        self.open_remote_file_in_background(remote, path, entry.name);
+        let name = if link { display_name(&target) } else { entry.name };
+        self.open_remote_file_in_background(remote, found.path, name, found.client);
     }
 
     unsafe fn open_selected(&mut self, panel_index: usize) {
@@ -6009,6 +6036,9 @@ impl AppState {
             }
             EntryKind::NetworkResource => {
                 if let Some(resource) = entry.network_resource {
+                    if !self.sign_in_to_share(&resource) {
+                        return;
+                    }
                     if let Some(location) = resource.as_remote_location() {
                         self.panels[panel_index].search_state = None;
                         self.panels[panel_index].location = PanelLocation::Remote(location);
@@ -7983,7 +8013,7 @@ impl AppState {
                 "Uprawnienia root SFTP",
                 "Hasło roota:",
                 Some(&self.nvda),
-                Some("Zapisane hasło roota jest nieaktualne. Podaj nowe hasło."),
+                Some("Serwer nie przyjął hasła roota. Podaj je ponownie."),
             )?;
             let trimmed = password.trim().to_string();
             if trimmed.is_empty() {
@@ -8030,6 +8060,7 @@ impl AppState {
         &mut self,
         resource: &NetworkResource,
         force_prompt: bool,
+        root_refused: bool,
     ) -> Option<NetworkResource> {
         if resource.protocol != NetworkProtocol::Sftp
             || resource.username.trim().is_empty()
@@ -8046,7 +8077,11 @@ impl AppState {
                     self.hwnd,
                     "Uprawnienia sudo SFTP",
                     vec![
-                        "Logowanie jako root nie powiodło się.".to_string(),
+                        if root_refused {
+                            "Logowanie jako root nie powiodło się.".to_string()
+                        } else {
+                            format!("Użytkownik {} nie ma uprawnień do tej operacji.", resource.username.trim())
+                        },
                         format!(
                             "Czy spróbować wykonać operację przez sudo dla użytkownika {}?",
                             resource.username.trim()
@@ -8115,7 +8150,7 @@ impl AppState {
                 "Uprawnienia sudo SFTP",
                 "Hasło sudo:",
                 Some(&self.nvda),
-                Some("Zapisane hasło sudo jest nieaktualne. Podaj nowe hasło."),
+                Some("Serwer nie przyjął hasła sudo albo nie wykonał polecenia. Podaj hasło ponownie."),
             )?;
             let trimmed = password.trim().to_string();
             if trimmed.is_empty() {
@@ -8185,8 +8220,9 @@ impl AppState {
         &mut self,
         remote: &RemoteLocation,
         force_prompt: bool,
+        root_refused: bool,
     ) -> Option<RemoteLocation> {
-        let resource = self.resolve_sftp_sudo_resource(&remote.original_resource, force_prompt)?;
+        let resource = self.resolve_sftp_sudo_resource(&remote.original_resource, force_prompt, root_refused)?;
         Some(RemoteLocation {
             resource,
             original_resource: remote.original_resource.clone(),
@@ -8208,7 +8244,7 @@ impl AppState {
 
         if current.uses_sftp_sudo() {
             return is_sudo_auth_failure_message(error_message)
-                .then(|| self.prepare_sftp_sudo_retry(current, true))
+                .then(|| self.prepare_sftp_sudo_retry(current, true, false))
                 .flatten();
         }
 
@@ -8218,7 +8254,7 @@ impl AppState {
                 if self.promote_sftp_remote_for_retry(&mut root_retry, true) {
                     return root_retry;
                 }
-                return self.prepare_sftp_sudo_retry(current, false);
+                return self.prepare_sftp_sudo_retry(current, false, true);
             }
             return None;
         }
@@ -8230,7 +8266,7 @@ impl AppState {
         if !current.resource.username.trim().is_empty()
             && !current.resource.username.eq_ignore_ascii_case("root")
         {
-            if let Some(sudo_retry) = self.prepare_sftp_sudo_retry(current, false) {
+            if let Some(sudo_retry) = self.prepare_sftp_sudo_retry(current, false, false) {
                 return Some(sudo_retry);
             }
         }
@@ -8535,6 +8571,7 @@ impl AppState {
         remote: RemoteLocation,
         path: PathBuf,
         entry_name: String,
+        client: Option<RemoteClient>,
     ) {
         if remote_edit::supports(&remote.resource, &path) {
             self.open_webdav_edit(remote.resource, path);
@@ -8549,7 +8586,7 @@ impl AppState {
                 Err(_) => {}
             }
         }
-        let Some(copy) = self.prepare_remote_application_copy(remote, &path, None) else {
+        let Some(copy) = self.prepare_remote_application_copy(remote, &path, None, client) else {
             return;
         };
         match open_with_system(&copy) {
@@ -8563,6 +8600,7 @@ impl AppState {
         mut remote: RemoteLocation,
         path: &Path,
         destination: Option<PathBuf>,
+        mut client: Option<RemoteClient>,
     ) -> Option<PathBuf> {
         let entry_name = display_name(path);
         let temporary = destination.is_none();
@@ -8581,6 +8619,7 @@ impl AppState {
         };
         loop {
             let remote_for_worker = remote.clone();
+            let client_for_worker = client.take();
             let path_for_worker = path.to_path_buf();
             let target_for_worker = target.clone();
             let worker_entry_name = entry_name.clone();
@@ -8612,7 +8651,7 @@ impl AppState {
                     let result = transfer_io::stage_converted_file(
                         &target_for_worker, false, &cancel_flag, |staged| {
                             download_remote_application_payload(
-                                &remote_for_worker, &path_for_worker, staged,
+                                &remote_for_worker, client_for_worker, &path_for_worker, staged,
                                 &target_for_worker, &cancel_flag, &mut progress,
                             )
                         },
@@ -8704,12 +8743,16 @@ impl AppState {
                 self.notify("Kopia robocza dokumentu WebDAV jest niedostępna");
                 return None;
             }
-            return Some(launch(copy));
+            return self.settle_webdav_copy(&key, &resource, &display_name(&path)).map(|copy| launch(&copy));
         }
 
+        // An existing copy is only read here. The comparison with the server comes later.
+        let saved = remote_edit::is_saved(&key);
+        let name = display_name(&path);
         let result = Arc::new(Mutex::new(None));
         let worker_result = result.clone();
         let worker_key = key.clone();
+        let worker_resource = resource.clone();
         let outcome = run_progress_dialog(
             self.hwnd,
             "Otwieranie dokumentu WebDAV",
@@ -8717,13 +8760,14 @@ impl AppState {
             Some(&self.nvda),
             ProgressDialogOptions {
                 auto_close_on_success: true,
+                defer_open: saved,
                 ..ProgressDialogOptions::default()
             },
             move |hwnd, sender, cancel, conflict| {
                 let mut progress = ProgressReporter::new(
                     sender, hwnd, cancel, "otwieranie dokumentu WebDAV", ItemCounts::default(), conflict,
                 );
-                let prepared = remote_edit::prepare(resource, &path, &worker_key, &mut progress);
+                let prepared = remote_edit::prepare(worker_resource, &path, &worker_key, &mut progress);
                 if progress.is_canceled() {
                     progress.finish("Anulowano.", "anulowano".to_owned(), WorkerOutcome::Canceled);
                 } else {
@@ -8731,7 +8775,8 @@ impl AppState {
                         Ok(edit) => {
                             *worker_result.lock().expect("working copy result") = Some(edit);
                             progress.finish(
-                                "Kopia robocza jest gotowa.", "kopia robocza jest gotowa".to_owned(),
+                                "Kopia robocza jest gotowa.",
+                                if saved { String::new() } else { "kopia robocza jest gotowa".to_owned() },
                                 WorkerOutcome::Success,
                             );
                         }
@@ -8749,17 +8794,18 @@ impl AppState {
                     self.report_error("Nie można otworzyć kopii roboczej");
                     return None;
                 };
-                if let Err(error) = launch(&edit.document) {
-                    return Some(Err(error));
-                }
-                let document = edit.document.clone();
-                if let Err(error) = self.remote_edits.start(key, edit, self.hwnd as usize, WM_REMOTE_EDIT_EVENT) {
-                    self.report_error(format!(
+                let (document, fresh) = (edit.document.clone(), edit.fresh);
+                match self.remote_edits.start(key.clone(), edit, self.hwnd as usize, WM_REMOTE_EDIT_EVENT) {
+                    Ok(()) if fresh => {}
+                    Ok(()) => {
+                        return self.settle_webdav_copy(&key, &resource, &name).map(|copy| launch(&copy));
+                    }
+                    Err(error) => self.report_error(format!(
                         "Zmiany pozostaną w kopii roboczej {}. {error}",
                         document.display()
-                    ));
+                    )),
                 }
-                return Some(Ok(()));
+                return Some(launch(&document));
             }
             Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
             Ok(WorkerOutcome::Error(message)) => self.set_status(message),
@@ -16828,8 +16874,10 @@ fn local_path_is_directory(path: &Path) -> bool {
 fn remote_client_path_is_directory(client: &mut RemoteClient, path: &Path) -> io::Result<bool> {
     match client.stat(path) {
         Ok(entry) if entry.is_dir() => return Ok(true),
-        // FTP already named the type, and many servers answer LIST for a file as well.
-        Ok(entry) if entry.is_file() && matches!(client, RemoteClient::Ftp(_)) => return Ok(false),
+        // FTP and WebDAV already named the type, and many servers list a file as well.
+        Ok(entry) if entry.is_file() && matches!(client, RemoteClient::Ftp(_) | RemoteClient::WebDav(..)) => {
+            return Ok(false);
+        }
         Ok(_) => {}
         Err(error) if is_not_found_error(&error) => return Ok(false),
         Err(error) => return Err(error),
@@ -16848,62 +16896,50 @@ fn remote_client_path_is_directory(client: &mut RemoteClient, path: &Path) -> io
     }
 }
 
-fn remote_path_is_directory(remote: &RemoteLocation, path: &Path) -> io::Result<bool> {
-    if is_sftp_sudo_location(remote) {
-        return stat_sftp_path_via_sudo(remote, path).map(|(kind, _)| kind.is_navigable_directory());
-    }
-    let mut client = connect_remote_client(&remote.resource)?;
-    let result = remote_client_path_is_directory(&mut client, path);
-    client.disconnect();
-    result
+struct RemoteTarget {
+    path: PathBuf,
+    directory: bool,
+    /// Still open, so that reading the file does not have to connect again.
+    client: Option<RemoteClient>,
 }
 
-fn resolve_remote_link_target(
-    remote: &RemoteLocation,
-    initial_target: &Path,
-) -> io::Result<(PathBuf, EntryKind)> {
+fn inspect_remote_target(remote: &RemoteLocation, initial: &Path, link: bool) -> io::Result<RemoteTarget> {
     if is_sftp_sudo_location(remote) {
-        let (kind, _) = stat_sftp_path_via_sudo(remote, initial_target)?;
-        if kind == SudoItemKind::DanglingLink {
-            return Err(broken_sudo_link(initial_target));
+        let (kind, _) = stat_sftp_path_via_sudo(remote, initial)?;
+        if link && kind == SudoItemKind::DanglingLink {
+            return Err(broken_sudo_link(initial));
         }
-        return Ok((
-            initial_target.to_path_buf(),
-            if kind.is_navigable_directory() {
-                EntryKind::Directory
-            } else {
-                EntryKind::File
-            },
-        ));
+        return Ok(RemoteTarget {
+            path: initial.to_path_buf(),
+            directory: kind.is_navigable_directory(),
+            client: None,
+        });
     }
 
     let mut client = connect_remote_client(&remote.resource)?;
-    let mut target = initial_target.to_path_buf();
+    let mut path = initial.to_path_buf();
     let result = (|| {
+        if !link {
+            return remote_client_path_is_directory(&mut client, &path);
+        }
         for _ in 0..8 {
-            let entry = client.stat(&target)?;
+            let entry = client.stat(&path)?;
             if entry.metadata().is_symlink() {
                 if let Some(next_target) = &entry.metadata().symlink {
-                    target = resolve_remote_symlink_path(&target, next_target);
+                    path = resolve_remote_symlink_path(&path, next_target);
                     continue;
                 }
             }
-            let is_dir = entry.is_dir() || remote_client_path_is_directory(&mut client, &target)?;
-            return Ok((
-                target,
-                if is_dir {
-                    EntryKind::Directory
-                } else {
-                    EntryKind::File
-                },
-            ));
+            return Ok(entry.is_dir() || remote_client_path_is_directory(&mut client, &path)?);
         }
         Err(io::Error::other(
             "zbyt wiele zagnieżdżonych linków symbolicznych",
         ))
     })();
-    client.disconnect();
-    result
+    if !matches!(result, Ok(false)) {
+        client.disconnect();
+    }
+    result.map(|directory| RemoteTarget { path, directory, client: (!directory).then_some(client) })
 }
 
 fn polish_month(month: u16) -> &'static str {
@@ -18389,7 +18425,7 @@ fn ensure_http_success(response: HttpResponse) -> io::Result<HttpResponse> {
             "Serwer odmówił dostępu do elementu HTTP/HTTPS. Kod odpowiedzi: 403 Forbidden. Element może być widoczny w listingu, ale serwer nie pozwala go pobrać: {url}"
         ),
         StatusCode::UNAUTHORIZED => format!(
-            "Serwer wymaga uwierzytelnienia HTTP/HTTPS. Kod odpowiedzi: 401 Unauthorized: {url}"
+            "Serwer nie przyjął danych logowania albo ich wymaga. Sprawdź dane połączenia. Kod odpowiedzi: 401 Unauthorized: {url}"
         ),
         StatusCode::NOT_FOUND => {
             format!("Nie znaleziono elementu HTTP/HTTPS. Kod odpowiedzi: 404 Not Found: {url}")
@@ -21145,6 +21181,7 @@ fn archive_extract_counts(listing: &[ArchiveListItem], selected_items: &[PathBuf
 
 fn download_remote_application_payload(
     remote: &RemoteLocation,
+    client: Option<RemoteClient>,
     path: &Path,
     staged: &Path,
     destination: &Path,
@@ -21167,7 +21204,10 @@ fn download_remote_application_payload(
         let _ = fs::remove_file(temporary);
         return result;
     }
-    let mut client = connect_remote_client(&remote.resource)?;
+    let mut client = match client {
+        Some(client) => client,
+        None => connect_remote_client(&remote.resource)?,
+    };
     let result = (|| {
         let entry = client.stat(path)?;
         if entry.is_dir() {
@@ -21765,15 +21805,20 @@ where
                         continue;
                     }
                     current_service = Some(instance_key);
-                    let mut added_any = false;
-                    for address in resolved.get_addresses_v4() {
-                        added_any = true;
+                    let name = normalized_mdns_hostname(resolved.get_hostname());
+                    let secure = spec.service_type.starts_with("_webdavs.");
+                    let mut hosts = resolved.get_addresses_v4().iter().map(ToString::to_string).collect::<Vec<_>>();
+                    // A certificate names the server, not its IP address.
+                    if let Some(name) = name.clone().filter(|_| secure || hosts.is_empty()) {
+                        hosts = vec![name];
+                    }
+                    for host in hosts {
                         push_discovered_server(
                             &mut discovered,
                             &mut seen,
                             DiscoveredServer {
-                                host: address.to_string(),
-                                resolved_name: normalized_mdns_hostname(resolved.get_hostname()),
+                                host: discovered_address(spec.protocol, &host, resolved.get_port(), secure),
+                                resolved_name: name.clone(),
                                 protocol: spec.protocol,
                                 default_directory: mdns_default_directory(spec.protocol, &resolved),
                                 detail: Some(format!(
@@ -21783,30 +21828,6 @@ where
                                 )),
                             },
                         );
-                    }
-                    if !added_any {
-                        if let Some(host) = normalized_mdns_hostname(resolved.get_hostname()) {
-                            push_discovered_server(
-                                &mut discovered,
-                                &mut seen,
-                                DiscoveredServer {
-                                    host,
-                                    resolved_name: normalized_mdns_hostname(
-                                        resolved.get_hostname(),
-                                    ),
-                                    protocol: spec.protocol,
-                                    default_directory: mdns_default_directory(
-                                        spec.protocol,
-                                        &resolved,
-                                    ),
-                                    detail: Some(format!(
-                                        "{}, port {}",
-                                        spec.detail,
-                                        resolved.get_port()
-                                    )),
-                                },
-                            );
-                        }
                     }
                 }
             }
@@ -21829,6 +21850,24 @@ where
 
     let _ = daemon.shutdown();
     Ok(discovered)
+}
+
+/// Names the port only when a connection would not use it by default.
+fn discovered_address(protocol: NetworkProtocol, host: &str, port: u16, secure: bool) -> String {
+    let default_port = match protocol {
+        NetworkProtocol::Sftp => 22,
+        NetworkProtocol::Ftp | NetworkProtocol::Ftps => FTP_CONTROL_PORT,
+        NetworkProtocol::WebDav => if secure { 443 } else { 80 },
+        // Windows shares and NFS do not take the service port from the address.
+        _ => return host.to_owned(),
+    };
+    let scheme = if secure { "https://" } else { "" };
+    // Port 990 encrypts from the first byte. Our FTPS starts with AUTH TLS on the usual port.
+    if port == default_port || protocol == NetworkProtocol::Ftps && port == 990 {
+        format!("{scheme}{host}")
+    } else {
+        format!("{scheme}{host}:{port}")
+    }
 }
 
 fn mdns_default_directory(
@@ -22306,13 +22345,14 @@ fn probe_host_services(host: &str) -> Vec<DiscoveredServer> {
             },
         });
     }
-    if probe_webdav_from_open_ports(host, &open_ports) {
+    if let Some(port) = probe_webdav_from_open_ports(host, &open_ports) {
         services.push(DiscoveredServer {
-            host: host.to_string(),
+            // The probe does not encrypt, so its answer means plain HTTP even on port 443.
+            host: discovered_address(NetworkProtocol::WebDav, host, port, false),
             resolved_name: None,
             protocol: NetworkProtocol::WebDav,
             default_directory: String::new(),
-            detail: None,
+            detail: Some(format!("port {port}")),
         });
     }
     services
@@ -22442,13 +22482,10 @@ fn probe_nfs_services(host: &str) -> Vec<DiscoveredServer> {
     Vec::new()
 }
 
-fn probe_webdav_from_open_ports(host: &str, open_ports: &HashSet<u16>) -> bool {
-    for port in [80u16, 8080, 443] {
-        if open_ports.contains(&port) && probe_webdav_on_port(host, port) {
-            return true;
-        }
-    }
-    false
+fn probe_webdav_from_open_ports(host: &str, open_ports: &HashSet<u16>) -> Option<u16> {
+    [80u16, 8080, 443]
+        .into_iter()
+        .find(|port| open_ports.contains(port) && probe_webdav_on_port(host, *port))
 }
 
 fn probe_webdav_on_port(host: &str, port: u16) -> bool {
@@ -24327,6 +24364,15 @@ fn choose_system_application(target: &str) -> io::Result<()> {
     Err(io::Error::other("system nie otworzył zasobu"))
 }
 
+fn exit_question(unsent: &[String]) -> Vec<String> {
+    let mut lines = vec!["Czy zamknąć program?".to_string()];
+    if !unsent.is_empty() {
+        lines.push(format!("Serwer WebDAV nie potwierdził zapisu zmian w plikach: {}.", unsent.join(", ")));
+        lines.push("Po zamknięciu programu zmiany zostaną w kopiach roboczych na tym komputerze. Aby do nich wrócić, otwórz te pliki ponownie z serwera.".to_string());
+    }
+    lines
+}
+
 fn confirm_exit(hwnd: HWND) -> bool {
     unsafe {
         // A disabled owner already has a modal operation (possibly a copy).
@@ -24334,21 +24380,23 @@ fn confirm_exit(hwnd: HWND) -> bool {
         if windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd) == 0 {
             return false;
         }
-        let nvda = app_state_mut(hwnd).map(|app| &app.nvda);
+        let app = app_state_mut(hwnd);
+        let unsent = app.as_ref().map(|app| app.remote_edits.unsent()).unwrap_or_default();
+        let nvda = app.map(|app| &app.nvda);
         show_choice_prompt(
             hwnd,
             "Zamknij program",
-            vec!["Czy zamknąć program?".to_string()],
+            exit_question(&unsent),
             vec![
                 DialogButton {
                     id: ID_DIALOG_YES,
                     label: "&Tak",
-                    is_default: true,
+                    is_default: unsent.is_empty(),
                 },
                 DialogButton {
                     id: ID_DIALOG_NO,
                     label: "&Nie",
-                    is_default: false,
+                    is_default: !unsent.is_empty(),
                 },
             ],
             nvda,

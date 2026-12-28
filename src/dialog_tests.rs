@@ -222,6 +222,43 @@ fn connection_form_handles_enter_an_open_list_and_a_listed_server() {
 }
 
 #[test]
+fn login_typed_for_a_found_server_is_used_with_its_address() {
+    for (protocol, port, secure, address) in [
+        (NetworkProtocol::Sftp, 22, false, "nas.local"),
+        (NetworkProtocol::Sftp, 2222, false, "nas.local:2222"),
+        (NetworkProtocol::Ftp, 2121, false, "nas.local:2121"),
+        (NetworkProtocol::Ftps, 990, false, "nas.local"),
+        (NetworkProtocol::Ftps, 2121, false, "nas.local:2121"),
+        (NetworkProtocol::WebDav, 443, false, "nas.local:443"),
+        (NetworkProtocol::WebDav, 80, false, "nas.local"),
+        (NetworkProtocol::WebDav, 8080, false, "nas.local:8080"),
+        (NetworkProtocol::WebDav, 443, true, "https://nas.local"),
+        (NetworkProtocol::WebDav, 5006, true, "https://nas.local:5006"),
+        (NetworkProtocol::Smb, 4450, false, "nas.local"),
+        (NetworkProtocol::Nfs, 2049, false, "nas.local"),
+    ] {
+        assert_eq!(discovered_address(protocol, "nas.local", port, secure), address);
+    }
+    let found = DiscoveredServer {
+        host: discovered_address(NetworkProtocol::WebDav, "nas.local", 5006, true),
+        resolved_name: Some("nas.local".to_owned()),
+        protocol: NetworkProtocol::WebDav,
+        default_directory: String::new(),
+        detail: None,
+    }.to_resource_template();
+    let saved = drive(ID_NET_PROTOCOL, move || unsafe {
+        let _ = register_class(NETWORK_DIALOG_CLASS, Some(network_dialog_proc));
+        show_network_connection_dialog(null_mut(), "Test", "Dodaj", Some(found), Vec::new())
+    }, |form| {
+        form.type_into(ID_NET_USERNAME, "jan");
+        form.type_into(ID_NET_PASSWORD, "x");
+        form.press(VK_RETURN);
+    }).unwrap();
+    assert!(!saved.anonymous && saved.username == "jan" && saved.host == "https://nas.local:5006");
+    assert_eq!(normalize_http_base_url(&saved).unwrap().as_str(), "https://nas.local:5006/");
+}
+
+#[test]
 fn enter_on_cancel_does_not_add_a_found_server() {
     let chosen = |cancel: bool| drive(ID_NET_DISCOVERY_LIST, || unsafe {
         let _ = register_class(DISCOVERY_DIALOG_CLASS, Some(discovery_dialog_proc));
