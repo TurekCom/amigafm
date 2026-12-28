@@ -453,10 +453,14 @@ impl AppState {
             },
         );
         let outputs = written.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The cursor lands on the result only when the list itself has asked for it.
+        let (mut shown, mut reloaded) = (false, false);
         for index in 0..self.panels.len() {
             let Some(folder) = self.panels[index].current_dir() else { continue; };
             if let Some(output) = outputs.iter().find(|output| output.parent() == Some(folder)) {
                 let preferred = (select_output && index == panel_index).then(|| output.clone());
+                reloaded |= owner == self.hwnd && index == self.active_panel;
+                shown |= preferred.is_some() && owner == self.hwnd && !self.panels[index].filter.active();
                 if let Err(error) = self.refresh_panel_after_mutation(index, preferred) {
                     self.report_error_for(owner, error);
                 }
@@ -469,7 +473,13 @@ impl AppState {
                 } else {
                     format!("Liczba przekonwertowanych plików: {}", outputs.len())
                 };
-                self.notify_extra_action(message);
+                if shown {
+                    self.notify_extra_action(message);
+                } else if reloaded {
+                    self.notify_result(message);
+                } else {
+                    self.notify_non_interrupting(message);
+                }
             }
             Err(error) => self.report_error_for(owner, error),
             _ => {}
