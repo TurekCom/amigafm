@@ -2,6 +2,7 @@ use super::*;
 use super::audio_clip::{self, Command as ClipCommand, Point as ClipPoint};
 use super::document_preview::{self, Format};
 use super::shortcut_bindings::KeyChord;
+use super::text_decoding::decode;
 use windows_sys::Win32::Graphics::Gdi::DEFAULT_GUI_FONT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     IsWindowEnabled, VK_END, VK_ESCAPE, VK_F1, VK_F3, VK_HOME, VK_LEFT, VK_OEM_COMMA, VK_OEM_PERIOD, VK_RETURN, VK_RIGHT,
@@ -690,39 +691,18 @@ pub(super) fn read_prefix(reader: impl Read, limit: usize) -> io::Result<Vec<u8>
     Ok(buffer)
 }
 
-fn format_text_preview(mut buffer: Vec<u8>) -> String {
+fn format_text_preview(mut buffer: Vec<u8>, markup: bool) -> String {
     let shortened = buffer.len() > TEXT_LIMIT;
     if shortened {
         buffer.truncate(TEXT_LIMIT);
     }
-    let mut result = decode_text(&buffer);
+    let decoded = decode(&buffer, markup, shortened);
+    let mut result = decoded.warning.map(|warning| format!("Uwaga: {warning}\n\n")).unwrap_or_default();
+    result.push_str(&decoded.text);
     if shortened {
         result.push_str("\n\nPokazano początek pliku.");
     }
     result.replace("\r\n", "\n").replace('\n', "\r\n")
-}
-
-pub(super) fn decode_text(buffer: &[u8]) -> String {
-    if let Some(bytes) = buffer.strip_prefix(&[0xff, 0xfe]) {
-        return String::from_utf16_lossy(
-            &bytes
-                .chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]))
-                .collect::<Vec<_>>(),
-        )
-        .replace('\0', "\u{fffd}");
-    }
-    if let Some(bytes) = buffer.strip_prefix(&[0xfe, 0xff]) {
-        return String::from_utf16_lossy(
-            &bytes
-                .chunks_exact(2)
-                .map(|p| u16::from_be_bytes([p[0], p[1]]))
-                .collect::<Vec<_>>(),
-        )
-        .replace('\0', "\u{fffd}");
-    }
-    let bytes = buffer.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(buffer);
-    String::from_utf8_lossy(bytes).replace('\0', "\u{fffd}")
 }
 
 enum Contents {
@@ -862,6 +842,7 @@ impl AppState {
                 conversion_path = Some(path.clone());
             }
             let size = entry.size_bytes;
+            let markup = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("xml"));
             let result = run_read_only_worker(
                 self.hwnd,
                 "Wczytywanie tekstu do podglądu",
@@ -871,7 +852,7 @@ impl AppState {
                     match archive_path {
                         Some(archive) => read_7z_item_prefix(&archive, &path, size, TEXT_LIMIT, canceled),
                         None => read_file_prefix(&path, remote.as_ref(), canceled, TEXT_LIMIT),
-                    }.map(format_text_preview)
+                    }.map(|bytes| format_text_preview(bytes, markup))
                 },
             );
             match result {
@@ -1082,7 +1063,7 @@ impl AppState {
                         }
                     } else {
                         bytes.truncate(limit);
-                        document_preview::from_text(format, &title, decode_text(&bytes), shortened)
+                        document_preview::from_text(format, &title, decode(&bytes, format == Format::Html, shortened), shortened)
                     }
                 },
             )
@@ -1935,18 +1916,11 @@ mod tests {
     }
 
     #[test]
-    fn text_preview_accepts_utf8_and_utf16_boms() {
-        let text = "Zażółć";
-        assert_eq!(
-            decode_text([&[0xef, 0xbb, 0xbf], text.as_bytes()].concat().as_slice()),
-            text
-        );
-        let data = [
-            vec![0xff, 0xfe],
-            text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
-        ]
-        .concat();
-        assert_eq!(decode_text(&data), text);
+    fn text_preview_says_first_that_the_encoding_was_guessed() {
+        let preview = format_text_preview(b"\x8cwi\xeato\ndrugi".to_vec(), false);
+        assert!(preview.starts_with("Uwaga: ") && preview.ends_with("\r\n\r\nŚwięto\r\ndrugi"), "{preview}");
+        let xml = b"<?xml version=\"1.0\" encoding=\"iso-8859-2\"?>\xb6".to_vec();
+        assert_eq!(format_text_preview(xml, true), "<?xml version=\"1.0\" encoding=\"iso-8859-2\"?>ś");
     }
 
     #[test]
@@ -1961,7 +1935,7 @@ mod tests {
         writer.write_all(&vec![b'a'; TEXT_LIMIT]).unwrap();
         assert_eq!(writer.write(b"bc").unwrap(), 1);
         assert!(writer.write(b"c").is_err());
-        let preview = format_text_preview(buffer.lock().unwrap().clone());
+        let preview = format_text_preview(buffer.lock().unwrap().clone(), false);
         assert!(preview[TEXT_LIMIT..].starts_with("\r\n\r\nPokazano początek pliku."));
         canceled.store(true, Ordering::Relaxed);
         assert!(writer.write(b"x").is_err());

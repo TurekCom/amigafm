@@ -10,6 +10,7 @@ use pulldown_cmark::{Options, Parser, html};
 use html5ever::tokenizer::{BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer};
 use roxmltree::{Document as Xml, Node, ParsingOptions};
 use zip::ZipArchive;
+use super::text_decoding::{Decoded, decode};
 use super::transfer_io::WorkingFile;
 
 const XML_LIMIT: u64 = 4 * 1024 * 1024;
@@ -114,7 +115,6 @@ pub(super) struct Document {
     pub html: String,
     pub source: Option<String>,
     pub pdf: Option<PdfSource>,
-    pub complete: bool,
     pub has_pdf_outline: bool,
     pub has_pdf_page_links: bool,
 }
@@ -132,7 +132,6 @@ pub(super) fn from_pdf(path: PathBuf, temporary: bool) -> io::Result<Document> {
         html: String::new(),
         source: None,
         pdf: Some(PdfSource { file: Arc::new(file), url }),
-        complete: true,
         has_pdf_outline: false,
         has_pdf_page_links: false,
     })
@@ -141,21 +140,25 @@ pub(super) fn from_pdf(path: PathBuf, temporary: bool) -> io::Result<Document> {
 pub(super) fn from_text(
     format: Format,
     title: &str,
-    source: String,
+    source: Decoded,
     shortened: bool,
 ) -> io::Result<Document> {
-    let markup = match format {
-        Format::Html => source.clone(),
+    let markup = render_text(format, &source.text)?;
+    build_document(title, &markup, Some(source.text), source.warning.as_deref(), shortened)
+}
+
+fn render_text(format: Format, source: &str) -> io::Result<String> {
+    Ok(match format {
+        Format::Html => source.to_owned(),
         // The span keeps the leading text newline on subsequent HTML parses.
-        Format::PlainText => format!("<pre><span>{}</span></pre>", escape(&source)),
-        Format::Markdown => markdown_to_html(&source),
+        Format::PlainText => format!("<pre><span>{}</span></pre>", escape(source)),
+        Format::Markdown => markdown_to_html(source),
         Format::Word | Format::LegacyWord | Format::Pdf | Format::Epub | Format::OpenDocument | Format::RichText => {
             return Err(io::Error::other(
                 "Ten format wymaga podglądu bezpośrednio z pliku.",
             ));
         }
-    };
-    build_document(title, &markup, Some(source), shortened)
+    })
 }
 
 pub(super) fn preview_working_file(
@@ -171,7 +174,7 @@ pub(super) fn preview_working_file(
 }
 
 pub(super) fn from_rendered_html(title: &str, html: &str) -> io::Result<Document> {
-    build_document(title, html, None, false)
+    build_document(title, html, None, None, false)
 }
 
 fn markdown_to_html(source: &str) -> String {
@@ -208,10 +211,14 @@ pub(super) fn convert_text(
             Ok(html_to_text(&markdown_to_html(&source)))
         }
         (Format::PlainText | Format::Markdown, ConversionTarget::Html) => {
-            Ok(from_text(format, title, source, false)?.html)
+            text_document(format, title, &source)
         }
         _ => Err(io::Error::other("Wybrany format docelowy jest niedostępny.")),
     }
+}
+
+pub(super) fn text_document(format: Format, title: &str, source: &str) -> io::Result<String> {
+    Ok(build_document(title, &render_text(format, source)?, None, None, false)?.html)
 }
 
 pub(super) fn html_to_markdown(markup: &str) -> io::Result<String> {
@@ -245,6 +252,7 @@ fn build_document(
     title: &str,
     markup: &str,
     source: Option<String>,
+    warning: Option<&str>,
     shortened: bool,
 ) -> io::Result<Document> {
     if markup.len() > HTML_LIMIT {
@@ -258,6 +266,7 @@ fn build_document(
     } else {
         ""
     };
+    let warning = warning.map(|text| format!("<p>Uwaga: {}</p>", escape(text))).unwrap_or_default();
     let title = escape(title);
     let html = format!(
         "<!doctype html><html lang=\"pl\"><head><meta charset=\"utf-8\">\
@@ -265,7 +274,7 @@ fn build_document(
          <meta name=\"referrer\" content=\"no-referrer\"><title>{title}</title>\
          <style>:root{{color-scheme:light dark}}body{{font:1rem/1.6 system-ui;margin:1.75rem auto;padding:0 1.25rem;max-width:76ch}}\
          a{{color:LinkText}}th,td{{border:1px solid GrayText;padding:.2rem .6rem}}table{{border-collapse:collapse}}pre{{white-space:pre-wrap}}</style>\
-         </head><body><main>{body}{status}</main></body></html>"
+         </head><body><main>{warning}{body}{status}</main></body></html>"
     );
     if html.encode_utf16().count() > HTML_LIMIT {
         return Err(io::Error::other(
@@ -276,7 +285,6 @@ fn build_document(
         html,
         source,
         pdf: None,
-        complete: !shortened,
         has_pdf_outline: false,
         has_pdf_page_links: false,
     })
@@ -390,14 +398,37 @@ pub(super) fn html_to_text(markup: &str) -> String {
 }
 
 pub(super) fn from_epub(reader: impl Read + Seek, title: &str) -> io::Result<Document> {
+    let book = epub_markup(reader)?;
+    build_document(title, &book.html, None, book.warning.as_deref(), book.shortened)
+}
+
+// The text and its warning for a conversion, which reports the warning on its own.
+pub(super) fn whole_epub(reader: impl Read + Seek, title: &str) -> io::Result<(String, Option<String>)> {
+    let book = epub_markup(reader)?;
+    if book.shortened {
+        return Err(io::Error::other("Dokument przekracza rozmiar obsługiwany przez konwersję."));
+    }
+    Ok((build_document(title, &book.html, None, None, false)?.html, book.warning))
+}
+
+struct Book {
+    html: String,
+    warning: Option<String>,
+    shortened: bool,
+}
+
+fn epub_markup(reader: impl Read + Seek) -> io::Result<Book> {
     let mut archive = ZipArchive::new(reader).map_err(io::Error::other)?;
     let mut chapters = Vec::new();
     let mut loaded_bytes = 0;
     let mut shortened = false;
+    let mut warning = None;
     for (url, path) in epub_spine(&mut archive)? {
-        let Some(chapter) = part(&mut archive, &path)? else {
+        let Some(chapter) = part_bytes(&mut archive, &path)? else {
             continue;
         };
+        let Decoded { text: chapter, warning: decoding } = decode(&chapter, true, false);
+        warning = warning.or(decoding);
         loaded_bytes += chapter.len();
         if loaded_bytes > HTML_LIMIT / 2 {
             shortened = true;
@@ -422,7 +453,7 @@ pub(super) fn from_epub(reader: impl Read + Seek, title: &str) -> io::Result<Doc
             "EPUB nie zawiera rozdziałów dostępnych do podglądu.",
         ));
     }
-    build_document(title, &markup, None, shortened)
+    Ok(Book { html: markup, warning, shortened })
 }
 
 fn append_epub_article(markup: &mut String, index: usize, cleaned: &str) {
@@ -441,7 +472,7 @@ fn epub_articles_survive_final_sanitizing() {
     let mut body = String::new();
     append_epub_article(&mut body, 0, "<p>Tekst</p>");
     append_epub_article(&mut body, 1, "<h3 id=\"abc\">Dalej</h3>");
-    let doc = build_document("Test", &body, None, false).unwrap();
+    let doc = build_document("Test", &body, None, None, false).unwrap();
     assert_eq!(doc.html.matches("<article>").count(), 2);
     assert!(doc.html.contains("<h2>Rozdział 1</h2>"));
     assert!(!doc.html.contains("Rozdział 2"));
@@ -501,13 +532,13 @@ pub(super) fn visit_epub_text(
     }
     let mut loaded = 0;
     for (_, path) in paths {
-        let chapter = part(&mut archive, &path)?
+        let chapter = part_bytes(&mut archive, &path)?
             .ok_or_else(|| io::Error::other("W EPUB brakuje rozdziału ze spisu treści."))?;
         loaded += chapter.len();
         if loaded > 64 * 1024 * 1024 {
             return Err(io::Error::other("EPUB przekracza rozmiar obsługiwany przez odczyt statystyk."));
         }
-        visit(&html_to_text(&chapter))?;
+        visit(&html_to_text(&decode(&chapter, true, false).text))?;
     }
     Ok(())
 }
@@ -593,14 +624,21 @@ pub(super) fn escape(value: &str) -> String {
 }
 
 fn part<R: Read + Seek>(archive: &mut ZipArchive<R>, path: &str) -> io::Result<Option<String>> {
+    part_bytes(archive, path)?.map(|bytes| match decode(&bytes, true, false) {
+        Decoded { text, warning: None } => Ok(text),
+        _ => Err(io::Error::other("Część dokumentu zawiera znaki, których nie można odczytać.")),
+    }).transpose()
+}
+
+fn part_bytes<R: Read + Seek>(archive: &mut ZipArchive<R>, path: &str) -> io::Result<Option<Vec<u8>>> {
     use zip::result::ZipError;
     let entry = match archive.by_name(path) {
         Ok(entry) => entry,
         Err(ZipError::FileNotFound) => return Ok(None),
         Err(error) => return Err(io::Error::other(error)),
     };
-    let mut buffer = String::new();
-    entry.take(XML_LIMIT + 1).read_to_string(&mut buffer)?;
+    let mut buffer = Vec::new();
+    entry.take(XML_LIMIT + 1).read_to_end(&mut buffer)?;
     if buffer.len() as u64 > XML_LIMIT {
         return Err(io::Error::other(
             "Część dokumentu Word przekracza limit podglądu.",
@@ -625,7 +663,7 @@ pub(super) fn from_docx(reader: impl Read + Seek, title: &str) -> io::Result<Doc
         .ok_or_else(|| io::Error::other("Brak treści dokumentu Word."))?;
     let mut markup = String::new();
     render.blocks(body, &mut markup, 0)?;
-    build_document(title, &markup, None, false)
+    build_document(title, &markup, None, None, false)
 }
 
 fn parse_xml(input: &str) -> io::Result<Xml<'_>> {
@@ -1019,7 +1057,7 @@ mod tests {
     fn markdown_and_html_preserve_document_structure_without_active_content() {
         let source =
             "# Zażółć\n\n[Łącze](https://example.test/)\n\n- Punkt\n\n<script>bad()</script>";
-        let document = from_text(Format::Markdown, "Tytuł < 5", source.to_owned(), false).unwrap();
+        let document = from_text(Format::Markdown, "Tytuł < 5", decode(source.as_bytes(), false, false), false).unwrap();
         assert!(document.html.contains("<h1>Zażółć</h1>"));
         assert!(document.html.contains("href=\"https://example.test/\""));
         assert!(document.html.contains("<li>Punkt</li>"));
@@ -1027,13 +1065,47 @@ mod tests {
         assert!(!document.html.contains("bad()"));
         assert_eq!(document.source.as_deref(), Some(source));
 
-        let html = from_text(Format::Html, "HTML", r##"<h2 id="cel" onclick="bad()">Tytuł</h2><a href="#cel">Przejdź</a><a href="javascript:bad()">Wpis</a><iframe src="https://example.test/"></iframe>"##.to_owned(), true).unwrap();
+        let source = r##"<h2 id="cel" onclick="bad()">Tytuł</h2><a href="#cel">Przejdź</a><a href="javascript:bad()">Wpis</a><iframe src="https://example.test/"></iframe>"##;
+        let html = from_text(Format::Html, "HTML", decode(source.as_bytes(), true, true), true).unwrap();
         assert!(html.html.contains("<h2 id=\"cel\">Tytuł</h2>"));
         assert!(html.html.contains("href=\"#cel\""));
         assert!(html.html.contains("Pokazano początek pliku."));
         assert!(!html.html.contains("bad()"));
         assert!(!html.html.contains("<iframe"));
         assert!(html.html.contains("default-src 'none'"));
+    }
+
+    fn package(parts: &[(&str, &[u8])]) -> Cursor<Vec<u8>> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (path, contents) in parts {
+            zip.start_file(*path, SimpleFileOptions::default()).unwrap();
+            zip.write_all(contents).unwrap();
+        }
+        zip.finish().unwrap()
+    }
+
+    fn book(chapters: &[&[u8]]) -> Cursor<Vec<u8>> {
+        let names: Vec<_> = (1..=chapters.len()).map(|n| format!("r{n}.xhtml")).collect();
+        let list = |entry: &str| names.iter().map(|name| entry.replace('@', name)).collect::<String>();
+        let opf = format!("<package><manifest>{}</manifest><spine>{}</spine></package>",
+            list("<item id='@' href='@'/>"), list("<itemref idref='@'/>"));
+        let mut parts: Vec<(&str, &[u8])> = vec![
+            ("META-INF/container.xml", b"<container><rootfile full-path='k.opf'/></container>"),
+            ("k.opf", opf.as_bytes()),
+        ];
+        parts.extend(names.iter().map(String::as_str).zip(chapters.iter().copied()));
+        package(&parts)
+    }
+
+    #[test]
+    fn epub_chapters_honor_their_encoding_and_warn_about_a_guess() {
+        let declared = b"<?xml version='1.0' encoding='iso-8859-2'?><p>\xb6nieg</p>";
+        let view = from_epub(book(&[declared, "<p>łąka</p>".as_bytes()]), "K").unwrap();
+        assert!(view.html.contains("śnieg") && view.html.contains("łąka") && !view.html.contains("Uwaga"));
+        let guessed = b"<p>\x9cnieg</p>";
+        assert!(from_epub(book(&[declared, guessed]), "K").unwrap().html.contains("<main><p>Uwaga: "));
+        let (html, warning) = whole_epub(book(&[declared, guessed]), "K").unwrap();
+        assert!(html.matches("śnieg").count() == 2 && !html.contains("Uwaga") && warning.is_some());
     }
 
     #[test]

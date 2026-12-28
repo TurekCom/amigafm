@@ -78,6 +78,7 @@ mod settings_io;
 mod sftp_sudo_transfer;
 mod shortcut_bindings;
 mod temp_cleanup;
+mod text_decoding;
 mod transfer_destinations;
 mod transfer_io;
 mod transfer_preparation;

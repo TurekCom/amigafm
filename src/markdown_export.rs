@@ -12,7 +12,7 @@ use url::Url;
 use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 
 use super::{CREATE_NO_WINDOW_FLAG, document_preview::{self, ConversionTarget, Document, preview_working_file},
-    media_window, worker_process};
+    media_window, text_decoding::{Decoded, decode}, worker_process};
 
 pub(super) const ENGINE_REQUIRED: &str = "Konwersja do Worda i EPUB wymaga lokalnego programu Pandoc.";
 pub(super) const PREVIEW_ENGINE_REQUIRED: &str = "Podgląd ODT i RTF wymaga lokalnego programu Pandoc.";
@@ -41,18 +41,19 @@ impl Engine {
 
     pub(super) fn export(
         &self, source: &Path, staged: &Path, target: ConversionTarget, canceled: &AtomicBool,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<String>> {
         let bytes = media_window::read_prefix(fs::File::open(source)?, media_window::TEXT_LIMIT)?;
         if bytes.len() > media_window::TEXT_LIMIT {
             return Err(io::Error::other("Dokument Markdown przekracza rozmiar obsługiwany przez konwersję."));
         }
-        let text = media_window::decode_text(&bytes);
+        let Decoded { text, warning } = decode(&bytes, false, false);
         let source_folder = source.parent().and_then(|directory| directory.canonicalize().ok());
         let safe_text = prepare_markdown(&text, source_folder.as_deref(), canceled)?;
         let title = source.file_stem().and_then(|name| name.to_str()).unwrap_or("Dokument");
         self.write_document(
             &safe_text, title, "commonmark_x-raw_html-yaml_metadata_block", staged, target, canceled,
-        )
+        )?;
+        Ok(warning)
     }
 
     pub(super) fn export_html(

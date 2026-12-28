@@ -365,7 +365,8 @@ mod tests {
         };
         let markdown = into_markdown("Przewodnik", &document).unwrap();
         assert!(markdown.contains("[Zobacz rozdział](#pdf-strona-2)"), "{markdown}");
-        let reopened = document_preview::from_text(document_preview::Format::Markdown, "Przewodnik", markdown, false).unwrap();
+        let reopened = document_preview::from_text(document_preview::Format::Markdown, "Przewodnik",
+            super::super::text_decoding::decode(markdown.as_bytes(), false, false), false).unwrap();
         assert!(reopened.html.contains("href=\"#pdf-strona-2\""));
         assert!(reopened.html.contains("id=\"pdf-strona-2\""));
     }
