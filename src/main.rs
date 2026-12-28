@@ -24246,7 +24246,7 @@ fn delete_local_entry(
         reporter.update("Usuwanie elementu.", Some(path), None);
     }
     if directory || link_to_directory {
-        fs::remove_dir(path)?;
+        remove_empty_local_dir(path, metadata)?;
     } else {
         fs::remove_file(path)?;
     }
@@ -24260,6 +24260,27 @@ fn delete_local_entry(
         reporter.add_counts(counts, "Element usunięty.", Some(path), None);
     }
     Ok(OperationResult::Done)
+}
+
+/// Windows refuses to remove a read-only folder, even an empty one or a link to a folder.
+/// Changing the attributes of a link does not touch its target.
+fn remove_empty_local_dir(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_READONLY, SetFileAttributesW};
+
+    let error = match fs::remove_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => error,
+        result => return result,
+    };
+    let attributes = metadata.file_attributes();
+    let name = path_wide(path);
+    if attributes & FILE_ATTRIBUTE_READONLY == 0
+        || unsafe { SetFileAttributesW(name.as_ptr(), attributes & !FILE_ATTRIBUTE_READONLY) } == 0
+    {
+        return Err(error);
+    }
+    fs::remove_dir(path).inspect_err(|_| {
+        unsafe { SetFileAttributesW(name.as_ptr(), attributes); }
+    })
 }
 
 fn delete_path_after_move(path: &Path) -> io::Result<()> {
@@ -25039,6 +25060,40 @@ mod tests {
         assert!(changed && !folder.exists());
         assert_eq!((progress.processed.files, progress.processed.directories, progress.processed.bytes), (3, 2, 3));
         assert_eq!(fs::read(outside.join("Zachowaj.txt")).unwrap(), b"zachowaj");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn permanent_deletion_removes_read_only_folders_and_links() {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_READONLY, SetFileAttributesW};
+
+        let root = unique_temp_file_path("AmigaFmTests", "delete-read-only").unwrap();
+        let outside = root.join("Poza usuwanym");
+        let folder = root.join("Usuwany");
+        let inner = folder.join("Podfolder");
+        let link = folder.join("Powiązanie");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(outside.join("Zachowaj.txt"), b"zachowaj").unwrap();
+        fs::write(inner.join("Plik.txt"), b"1").unwrap();
+        let linked = Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(&link).arg(&outside).output().unwrap();
+        assert!(linked.status.success());
+        for path in [&outside, &inner, &link, &folder] {
+            assert_ne!(unsafe { SetFileAttributesW(path_wide(path).as_ptr(), FILE_ATTRIBUTE_READONLY) }, 0);
+        }
+        delete_local_path(&folder, &mut None, &mut false).unwrap();
+        assert!(!folder.exists());
+        assert_eq!(fs::read(outside.join("Zachowaj.txt")).unwrap(), b"zachowaj");
+        assert_ne!(fs::symlink_metadata(&outside).unwrap().file_attributes() & FILE_ATTRIBUTE_READONLY, 0);
+
+        // A folder that cannot be removed keeps its attribute.
+        let occupied = root.join("Zajęty");
+        fs::create_dir(&occupied).unwrap();
+        fs::write(occupied.join("Plik.txt"), b"1").unwrap();
+        assert_ne!(unsafe { SetFileAttributesW(path_wide(&occupied).as_ptr(), FILE_ATTRIBUTE_READONLY) }, 0);
+        assert!(remove_empty_local_dir(&occupied, &fs::symlink_metadata(&occupied).unwrap()).is_err());
+        assert!(occupied.join("Plik.txt").exists());
+        assert_ne!(fs::symlink_metadata(&occupied).unwrap().file_attributes() & FILE_ATTRIBUTE_READONLY, 0);
         fs::remove_dir_all(&root).unwrap();
     }
 
