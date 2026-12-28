@@ -35,8 +35,9 @@ pub(super) fn decode(bytes: &[u8], markup: bool, shortened: bool) -> Decoded {
         return with_encoding(bytes, UTF_8, None);
     }
     let encoding = guess_polish(bytes);
+    let reason = if declared.is_some() { "Plik podaje błędne kodowanie." } else { "Plik nie podaje swojego kodowania." };
     with_encoding(bytes, encoding, Some(format!(
-        "Plik nie podaje swojego kodowania. Odczytano go jako {}. Część liter może być błędna.", encoding.name(),
+        "{reason} Odczytano go jako {}. Część liter może być błędna.", encoding.name(),
     )))
 }
 
@@ -162,7 +163,7 @@ mod tests {
         // A wrong declaration does not spoil proper UTF-8, and a false UTF-8 one is not trusted.
         assert_eq!(decode(xml.as_bytes(), true, false).text, xml);
         let decoded = decode(&encoded(WINDOWS_1250, "<meta charset=utf-8>źdźbło"), true, false);
-        assert!(decoded.text.ends_with("źdźbło") && decoded.warning.is_some());
+        assert!(decoded.text.ends_with("źdźbło") && decoded.warning.unwrap().starts_with("Plik podaje błędne kodowanie."));
     }
 
     #[test]
