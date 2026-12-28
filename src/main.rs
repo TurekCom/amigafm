@@ -39,6 +39,8 @@ mod numbered_choices;
 mod nvda;
 #[cfg(test)]
 mod operation_tests;
+#[cfg(test)]
+mod dialog_tests;
 mod panel_commands;
 mod panel_filter;
 mod panel_watch;

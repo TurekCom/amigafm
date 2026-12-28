@@ -738,6 +738,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn removal_from_the_search_library_keeps_the_neighbouring_row() {
+        let index = |removed, count| match library_row(removed, count) {
+            Some(Target::SearchLibraryItem { index, action: HistoryAction::Open }) => Some(index),
+            _ => None,
+        };
+        assert_eq!(index(4, 9), Some(4));
+        assert_eq!(index(4, 4), Some(3));
+        assert_eq!(index(0, 0), None);
+    }
+
+    #[test]
     fn wide_search_requires_explicit_windows_paths() {
         assert!(valid_root(Path::new(r"C:\Pobrane")));
         assert!(valid_root(Path::new(r"\\Serwer\Folder")));
