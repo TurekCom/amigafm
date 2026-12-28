@@ -9166,6 +9166,14 @@ impl AppState {
         }
     }
 
+    fn has_split_archive_parts(&self, panel_index: usize) -> bool {
+        let panel = &self.panels[panel_index];
+        panel.current_dir().is_some()
+            && self.target_paths(panel_index).is_ok_and(are_split_archive_parts)
+            && !panel.visible_entries().any(|entry| entry.kind != EntryKind::File
+                && entry.path.as_ref().is_some_and(|path| panel.marked.contains(path)))
+    }
+
     unsafe fn join_split_archive_from_selection(&mut self, panel_index: usize) {
         if !matches!(
             self.panels[panel_index].location,
@@ -9181,12 +9189,12 @@ impl AppState {
                 return;
             }
         };
-        targets.sort();
-        if targets.len() < 2 {
-            self.notify("zaznacz co najmniej dwie części archiwum");
+        if !self.has_split_archive_parts(panel_index) {
+            self.notify("Zaznacz co najmniej dwie części jednego archiwum, na przykład .001 i .002");
             return;
         }
-        let Some(base_dir) = self.panels[panel_index].current_dir_owned() else {
+        targets.sort_by_key(|path| split_part_number(path));
+        let Some(base_dir) = targets[0].parent().map(Path::to_path_buf) else {
             self.notify("panel musi wskazywać lokalny katalog");
             return;
         };
@@ -20449,6 +20457,18 @@ fn compressed_tar_inner_name(output_path: &Path) -> String {
         }
     }
     format!("{name}.tar")
+}
+
+fn split_part_number(path: &Path) -> Option<u64> {
+    path.extension()?.to_str().filter(|extension| extension.bytes().all(|byte| byte.is_ascii_digit()))?.parse().ok()
+}
+
+fn are_split_archive_parts<'a>(mut paths: impl Iterator<Item = &'a PathBuf>) -> bool {
+    let Some(first) = paths.next().filter(|path| split_part_number(path).is_some()) else { return false; };
+    let mut paths = paths.peekable();
+    paths.peek().is_some()
+        && paths.all(|path| split_part_number(path).is_some()
+            && path.with_extension("").as_os_str().eq_ignore_ascii_case(first.with_extension("")))
 }
 
 fn joined_archive_default_name(first_part: &Path) -> String {

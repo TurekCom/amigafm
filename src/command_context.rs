@@ -773,10 +773,7 @@ impl AppState {
                 panel.current_dir().is_some() && self.current_single_target(panel_index).is_ok()
             }
             IDM_JOIN_SPLIT_ARCHIVE => {
-                panel.current_dir().is_some()
-                    && self
-                        .target_paths(panel_index)
-                        .is_ok_and(|paths| paths.take(2).count() > 1)
+                self.has_split_archive_parts(panel_index)
             }
             _ => true,
         }
@@ -2626,6 +2623,19 @@ mod tests {
         let target = Target::Menu(IDM_JOIN_SPLIT_ARCHIVE);
         assert!(app.local_file_command_help(0, IDM_JOIN_SPLIT_ARCHIVE).is_none());
         assert!(app.palette_description(0, target).is_none());
+
+        // Folders and files of other names cannot be joined.
+        for (name, folder) in [("Materiały.zip.003", true), ("Inne.zip.002", false), ("Materiały.zip.txt", false)] {
+            let mut other = PanelEntry::loading();
+            other.path = Some(directory.join(name));
+            other.kind = if folder { EntryKind::Directory } else { EntryKind::File };
+            app.panels[0].marked.insert(directory.join(name));
+            app.panels[0].entries.push(other);
+            assert!(!app.menu_command_available(0, IDM_JOIN_SPLIT_ARCHIVE), "{name}");
+            app.panels[0].entries.pop();
+            app.panels[0].marked.remove(&directory.join(name));
+        }
+        assert!(split_part_number(Path::new("a.9")) < split_part_number(Path::new("a.10")));
 
         app.panels[0].marked.insert(second);
         let mut entries = Vec::new();
