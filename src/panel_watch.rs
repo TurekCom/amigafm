@@ -137,7 +137,7 @@ impl LoadToken {
     }
 
     // Sleep for a while. True means that the loader was canceled.
-    fn pause(&self, time: Duration) -> bool {
+    pub(super) fn pause(&self, time: Duration) -> bool {
         match &self.wake {
             Some(wake) => unsafe {
                 WaitForSingleObject(wake.as_raw_handle(), time.as_millis() as u32);
@@ -205,6 +205,11 @@ impl<'a> Watch<'a> {
     fn step_aside(&self, token: &LoadToken) -> Option<bool> {
         let mut state = self.lease.lock();
         if state.holds == 0 {
+            // The request may have ended before this watcher noticed it. Holds grow before
+            // the event is set, so a newer request cannot be lost here.
+            if let Some(asked) = &self.lease.asked {
+                unsafe { ResetEvent(asked.as_raw_handle()) };
+            }
             return Some(false);
         }
         self.close(&mut state);
@@ -659,6 +664,35 @@ mod tests {
         token.cancel();
         task.join().unwrap();
         assert!(LEASES.lock().unwrap().iter().all(|lease| lease.path != comparable(&disc)));
+    }
+
+    #[test]
+    fn a_request_that_ended_before_the_watcher_noticed_it_does_not_keep_it_awake() {
+        let dir = tempfile::tempdir().unwrap();
+        let disc = dir.path().join("CD1");
+        fs::create_dir(&disc).unwrap();
+        let token = LoadToken::new(PanelSort::default());
+        let watcher = Watch::open(&disc).expect("local folder");
+        let asked = || unsafe {
+            WaitForSingleObject(watcher.lease.asked.as_ref().unwrap().as_raw_handle(), 0) == WAIT_OBJECT_0
+        };
+        // The folder is still being read, so nobody lets go of it in time.
+        drop(release_below(dir.path()));
+        assert!(asked() && watcher.lease.lock().open);
+        assert_eq!(watcher.step_aside(&token), Some(false));
+        assert!(!asked());
+        // It still notices changes and the next request.
+        fs::write(disc.join("1.txt"), b"").unwrap();
+        assert!(watcher.wait_for_change(&token));
+        thread::scope(|scope| {
+            let request = scope.spawn(|| drop(release_below(dir.path())));
+            while !asked() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(watcher.step_aside(&token), Some(true));
+            request.join().unwrap();
+        });
+        assert!(!asked() && watcher.lease.lock().open);
     }
 
     #[test]
