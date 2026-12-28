@@ -527,11 +527,21 @@ impl AppState {
             PanelAction::Delete if !self.recycle_selection_available(panel_index) => {
                 Some("Kosz Windows jest niedostępny dla tego wyboru. Możesz użyć polecenia Usuń trwale")
             }
-            PanelAction::ClipboardCopy if !targets() || archive => {
+            PanelAction::ClipboardCopy if archive && targets() => {
+                Some("Schowek nie działa w archiwum. Polecenie „Kopiuj” wypakowuje do drugiego panelu")
+            }
+            PanelAction::ClipboardCut if archive && targets() => {
+                Some("Schowek nie działa w archiwum. Polecenie „Przenieś” przenosi do drugiego panelu")
+            }
+            PanelAction::ClipboardPaste if let PanelLocation::Archive(archive) = &panel.location => {
+                archive_folder_unavailable(archive)
+                    .or(Some("Schowek nie działa w archiwum. Aby dodać pliki, użyj polecenia „Kopiuj” w drugim panelu"))
+            }
+            PanelAction::ClipboardCopy if !targets() => {
                 Some("Brak pozycji dostępnych do skopiowania do schowka")
             }
             PanelAction::ClipboardCut
-                if !targets() || archive || read_only_remote(&panel.location) =>
+                if !targets() || read_only_remote(&panel.location) =>
             {
                 Some("Brak pozycji dostępnych do wycięcia")
             }
@@ -2333,6 +2343,28 @@ mod tests {
         assert_eq!(destinations(&app, ExtractMode::OtherPanel, other), [other, other]);
         app.panels[0].search_state = None;
         assert_eq!(destinations(&app, ExtractMode::Here, &root), [root.as_path(), root.as_path()]);
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
+    fn clipboard_keys_in_an_archive_name_the_commands_that_work_there() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.panels[0].location = PanelLocation::Archive(ArchiveLocation::root(PathBuf::from(r"C:\Próba\Paczka.rar")));
+        assert_eq!(app.action_unavailable(0, PanelAction::ClipboardCopy), Some("Brak pozycji dostępnych do skopiowania do schowka"));
+        let mut entry = PanelEntry::loading();
+        entry.path = Some(PathBuf::from("Dokument.txt"));
+        entry.kind = EntryKind::File;
+        app.panels[0].entries = vec![entry];
+        for (action, command) in [
+            (PanelAction::ClipboardCopy, panel_commands::COPY.name), (PanelAction::ClipboardCut, panel_commands::MOVE.name),
+        ] {
+            assert!(app.action_unavailable(0, action).unwrap().contains(&format!("„{command}”")));
+        }
+        let paste = app.action_unavailable(0, PanelAction::ClipboardPaste).unwrap();
+        assert!([ARCHIVE_REQUIRES_7ZIP, "Archiwum jest tylko do odczytu"].contains(&paste), "{paste}");
         unsafe {
             DeleteObject(app.font as _);
             DeleteObject(app.background_brush as _);
