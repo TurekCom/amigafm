@@ -7187,6 +7187,13 @@ impl AppState {
         } else {
             destination_dir.display().to_string()
         };
+        if let Some(reason) = transfer_destinations::same_folder(
+            &targets, source_remote.as_ref(), &destination_dir, destination_remote.as_ref(),
+            source_panel_index.is_some_and(|index| Some(1 - index) == destination_panel_index),
+        ) {
+            self.notify(reason);
+            return HashSet::new();
+        }
 
         let Some(transfer_preparation::TransferSources {
             counts,
@@ -8853,10 +8860,7 @@ impl AppState {
             destinations.sort();
             destinations.dedup();
         }
-        let destination_label = match destinations.as_slice() {
-            [single] => single.display().to_string(),
-            _ => "obok każdego archiwum".to_string(),
-        };
+        let destination_label = extraction_target_label(&jobs, matches!(mode, ExtractMode::NamedFolder), &destinations);
         let mut counts = ItemCounts::default();
         let mut job_summaries = Vec::new();
         for job in &jobs {
@@ -8876,7 +8880,10 @@ impl AppState {
             }
         }
         let lines = vec![
-            format!("Archiwa: {}", pluralized_elements(jobs.len())),
+            match jobs.as_slice() {
+                [job] => format!("Archiwum: {}", display_name(&job.archive_path)),
+                _ => format!("Archiwa: {}", pluralized_elements(jobs.len())),
+            },
             format!("Cel: {destination_label}"),
             format!("Obiekty: {}", counts_description(counts)),
             format!("Rozmiar: {}", format_bytes(counts.bytes)),
@@ -8902,7 +8909,7 @@ impl AppState {
             "wypakowywanie",
             "Przygotowanie operacji.",
             None,
-            destinations.first().map(PathBuf::as_path),
+            jobs.first().map(|job| job.destination.as_path()),
             ItemCounts::default(),
             counts,
             Duration::default(),
@@ -20264,6 +20271,17 @@ fn extract_archive_items_to_dir_progress(
     }
 }
 
+// Unpacking into named folders creates one folder per archive under the given place.
+fn extraction_target_label(jobs: &[ArchiveExtractJob], named_folders: bool, folders: &[PathBuf]) -> String {
+    match (jobs, folders) {
+        ([job], _) => job.destination.display().to_string(),
+        (_, [folder]) if named_folders => format!("osobne foldery w {}", folder.display()),
+        (_, [folder]) => folder.display().to_string(),
+        _ if named_folders => "osobne foldery obok archiwów".to_string(),
+        _ => "obok każdego archiwum".to_string(),
+    }
+}
+
 fn archive_extraction_summary(status: &str, tally: transfer_io::ExtractionTally) -> String {
     let mut result = status.to_owned();
     if tally.saved > 0 {
@@ -24756,6 +24774,22 @@ mod tests {
         permissions[4] = true;
         assert_eq!(mode_for_permissions(permissions, "4755"), "4775");
         assert_eq!(mode_for_permissions([false; 9], "644"), "");
+    }
+
+    #[test]
+    fn unpacking_question_names_the_real_target() {
+        let job = |name: &str, folder: &str| ArchiveExtractJob {
+            archive_path: name.into(), items: Vec::new(), destination: folder.into(),
+        };
+        let folder = |path: &str| vec![PathBuf::from(path)];
+        let one = [job(r"D:\a\Duza.zip", r"D:\a\Duza")];
+        assert_eq!(extraction_target_label(&one, true, &folder(r"D:\a")), r"D:\a\Duza");
+        let two = [job(r"D:\a\x.zip", r"D:\a\x"), job(r"D:\a\y.zip", r"D:\a\y")];
+        assert_eq!(extraction_target_label(&two, true, &folder(r"D:\a")), r"osobne foldery w D:\a");
+        assert_eq!(extraction_target_label(&two, false, &folder(r"D:\a")), r"D:\a");
+        let places = [PathBuf::from(r"D:\a"), PathBuf::from(r"D:\b")];
+        assert_eq!(extraction_target_label(&two, false, &places), "obok każdego archiwum");
+        assert_eq!(extraction_target_label(&two, true, &places), "osobne foldery obok archiwów");
     }
 
     #[test]
