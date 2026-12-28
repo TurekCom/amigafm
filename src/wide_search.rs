@@ -392,6 +392,14 @@ fn library_rows<T>(items: &[T], label: impl Fn(&T) -> &str) -> Vec<Entry> {
     }).collect()
 }
 
+// The same row after a refused removal, otherwise the one that took its place.
+fn library_row(index: usize, count: usize) -> Option<Target> {
+    count.checked_sub(1).map(|last| Target::SearchLibraryItem {
+        index: index.min(last),
+        action: HistoryAction::Open,
+    })
+}
+
 impl AppState {
     // Refresh a panel whose items were removed, renamed or copied elsewhere.
     // Search results need a new walk only when the added paths can belong to them.
@@ -516,9 +524,11 @@ impl AppState {
     }
 
     unsafe fn choose_search_phrase(&mut self) -> Option<String> {
+        let mut preferred = None;
+        let mut announcement = None;
         loop {
             let rows = library_rows(&self.settings.search_library.history, String::as_str);
-            match command_picker::show(self.hwnd, Mode::SearchHistory, &rows, &self.nvda) {
+            match command_picker::show_again_at(self.hwnd, Mode::SearchHistory, &rows, preferred, &self.nvda, announcement.take()) {
                 Ok(Some(Target::SearchLibraryItem { index, action: HistoryAction::Open })) => {
                     return self.settings.search_library.history.get(index).cloned();
                 }
@@ -528,8 +538,10 @@ impl AppState {
                     let previous = self.settings.search_library.clone();
                     self.settings.search_library.history.remove(index);
                     if self.save_search_library(previous) {
-                        self.notify("Usunięto frazę z historii.");
+                        self.set_status("Usunięto frazę z historii.");
+                        announcement = Some("Usunięto frazę z historii.");
                     }
+                    preferred = library_row(index, self.settings.search_library.history.len());
                 }
                 Err(error) => {
                     self.report_error(error);
@@ -547,9 +559,11 @@ impl AppState {
     }
 
     unsafe fn choose_saved_search(&mut self) -> Option<(SearchDefinition, Pattern)> {
+        let mut preferred = None;
+        let mut announcement = None;
         loop {
             let rows = library_rows(&self.settings.search_library.saved, |saved| &saved.name);
-            match command_picker::show(self.hwnd, Mode::SavedSearches, &rows, &self.nvda) {
+            match command_picker::show_again_at(self.hwnd, Mode::SavedSearches, &rows, preferred, &self.nvda, announcement.take()) {
                 Ok(Some(Target::SearchLibraryItem { index, action })) => {
                     let saved = self.settings.search_library.saved.get(index).cloned()?;
                     match action {
@@ -572,12 +586,14 @@ impl AppState {
                                 let previous = self.settings.search_library.clone();
                                 self.settings.search_library.saved.remove(index);
                                 if self.save_search_library(previous) {
-                                    self.notify("Usunięto zapisane wyszukiwanie.");
+                                    self.set_status("Usunięto zapisane wyszukiwanie.");
+                                    announcement = Some("Usunięto zapisane wyszukiwanie.");
                                 }
                             }
                         }
                         HistoryAction::ShowFolder => {}
                     }
+                    preferred = library_row(index, self.settings.search_library.saved.len());
                 }
                 Err(error) => {
                     self.report_error(error);
