@@ -516,6 +516,14 @@ impl AppState {
                 archive_folder_unavailable(archive)
             }
             PanelAction::NewFolder if !writable => Some("Wybierz folder z możliwością zapisu"),
+            PanelAction::Rename if entry.is_some_and(|entry| entry.network_resource.is_some()) => {
+                Some("Aby zmienić to połączenie, wybierz w menu kontekstowym „Edytuj połączenie sieciowe”")
+            }
+            PanelAction::Delete | PanelAction::DeletePermanently
+                if entry.is_some_and(|entry| entry.network_resource.is_some()) =>
+            {
+                Some("Aby usunąć to połączenie, wybierz w menu kontekstowym „Usuń połączenie sieciowe”")
+            }
             PanelAction::Rename if !has_item() || read_only_remote(&panel.location) => {
                 Some("Wybierz plik lub folder, którego nazwę można zmienić")
             }
@@ -2379,6 +2387,28 @@ mod tests {
         for (shown, message) in [(true, "Pokaż typ elementu: włączone"), (false, "Pokaż typ elementu: wyłączone")] {
             unsafe { app.refresh_toggled_view("Pokaż typ elementu", shown) };
             assert_eq!(app.status_line, message);
+        }
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
+    fn delete_and_rename_on_a_saved_connection_name_its_commands() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.panels[0].location = PanelLocation::NetworkResources;
+        app.panels[0].entries = read_network_resource_entries(&[NetworkResource {
+            display_name: "Serwer".into(), host: "example.test".into(), ..Default::default()
+        }]);
+        app.panels[0].selected = app.panels[0].entries.iter().position(|entry| entry.network_resource.is_some()).unwrap();
+        for (action, id, name) in [
+            (PanelAction::Rename, IDM_EDIT_NETWORK_CONNECTION, EDIT_NETWORK_CONNECTION_LABEL),
+            (PanelAction::Delete, IDM_REMOVE_NETWORK_CONNECTION, "Usuń połączenie sieciowe"),
+            (PanelAction::DeletePermanently, IDM_REMOVE_NETWORK_CONNECTION, "Usuń połączenie sieciowe"),
+        ] {
+            assert!(app.action_unavailable(0, action).unwrap().contains(&format!("„{name}”")));
+            assert!(app.menu_command_available(0, id));
         }
         unsafe {
             DeleteObject(app.font as _);
