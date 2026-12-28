@@ -77,6 +77,7 @@ mod recycle_bin;
 mod settings_io;
 mod sftp_sudo_transfer;
 mod shortcut_bindings;
+mod smb_login;
 mod temp_cleanup;
 mod transfer_destinations;
 mod transfer_io;
@@ -6035,6 +6036,9 @@ impl AppState {
             }
             EntryKind::NetworkResource => {
                 if let Some(resource) = entry.network_resource {
+                    if !self.sign_in_to_share(&resource) {
+                        return;
+                    }
                     if let Some(location) = resource.as_remote_location() {
                         self.panels[panel_index].search_state = None;
                         self.panels[panel_index].location = PanelLocation::Remote(location);
