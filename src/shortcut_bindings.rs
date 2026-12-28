@@ -151,6 +151,20 @@ impl Bindings {
             .collect()
     }
 
+    pub fn chord_limit(action: PanelAction) -> usize {
+        if action == PanelAction::Delete { 2 } else { Self::default_chords(action).len().max(1) }
+    }
+
+    /// The keys of a command after changing one of them. The place after the last one adds a key.
+    pub fn with_changed_chord(&self, action: PanelAction, place: usize, chord: KeyChord) -> Vec<KeyChord> {
+        let mut chords = self.chords(action);
+        match chords.get_mut(place) {
+            Some(old) => *old = chord,
+            None => chords.push(chord),
+        }
+        chords
+    }
+
     pub fn chords(&self, action: PanelAction) -> Vec<KeyChord> {
         self.0
             .get(&id(action))
@@ -244,9 +258,8 @@ impl Bindings {
                 return false;
             };
             let defaults = Self::default_chords(action);
-            let chord_limit = if action == PanelAction::Delete { 2 } else { defaults.len().max(1) };
             actions().any(|known| known == action)
-                && chords.len() <= chord_limit
+                && chords.len() <= Self::chord_limit(action)
                 && chords
                     .iter()
                     .all(|&chord| chord.can_assign() || defaults.contains(&chord))
@@ -267,6 +280,27 @@ impl Bindings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_one_key_keeps_the_other_keys_of_the_command() {
+        let action = PanelAction::NewFolder;
+        let [first, second] = Bindings::default_chords(action)[..] else { panic!("two default keys") };
+        let custom = KeyChord::new(u16::from(b'Q'), Modifiers::CONTROL_SHIFT);
+        let mut bindings = Bindings::default();
+        assert_eq!(bindings.with_changed_chord(action, 1, custom), [first, custom]);
+        bindings.replace(action, bindings.with_changed_chord(action, 0, custom));
+        let saved: Bindings = serde_json::from_str(&serde_json::to_string(&bindings).unwrap()).unwrap();
+        let bindings = saved.from_saved_layout(LAYOUT_VERSION);
+        assert_eq!(bindings.chords(action), [custom, second]);
+        assert_eq!(bindings.action_for_key(second.key, second.modifiers), Some(action));
+        assert_eq!(bindings.action_for_key(first.key, first.modifiers), None);
+
+        // A removed key leaves room for a new one, which older versions also accept.
+        let mut bindings = bindings;
+        bindings.replace(action, vec![second]);
+        assert_eq!(bindings.with_changed_chord(action, 1, custom), [second, custom]);
+        assert_eq!(Bindings::chord_limit(action), 2);
+    }
 
     #[test]
     fn search_keeps_the_primary_binding_and_removes_the_retired_duplicate() {
