@@ -2954,6 +2954,7 @@ impl SearchDialogState {
 
 struct NetworkDialogState {
     owner: HWND,
+    dropdown_selection: Option<(HWND, usize)>,
     initial: NetworkResource,
     result: Option<NetworkResource>,
     done: bool,
@@ -12177,6 +12178,13 @@ unsafe extern "system" fn network_dialog_proc(
                     return 0;
                 }
             }
+            if id == ID_NET_PROTOCOL && code == CBN_DROPDOWN as u16 {
+                if let Some(state) = network_dialog_state_mut(hwnd) {
+                    let index = SendMessageW(state.protocol_hwnd, CB_GETCURSEL, 0, 0);
+                    state.dropdown_selection = usize::try_from(index).ok().map(|index| (state.protocol_hwnd, index));
+                }
+                return 0;
+            }
             if id == ID_NET_PROTOCOL && code == CBN_SELCHANGE as u16 {
                 update_network_dialog_state(hwnd);
                 return 0;
@@ -14534,6 +14542,7 @@ unsafe fn show_network_connection_dialog(
     let initial = initial.unwrap_or_default();
     let mut state = Box::new(NetworkDialogState {
         owner,
+        dropdown_selection: None,
         initial,
         result: None,
         done: false,
@@ -14587,6 +14596,12 @@ unsafe fn show_network_connection_dialog(
         }
         if message.message == WM_KEYDOWN {
             let focused = GetFocus();
+            if focused == state.protocol_hwnd
+                && close_dropdown(&message, focused, &mut state.dropdown_selection)
+            {
+                update_network_dialog_state(hwnd);
+                continue;
+            }
             if message.wParam as u32 == 0x09 {
                 let order = network_dialog_focus_order(&state);
                 focus_in_order(&order, focused, shift_pressed());
@@ -14780,21 +14795,10 @@ unsafe fn show_archive_create_dialog(
             continue;
         }
         if message.message == WM_KEYDOWN {
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
-
             let focused = GetFocus();
-            if matches!(message.wParam as u16, VK_RETURN | VK_ESCAPE)
-                && [state.format_hwnd, state.level_hwnd, state.encryption_hwnd].contains(&focused)
-                && SendMessageW(focused, CB_GETDROPPEDSTATE, 0, 0) != 0
+            if [state.format_hwnd, state.level_hwnd, state.encryption_hwnd].contains(&focused)
+                && close_dropdown(&message, focused, &mut state.dropdown_selection)
             {
-                let selection = state.dropdown_selection.take();
-                SendMessageW(focused, WM_KEYDOWN, message.wParam, message.lParam);
-                if message.wParam as u16 == VK_ESCAPE
-                    && let Some((combo, index)) = selection
-                    && combo == focused
-                {
-                    SendMessageW(combo, CB_SETCURSEL, index, 0);
-                }
                 continue;
             }
             if message.wParam as u32 == 0x09 {
@@ -14936,6 +14940,26 @@ unsafe fn show_discovery_dialog(
         SetFocus(owner);
     }
     state.result.take()
+}
+
+// Enter keeps the highlighted item of an open list, Escape restores the previous one.
+unsafe fn close_dropdown(message: &MSG, combo: HWND, before: &mut Option<(HWND, usize)>) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+
+    if !matches!(message.wParam as u16, VK_RETURN | VK_ESCAPE)
+        || SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0) == 0
+    {
+        return false;
+    }
+    let selection = before.take();
+    SendMessageW(combo, WM_KEYDOWN, message.wParam, message.lParam);
+    if message.wParam as u16 == VK_ESCAPE
+        && let Some((previous, index)) = selection
+        && previous == combo
+    {
+        SendMessageW(combo, CB_SETCURSEL, index, 0);
+    }
+    true
 }
 
 // IsDialogMessageW sends IDOK for Enter outside the default button and these
