@@ -2,6 +2,7 @@
 //! Check only while those modifiers are held in a foreground file list.
 //! Return a normal panel key so help, custom bindings and availability still apply.
 use super::*;
+use std::sync::atomic::AtomicUsize;
 use windows_sys::Win32::UI::{
     Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnabled, VK_LWIN, VK_RWIN},
     WindowsAndMessaging::{WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER},
@@ -9,9 +10,18 @@ use windows_sys::Win32::UI::{
 
 const ZERO: u16 = b'0' as u16;
 
+// The timer belongs to the window thread, not to a window.
+static TIMER: AtomicUsize = AtomicUsize::new(0);
+
+// The main loop consumes its own ticks. A tick is dispatched here only from the
+// loop of a dialog opened with Ctrl+Shift, where nobody needs the timer.
+unsafe extern "system" fn stop_in_dialog(_: HWND, _: u32, id: usize, _: u32) {
+    KillTimer(null_mut(), id);
+    let _ = TIMER.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
+}
+
 #[derive(Default)]
 pub(super) struct ZeroKey {
-    timer: usize,
     held: bool,
 }
 
@@ -22,16 +32,16 @@ impl ZeroKey {
     }
 
     unsafe fn stop(&mut self) {
-        if self.timer != 0 {
-            KillTimer(null_mut(), std::mem::take(&mut self.timer));
+        let timer = TIMER.swap(0, Ordering::Relaxed);
+        if timer != 0 {
+            KillTimer(null_mut(), timer);
         }
     }
 
     pub(super) unsafe fn filter(&mut self, hwnd: HWND, msg: &mut MSG) -> bool {
-        let tick = self.timer != 0
-            && msg.hwnd.is_null()
-            && msg.message == WM_TIMER
-            && msg.wParam == self.timer;
+        let timer = TIMER.load(Ordering::Relaxed);
+        let tick =
+            timer != 0 && msg.hwnd.is_null() && msg.message == WM_TIMER && msg.wParam == timer;
         let key = msg.wParam as u16;
         if !tick
             && matches!(
@@ -64,9 +74,12 @@ impl ZeroKey {
             return tick;
         }
         if !tick {
-            if self.timer == 0 {
+            if timer == 0 {
                 self.held = GetKeyState(i32::from(ZERO)) < 0;
-                self.timer = SetTimer(null_mut(), 0, 20, None);
+                TIMER.store(
+                    SetTimer(null_mut(), 0, 20, Some(stop_in_dialog)),
+                    Ordering::Relaxed,
+                );
             }
             return false;
         }
