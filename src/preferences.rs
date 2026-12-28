@@ -10,7 +10,7 @@ use windows_sys::Win32::UI::Controls::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     IsWindowEnabled, VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LSHIFT, VK_RCONTROL, VK_RETURN, VK_RSHIFT,
-    VK_TAB,
+    VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, CB_GETDROPPEDSTATE,
@@ -220,6 +220,8 @@ struct Row {
 
 struct Capture {
     action: PanelAction,
+    // Which key of the command is changing. The place after the last one adds a key.
+    place: usize,
     pending: Option<KeyChord>,
 }
 
@@ -538,6 +540,21 @@ unsafe fn show(
     Ok(saved.then_some((dialog.draft, dialog.page)))
 }
 
+// The keys of a command and, when there is room, one place for a new key.
+fn changed_key_count(shortcuts: &Bindings, action: PanelAction) -> usize {
+    let count = shortcuts.chords(action).len();
+    count + usize::from(count < Bindings::chord_limit(action))
+}
+
+fn changed_key_label(shortcuts: &Bindings, action: PanelAction, place: usize) -> String {
+    let chords = shortcuts.chords(action);
+    match chords.get(place).and_then(|chord| chord.label()) {
+        Some(key) if chords.len() > 1 => format!("Zmieniasz {key}. Pozostałe klawisze zostaną."),
+        Some(key) => format!("Zmieniasz {key}."),
+        None => "Dodajesz nowy klawisz.".to_owned(),
+    }
+}
+
 impl Dialog<'_> {
     unsafe fn read_edit_settings(&mut self) -> bool {
         self.read_checks();
@@ -584,12 +601,14 @@ impl Dialog<'_> {
                     SetFocus(self.list);
                 } else if let Some(Capture {
                     action,
+                    place,
                     pending: Some(chord),
                 }) = self.capture.as_ref()
                 {
-                    let (action, chord) = (*action, *chord);
+                    let (action, place, chord) = (*action, *place, *chord);
                     self.capture = None;
-                    self.change_bindings(hwnd, action, vec![chord]);
+                    let chords = self.draft.shortcuts.with_changed_chord(action, place, chord);
+                    self.change_bindings(hwnd, action, chords);
                 } else {
                     self.set_status("Najpierw naciśnij nową kombinację klawiszy");
                 }
@@ -611,8 +630,18 @@ impl Dialog<'_> {
             {
                 return true;
             }
+            if matches!(key, VK_UP | VK_DOWN) && modifiers == Modifiers::NONE {
+                self.choose_changed_key(key == VK_DOWN);
+                return true;
+            }
             let chord = KeyChord::new(key, modifiers);
             let capture = self.capture.as_mut().unwrap();
+            let chords = self.draft.shortcuts.chords(capture.action);
+            if chords.iter().enumerate().any(|(place, &known)| known == chord && place != capture.place) {
+                capture.pending = None;
+                self.set_status("To polecenie ma już ten skrót. Wybierz inny.");
+                return true;
+            }
             if !chord.can_assign() || (modifiers.control && modifiers.alt && !left_alt_only()) {
                 capture.pending = None;
                 self.set_status("Ta kombinacja jest zarezerwowana. Wybierz inny skrót.");
@@ -731,6 +760,7 @@ impl Dialog<'_> {
             CHANGE => {
                 self.capture = Some(Capture {
                     action,
+                    place: 0,
                     pending: None,
                 });
                 let label = self.draft.shortcuts.labels(action);
@@ -739,8 +769,13 @@ impl Dialog<'_> {
                 } else {
                     &label
                 };
+                let choice = if changed_key_count(&self.draft.shortcuts, action) > 1 {
+                    format!(" {} Strzałki w górę i w dół wybierają inny klawisz.", changed_key_label(&self.draft.shortcuts, action, 0))
+                } else {
+                    String::new()
+                };
                 self.set_status(&format!(
-                    "{}, {label}. Naciśnij nową kombinację. Escape anuluje.",
+                    "{}, {label}.{choice} Naciśnij nową kombinację. Escape anuluje.",
                     row.name
                 ));
                 SetFocus(self.change);
@@ -749,6 +784,15 @@ impl Dialog<'_> {
             RESTORE => self.change_bindings(hwnd, action, Bindings::default_chords(action)),
             _ => {}
         }
+    }
+
+    unsafe fn choose_changed_key(&mut self, forward: bool) {
+        let Some(capture) = &mut self.capture else { return; };
+        let count = changed_key_count(&self.draft.shortcuts, capture.action);
+        capture.place = (capture.place + if forward { 1 } else { count - 1 }) % count;
+        capture.pending = None;
+        let label = changed_key_label(&self.draft.shortcuts, capture.action, capture.place);
+        self.set_status(&format!("{label} Naciśnij nową kombinację."));
     }
 
     unsafe fn change_bindings(&mut self, hwnd: HWND, action: PanelAction, chords: Vec<KeyChord>) {
@@ -777,7 +821,12 @@ impl Dialog<'_> {
             {
                 self.draft.shortcuts.replace(action, chords);
                 self.rebuild_list();
-                self.set_status("Zmieniono przypisanie. Zapisz ustawienia, aby zastosować zmiany.");
+                let keys = self.draft.shortcuts.labels(action);
+                self.set_status(&if keys.is_empty() {
+                    "Usunięto skrót. Zapisz ustawienia, aby zastosować zmiany.".to_owned()
+                } else {
+                    format!("Zmieniono przypisanie. Klawisze polecenia: {keys}. Zapisz ustawienia, aby zastosować zmiany.")
+                });
             } else {
                 self.set_status("Zachowano dotychczasowe przypisania");
             }
@@ -1222,6 +1271,23 @@ unsafe fn create_controls(hwnd: HWND, dialog: &mut Dialog<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_change_says_which_key_it_replaces() {
+        let action = PanelAction::NewFolder;
+        let mut shortcuts = Bindings::default();
+        let [first, second] = Bindings::default_chords(action)[..] else { panic!("two default keys") };
+        let text = |shortcuts: &Bindings, place| changed_key_label(shortcuts, action, place);
+        assert_eq!(changed_key_count(&shortcuts, action), 2);
+        assert_eq!(text(&shortcuts, 1), format!("Zmieniasz {}. Pozostałe klawisze zostaną.", second.label().unwrap()));
+        shortcuts.replace(action, vec![first]);
+        assert_eq!(changed_key_count(&shortcuts, action), 2);
+        assert_eq!(text(&shortcuts, 0), format!("Zmieniasz {}.", first.label().unwrap()));
+        assert_eq!(text(&shortcuts, 1), "Dodajesz nowy klawisz.");
+        shortcuts.replace(action, Vec::new());
+        assert_eq!(changed_key_count(&shortcuts, action), 1);
+        assert_eq!(text(&shortcuts, 0), "Dodajesz nowy klawisz.");
+    }
 
     thread_local! {
         static STEPS: std::cell::Cell<Option<(usize,bool,bool)>> = const {std::cell::Cell::new(None)};

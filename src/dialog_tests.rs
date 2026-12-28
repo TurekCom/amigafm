@@ -3,6 +3,7 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_UP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, CB_SHOWDROPDOWN, EnumThreadWindows, GUITHREADINFO, GetDlgItem, GetGUIThreadInfo,
+    GetParent, GetWindow, GW_CHILD, GW_HWNDNEXT,
     LB_GETTEXT,
 };
 
@@ -270,6 +271,29 @@ fn login_typed_for_a_found_server_is_used_with_its_address() {
 }
 
 #[test]
+fn network_form_fields_have_different_access_keys() {
+    drive(ID_NET_PROTOCOL, || unsafe {
+        let _ = register_class(NETWORK_DIALOG_CLASS, Some(network_dialog_proc));
+        let _ = show_network_connection_dialog(null_mut(), "Połączenie", "Dodaj", None, Vec::new());
+    }, |form| {
+        let mut keys = Vec::new();
+        unsafe {
+            let mut control = GetWindow(form.window, GW_CHILD);
+            while !control.is_null() {
+                let text = read_window_text(control).to_lowercase();
+                keys.extend(text.split_once('&').and_then(|(_, rest)| rest.chars().next()));
+                control = GetWindow(control, GW_HWNDNEXT);
+            }
+        }
+        keys.sort_unstable();
+        let count = keys.len();
+        keys.dedup();
+        assert!(count >= 7 && keys.len() == count, "{keys:?}");
+        form.press(VK_ESCAPE);
+    });
+}
+
+#[test]
 fn enter_on_cancel_does_not_add_a_found_server() {
     let chosen = |cancel: bool| drive(ID_NET_DISCOVERY_LIST, || unsafe {
         let _ = register_class(DISCOVERY_DIALOG_CLASS, Some(discovery_dialog_proc));
@@ -367,4 +391,63 @@ fn protected_archive_asks_until_the_password_fits_and_escape_returns_to_its_fold
     let (inside, known, _, names, _) = drive(ID_DIALOG_EDIT, open(archive, before), |form| form.press(VK_ESCAPE));
     assert!(!inside && !known);
     assert!(names.contains(&"inny.txt".to_owned()) && !names.contains(&"Sejf.7z".to_owned()), "{names:?}");
+}
+
+// Answers the dialogs that open one after another with these texts.
+fn answer_in_turn(answers: Vec<&'static str>, open: impl FnOnce() + Send + 'static) -> Vec<(String, String)> {
+    let (ready, launched) = mpsc::channel();
+    let dialog = thread::spawn(move || {
+        ready.send(unsafe { GetCurrentThreadId() }).unwrap();
+        open();
+    });
+    let thread = launched.recv().unwrap();
+    let mut previous: HWND = null_mut();
+    let shown = answers.into_iter().map(|answer| {
+        let mut form = Form { window: null_mut(), thread };
+        wait_for("the next dialog", || unsafe {
+            form.window = null_mut();
+            let focus = focus_of(thread);
+            if !focus.is_null() {
+                form.window = GetParent(focus);
+            }
+            form.window != previous && !form.window.is_null() && focus == form.control(ID_DIALOG_EDIT)
+        });
+        previous = form.window;
+        let before = (form.first_line(), unsafe { read_window_text(form.control(ID_DIALOG_EDIT)) });
+        form.type_into(ID_DIALOG_EDIT, answer);
+        form.press(VK_RETURN);
+        before
+    }).collect();
+    dialog.join().unwrap();
+    shown
+}
+
+#[test]
+fn a_rejected_name_or_pattern_returns_with_the_text_and_the_reason() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().to_path_buf();
+    fs::write(root.join("stary.txt"), "").unwrap();
+    fs::write(root.join("zajęty.txt"), "").unwrap();
+    let base = root.clone();
+    let shown = answer_in_turn(vec!["zajęty.txt", "a?b", "nowy.txt", "nowy.txt", "Folder", "re:(", "*.TXT"], move || unsafe {
+        let _ = register_class(INPUT_DIALOG_CLASS, Some(input_dialog_proc));
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        assert_eq!(app.rename_path_with_dialog(&base.join("stary.txt"), "stary.txt", None), Some(base.join("nowy.txt")));
+        app.panels[0].location = PanelLocation::Filesystem(base.clone());
+        app.create_folder(0);
+        app.panels[0].entries = vec![PanelEntry {
+            name: "nowy.txt".into(), path: Some(base.join("nowy.txt")), kind: EntryKind::File, ..PanelEntry::loading()
+        }];
+        app.mark_by_name_pattern(0);
+        assert!(app.panels[0].marked.contains(&base.join("nowy.txt")));
+        app.panels[0].load_cancel.cancel();
+    });
+    assert_eq!(shown[0].1, "stary.txt");
+    assert_eq!(shown[1], (NAME_TAKEN.into(), "zajęty.txt".into()));
+    assert!(shown[2].0.contains("poprawnymi znakami"));
+    assert_eq!(shown[2].1, "a?b");
+    assert_eq!(shown[4], (NAME_TAKEN.into(), "nowy.txt".into()));
+    assert!(root.join("Folder").is_dir());
+    assert_eq!(shown[6].1, "re:(");
+    assert_ne!(shown[6].0, shown[5].0);
 }

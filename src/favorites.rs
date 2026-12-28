@@ -284,7 +284,7 @@ impl Favorites {
             return false;
         }
         list.push(favorite.path.clone());
-        list.sort_by_cached_key(|path| path.to_string_lossy().to_lowercase());
+        list.sort_by_cached_key(|path| name_order::name_key(&path.to_string_lossy()));
         true
     }
 
@@ -353,7 +353,7 @@ impl Favorites {
                 unassigned.push(row);
             }
         }
-        unassigned.sort_by_cached_key(|entry| entry.label.to_lowercase());
+        unassigned.sort_by_cached_key(|entry| name_order::name_key(&entry.label));
         slots.into_iter().flatten().chain(unassigned).collect()
     }
 
@@ -1105,7 +1105,7 @@ impl AppState {
                             ))
                         }
                     } else {
-                        self.check_local_favorite(PathBuf::from(value.trim()))
+                        self.check_local_favorite(PathBuf::from(panel_navigation::without_quotes(&value)))
                     };
                     match updated {
                         Ok(None) => {}

@@ -777,7 +777,7 @@ unsafe fn show_dialog<'a>(
         }
         if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
             && (message.hwnd == hwnd || IsChild(hwnd, message.hwnd) != 0)
-            && !is_repeated_dialog_action(&message)
+            && (state.result_help || !is_repeated_dialog_action(&message))
             && state.handle_file_key(hwnd, &message, GetFocus())
         {
             continue;
@@ -1353,12 +1353,23 @@ impl Picker<'_> {
         let key = message.wParam as u16;
         let mods = panel_key_modifiers();
         let command = files.bindings.action_for_key(key, mods);
+        if self.result_help
+            && let Some(description) = self.result_key_description(key, mods, command, focus)
+        {
+            if message.lParam & (1 << 30) == 0 {
+                let label = super::shortcut_bindings::KeyChord::new(key, mods).label().unwrap_or_default();
+                self.nvda.speak(format!("{label}, {description}").trim_start_matches(", "));
+            }
+            return true;
+        }
         if focus == self.list && command == Some(PanelAction::FileDetails) {
             self.start_details(hwnd, true);
             return true;
         }
-        if focus != self.list && focus != self.query { return false; }
-        if (focus == self.list || self.result_help && key == VK_ESCAPE
+        let about_help = self.result_help && (key == VK_ESCAPE
+            || matches!(command, Some(PanelAction::ToggleKeyboardHelp | PanelAction::CommandPalette | PanelAction::ContextMenu)));
+        if focus != self.list && focus != self.query && !about_help { return false; }
+        if (focus == self.list || about_help
             || matches!(command, Some(PanelAction::ConvertDocument | PanelAction::DeferredFiles)))
             && self.handle_result_command(hwnd, message, command) {
             return true;
@@ -1375,6 +1386,70 @@ impl Picker<'_> {
             _ => return false,
         }
         true
+    }
+
+    // What a key would do, so that the keyboard help never does it. None leaves the key to
+    // the list: moving, typing the phrase, leaving the help and commands that describe themselves.
+    unsafe fn result_key_description(&self, key: u16, modifiers: Modifiers, command: Option<PanelAction>, focus: HWND) -> Option<String> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            MAPVK_VK_TO_CHAR, MapVirtualKeyW, VK_BACK, VK_BROWSER_BACK, VK_CAPITAL, VK_CONTROL, VK_END, VK_F4, VK_HOME,
+            VK_INSERT, VK_LAUNCH_APP2, VK_LWIN, VK_MENU, VK_NEXT, VK_NUMLOCK, VK_PACKET, VK_PRIOR, VK_RWIN, VK_SCROLL,
+            VK_SHIFT, VK_SPACE,
+        };
+        let plain = matches!(modifiers, Modifiers::NONE | Modifiers::SHIFT);
+        let editing = focus == self.query;
+        if matches!(key, VK_CONTROL | VK_MENU | VK_SHIFT | VK_CAPITAL | VK_INSERT | VK_ESCAPE | VK_NUMLOCK | VK_SCROLL
+                | VK_LWIN | VK_RWIN | VK_PACKET | VK_BROWSER_BACK..=VK_LAUNCH_APP2)
+            || matches!(command, Some(PanelAction::ToggleKeyboardHelp | PanelAction::ShortcutList | PanelAction::CommandPalette | PanelAction::ContextMenu))
+            || plain && key == VK_TAB
+            || modifiers == Modifiers::NONE && matches!(key, VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT)
+            || editing && plain && (matches!(key, VK_BACK | VK_DELETE | VK_LEFT | VK_RIGHT | VK_SPACE | VK_HOME | VK_END)
+                || key != VK_RETURN && char::from_u32(MapVirtualKeyW(u32::from(key), MAPVK_VK_TO_CHAR)).is_some_and(|ch| ch > ' '))
+            || editing && modifiers.control && modifiers.alt // letters typed with AltGr
+        {
+            return None;
+        }
+        if modifiers == Modifiers::ALT && let Some(letter) = u8::try_from(key).ok().filter(u8::is_ascii_alphanumeric) {
+            let button = [self.accept, self.manage, self.close].into_iter().filter(|button| !button.is_null())
+                .map(|button| read_window_text(button))
+                .find(|name| name.to_uppercase().contains(&format!("&{}", char::from(letter))));
+            if let Some(name) = button {
+                return Some(format!("Naciśnij przycisk {}", name.replace('&', "")));
+            }
+        }
+        let on_file = self.selected_file().is_some();
+        let text = match (command, key, modifiers) {
+            (Some(PanelAction::FileDetails), ..) if focus == self.list => "Odczytaj szczegóły pliku",
+            (Some(PanelAction::ReadContainingFolder), ..) => "Odczytaj ścieżkę folderu",
+            (Some(PanelAction::QuickFilters), ..) => "Otwórz szybkie filtry",
+            (Some(PanelAction::ClearPanelFilter), ..) => "Wyczyść szybki filtr",
+            (Some(PanelAction::QuickFilterSlot(digit)), ..) => {
+                let name = self.result_filters().and_then(|slots| slots.label(digit));
+                return Some(name.map_or("Do tej cyfry brak przypisanego filtru".into(), |name| format!("Pokaż tylko pliki z filtru {name}")));
+            }
+            (_, VK_RETURN, Modifiers::CONTROL) => "Przejdź do folderu pliku",
+            (_, VK_RETURN | VK_SPACE, Modifiers::NONE) if focus != self.list && !editing => "Naciśnij wskazany przycisk",
+            (_, VK_RETURN, _) if on_file => "Otwórz wskazany plik",
+            (_, VK_RETURN, _) => "Wybierz wskazaną pozycję",
+            (_, VK_DELETE, Modifiers::NONE) if focus == self.list && self.mode == Mode::ChangedFiles => {
+                "Ukryj wpis do następnej zmiany. Plik zostaje na dysku"
+            }
+            (_, VK_DELETE, Modifiers::NONE) if focus == self.list && !matches!(self.mode, Mode::IndexedRecent | Mode::DeferredFiles) => {
+                "Usuń wpis z listy. Plik zostaje na dysku"
+            }
+            (_, VK_F5, Modifiers::NONE) if self.mode == Mode::IndexedRecent => "Odśwież indeks w tle",
+            (_, VK_F5, Modifiers::NONE) if self.mode == Mode::ChangedFiles => "Sprawdź obserwowane foldery w tle",
+            (_, VK_F4, Modifiers::ALT) => "Zamknij listę",
+            _ if key == u16::from(b'S') && modifiers == Modifiers::ALT => "Przejdź do pola szukania",
+            // Letters move to a name.
+            _ if focus == self.list && plain && command.is_none()
+                && u8::try_from(key).is_ok_and(|key| key.is_ascii_alphanumeric()) => return None,
+            _ if focus == self.list && ResultCommand::ALL.into_iter()
+                .any(|known| known.applies_in(self.mode) && Some(known.action()) == command) => return None,
+            _ if matches!(command, Some(PanelAction::ConvertDocument | PanelAction::DeferredFiles)) => return None,
+            _ => "Skrót bez polecenia na tej liście",
+        };
+        Some(text.to_owned())
     }
 
     unsafe fn handle_result_command(&mut self, hwnd: HWND, message: &MSG, action: Option<PanelAction>) -> bool {
@@ -2247,6 +2322,71 @@ mod tests {
             assert!(picker.result == Some(original[0].target));
             DestroyWindow(list);
         }
+    }
+
+    #[test]
+    fn keyboard_help_on_a_file_list_describes_keys_and_never_runs_them() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_F4, VK_HOME, VK_SPACE};
+        let paths = [PathBuf::from(r"C:\Próba\Raport.docx")];
+        let entries = [Entry {
+            target: Target::RecentFile { index: 0, action: HistoryAction::Open },
+            label: "Raport.docx".into(), search_name: None,
+        }];
+        let (bindings, filters, mut view, mut position) = (Bindings::default(), Slots::default(), ResultView::default(), ResultPosition::default());
+        let nvda = NvdaController::silent();
+        unsafe {
+            let window = |class: &str, text: &str| CreateWindowExW(0, wide(class).as_ptr(), wide(text).as_ptr(), 0, 0, 0, 320, 100,
+                null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            let (list, query, accept) = (window("LISTBOX", ""), window("EDIT", ""), window("BUTTON", "&Otwórz"));
+            let mut picker = Picker {
+                mode: Mode::RecentFiles, entries: Cow::Borrowed(&entries), palette_search: None, favorite_list: None,
+                favorite_help: false, result_help: true, range_selection: None, require_enter: false, announce_history: false,
+                index: None, watched: Some(WatchedList { view: &mut view, filters: &filters, position: &mut position }), watch_scan: None,
+                files: Some(FileList { paths: Cow::Borrowed(&paths), bindings: &bindings, options: ViewOptions::default(), undo_unavailable: None }),
+                details: None, nvda: &nvda, visible: Vec::new(), name_jump: NameJump::default(), return_focus: null_mut(), query, list,
+                accept, manage: null_mut(), favorite_views: [null_mut(); FavoriteView::OPTIONS.len()],
+                close: null_mut(), done: false, result: None,
+            };
+            picker.refresh_entries(Some(0));
+            let describe = |picker: &Picker<'_>, key, modifiers, focus| {
+                picker.result_key_description(key, modifiers, bindings.action_for_key(key, modifiers), focus)
+            };
+            let digit = Modifiers { alt: true, shift: true, control: false };
+            for (key, modifiers, expected) in [
+                (VK_DELETE, Modifiers::NONE, "Usuń wpis"), (VK_RETURN, Modifiers::NONE, "Otwórz wskazany plik"),
+                (VK_RETURN, Modifiers::CONTROL, "folderu pliku"), (u16::from(b'1'), digit, "Dokumenty"),
+                (u16::from(b'0'), digit, "Wyczyść"), (u16::from(b'F'), digit, "szybkie filtry"),
+                (VK_LEFT, Modifiers::NONE, "szczegóły"), (u16::from(b'O'), Modifiers::ALT, "przycisk Otwórz"),
+                (VK_F4, Modifiers::ALT, "Zamknij"), (VK_F5, Modifiers::NONE, "bez polecenia"),
+            ] {
+                let text = describe(&picker, key, modifiers, list);
+                assert!(text.as_ref().is_some_and(|text| text.contains(expected)), "{key} {text:?}");
+            }
+            assert!(describe(&picker, VK_SPACE, Modifiers::NONE, accept).unwrap().contains("przycisk"));
+            for key in [VK_UP, VK_DOWN, VK_HOME, VK_TAB, VK_ESCAPE, u16::from(b'R')] {
+                assert_eq!(describe(&picker, key, Modifiers::NONE, list), None);
+            }
+            for key in [VK_BACK, VK_DELETE, VK_SPACE, VK_LEFT, u16::from(b'R'), u16::from(b'7')] {
+                assert_eq!(describe(&picker, key, Modifiers::NONE, query), None, "{key}");
+            }
+            assert!(describe(&picker, VK_RETURN, Modifiers::NONE, query).is_some());
+
+            let press = |picker: &mut Picker<'_>, key: u16, focus| {
+                let message = MSG { message: WM_KEYDOWN, wParam: usize::from(key), ..std::mem::zeroed() };
+                picker.handle_file_key(null_mut(), &message, focus)
+            };
+            for key in [VK_DELETE, VK_RETURN, VK_LEFT, VK_F5, VK_SPACE] {
+                assert!(press(&mut picker, key, list));
+                assert!(!picker.done && picker.result.is_none() && picker.details.is_none());
+            }
+            assert!(!press(&mut picker, VK_SPACE, query));
+            assert!(press(&mut picker, VK_ESCAPE, accept));
+            assert!(!picker.result_help && !picker.done);
+            assert!(!press(&mut picker, VK_DELETE, list));
+            drop(picker);
+            for window in [list, query, accept] { DestroyWindow(window); }
+        }
+        assert!(view.marked.is_empty());
     }
 
     #[test]

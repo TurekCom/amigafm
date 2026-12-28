@@ -106,6 +106,26 @@ pub(super) fn run_program(owner: HWND, path: &Path) -> io::Result<()> {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Opened {
+    Shortcut,
+    Chooser,
+}
+
+/// Opens the shortcut file itself, because only Windows knows its arguments and folder.
+/// When its target has no program, asks for one for the target.
+pub(super) fn open_shortcut(
+    shortcut: &Path,
+    target: Option<&Path>,
+    open: impl FnOnce(&Path) -> io::Result<()>,
+    choose: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<Opened> {
+    match (open(shortcut), target) {
+        (Err(error), Some(target)) if no_association(&error) => choose(target).map(|()| Opened::Chooser),
+        (result, _) => result.map(|()| Opened::Shortcut),
+    }
+}
+
 pub(super) fn open(owner: HWND, target: &Path) -> io::Result<()> {
     match shell(owner, "open", target, None) {
         Err(e)
@@ -202,6 +222,33 @@ mod tests {
         ] {
             assert_eq!(program(Path::new(path)), None);
         }
+    }
+
+    #[test]
+    fn shortcut_is_opened_itself_and_only_a_missing_program_opens_the_chooser() {
+        use std::cell::RefCell;
+        let shortcut = Path::new(r"C:\Pulpit\Plan.lnk");
+        let target = Path::new(r"C:\Dane\plan.nieznany");
+        let run = |target: Option<&Path>, code: Option<u32>| {
+            let calls = RefCell::new(Vec::new());
+            let result = open_shortcut(shortcut, target, |path| {
+                calls.borrow_mut().push(path.to_owned());
+                code.map_or(Ok(()), |code| Err(io::Error::from_raw_os_error(code as i32)))
+            }, |path| {
+                calls.borrow_mut().push(path.to_owned());
+                Ok(())
+            });
+            (result.map_err(|error| error.raw_os_error().unwrap() as u32), calls.into_inner())
+        };
+        let own = vec![shortcut.to_owned()];
+        assert_eq!(run(Some(target), None), (Ok(Opened::Shortcut), own.clone()));
+        assert_eq!(run(Some(target), Some(ERROR_NO_ASSOCIATION)),
+            (Ok(Opened::Chooser), vec![shortcut.to_owned(), target.to_owned()]));
+        for code in [2, 5, 53, ERROR_CANCELLED] {
+            assert_eq!(run(Some(target), Some(code)), (Err(code), own.clone()));
+        }
+        // A shortcut to a Windows app has no file to choose a program for.
+        assert_eq!(run(None, Some(ERROR_NO_ASSOCIATION)), (Err(ERROR_NO_ASSOCIATION), own));
     }
 
     #[test]

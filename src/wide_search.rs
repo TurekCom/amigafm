@@ -78,6 +78,7 @@ impl SearchLibrary {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct SearchState {
     pub(super) definition: SearchDefinition,
     pub(super) query: Pattern,
@@ -87,7 +88,7 @@ pub(super) struct SearchState {
     pub(super) recheck: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct SearchReport {
     skipped: Vec<String>,
     omission_count: usize,
@@ -186,7 +187,7 @@ impl SearchDefinition {
                     (depth == 1 || self.recursive && depth > 1).then_some((index, depth))
                 })
             });
-            (rank, entry.kind != EntryKind::Directory, entry.name.to_lowercase(), entry.path.clone())
+            (rank, entry.kind != EntryKind::Directory, name_order::name_key(&entry.name), entry.path.clone())
         });
     }
 }
@@ -325,7 +326,7 @@ pub(super) fn recheck_results(rows: &mut Vec<PanelEntry>, query: &Pattern, show_
                 *row = PanelEntry::with_metadata(path.clone(), metadata);
                 true
             }
-            Err(error) => error.kind() != io::ErrorKind::NotFound,
+            Err(error) => !path_is_gone(&error),
         }
     });
 }

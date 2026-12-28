@@ -41,6 +41,7 @@ mod lost_place;
 mod media_window;
 mod markdown_export;
 mod name_jump;
+mod name_order;
 mod numbered_choices;
 mod nvda;
 #[cfg(test)]
@@ -82,6 +83,7 @@ mod image_conversion;
 mod search_pattern;
 mod recycle_bin;
 mod settings_io;
+mod settings_merge;
 mod sftp_sudo_transfer;
 mod shortcut_bindings;
 mod smb_login;
@@ -186,7 +188,7 @@ use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
     CMF_CANRENAME, CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, DefSubclassProc,
     RemoveWindowSubclass, SEE_MASK_NOCLOSEPROCESS, SHBindToParent, SHELLEXECUTEINFOW,
-    SHOP_FILEPATH, SHObjectProperties, SLGP_UNCPRIORITY,
+    SHOP_FILEPATH, SHObjectProperties, SLGP_UNCPRIORITY, SLR_NO_UI, SLR_NOSEARCH, SLR_NOUPDATE,
     SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass, ShellExecuteExW,
     ShellLink,
 };
@@ -2562,11 +2564,19 @@ impl PanelModel {
     }
 
     fn select_path(&mut self, path: &Path) {
-        if let Some(index) = self
+        let exact = self
             .entries
             .iter()
-            .position(|entry| entry.path.as_deref() == Some(path))
-        {
+            .position(|entry| entry.path.as_deref() == Some(path));
+        // A typed path can differ in letter case. On servers and in archives this is another file.
+        let found = exact.or_else(|| {
+            if !matches!(self.location, PanelLocation::Filesystem(_)) { return None; }
+            let wanted = path.to_string_lossy().to_lowercase();
+            self.entries.iter().position(|entry| {
+                entry.path.as_ref().is_some_and(|path| path.to_string_lossy().to_lowercase() == wanted)
+            })
+        });
+        if let Some(index) = found {
             self.selected = index;
         }
     }
@@ -3363,6 +3373,7 @@ struct AppState {
     status_hwnd: HWND,
     status_line: String,
     settings_startup_notice: Option<&'static str>,
+    saved_settings: serde_json::Value,
     keyboard_help: bool,
     nvda: NvdaController,
     font: HFONT,
@@ -4499,6 +4510,7 @@ impl AppState {
 
     fn with_settings(mut settings: AppSettings) -> io::Result<Self> {
         settings.migrate_network_profile_ids();
+        let saved_settings = settings_value(&settings)?;
         let fallback_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("C:\\"));
         let (left_location, left_fallback) =
             startup_panel_location(settings.left_panel_location.clone());
@@ -4551,6 +4563,7 @@ impl AppState {
             status_hwnd: null_mut(),
             status_line,
             settings_startup_notice: None,
+            saved_settings,
             keyboard_help: false,
             nvda,
             font,
@@ -4580,7 +4593,8 @@ impl AppState {
         self.settings.discovery_cache = self.discovery_cache.clone();
         self.settings.left_panel_location = Some(self.panels[0].saved_location().clone());
         self.settings.right_panel_location = Some(self.panels[1].saved_location().clone());
-        save_settings_file(&self.settings)
+        self.saved_settings = save_settings_file(&settings_file_path(), &self.settings, &self.saved_settings)?;
+        Ok(())
     }
 
     fn save_settings_or_report(&mut self) {
@@ -5928,7 +5942,7 @@ impl AppState {
     }
 
     unsafe fn enter_directory(&mut self, panel_index: usize, path: PathBuf) {
-        self.panels[panel_index].leave_search();
+        self.panels[panel_index].leave_search_for_folder();
         match &self.panels[panel_index].location {
             PanelLocation::Remote(current) => {
                 self.panels[panel_index].location = PanelLocation::Remote(RemoteLocation {
@@ -5960,27 +5974,39 @@ impl AppState {
         };
 
         if is_windows_shortcut_path(&path) {
-            match resolve_windows_shortcut(&path) {
-                Ok(target) => {
-                    if local_path_is_directory(&target) {
-                        self.enter_directory(panel_index, target.clone());
-                        self.notify(format!("otwieram skrót do {}", display_name(&target)));
-                    } else {
-                        match self.open_and_record_local_file(&target) {
-                            Ok(()) => {
-                                self.notify_extra_action(format!("otwieram skrót do {}", display_name(&target)))
-                            }
-                            Err(error) => self.report_error(error),
-                        }
-                    }
+            // Shortcuts to Windows apps and system folders have no path. Windows opens them itself.
+            let target = resolve_windows_shortcut(&path).ok();
+            if let Some(target) = &target {
+                if local_path_is_directory(target) {
+                    self.enter_directory(panel_index, target.clone());
+                    self.notify(format!("otwieram skrót do {}", display_name(target)));
                     return;
                 }
-                Err(error) => {
-                    self.notify_non_interrupting(format!(
-                        "nie udało się odczytać skrótu, otwieram normalnie: {error}"
+                if shortcut_target_missing(target) {
+                    self.report_error(format!(
+                        "Skrót {} nie działa, bo jego cel nie istnieje: {}",
+                        display_name(&path), target.display()
                     ));
+                    return;
                 }
             }
+            // The shortcut itself also keeps the arguments, the working folder and the administrator flag.
+            let opened = admin_launch::open_shortcut(&path, target.as_deref(),
+                |shortcut| admin_launch::open(self.hwnd, shortcut),
+                |target| choose_system_application(&target.display().to_string()));
+            match opened {
+                Ok(admin_launch::Opened::Chooser) => {}
+                Ok(admin_launch::Opened::Shortcut) => {
+                    let target = target.unwrap_or(path);
+                    if target.is_file() {
+                        self.record_local_file_open(&target);
+                    }
+                    self.notify_extra_action(format!("otwieram skrót do {}", display_name(&target)));
+                }
+                Err(error) if admin_launch::cancelled(&error) => {}
+                Err(error) => self.report_error(format!("Nie można otworzyć skrótu {}. {error}", display_name(&path))),
+            }
+            return;
         }
 
         if let Some(target) = entry.link_target {
@@ -6003,7 +6029,7 @@ impl AppState {
                 self.notify(ARCHIVE_REQUIRES_7ZIP);
                 return;
             }
-            self.panels[panel_index].leave_search();
+            self.panels[panel_index].leave_search_for_folder();
             self.panels[panel_index].location =
                 PanelLocation::Archive(ArchiveLocation::root(path.clone()));
             if let Err(error) = self.refresh_and_keep(panel_index, None) {
@@ -6450,10 +6476,10 @@ impl AppState {
                 }
             }
             PanelLocation::NetworkResources => {
-                self.panels[panel_index].location = PanelLocation::Drives;
-                if let Err(error) = self.refresh_and_keep(panel_index, None) {
-                    self.report_error(error);
-                }
+                let entry = PanelEntry::network_placeholder();
+                self.request_visit(panel_index, panel_navigation::Visit::to_location(
+                    PanelLocation::Drives, Some(panel_navigation::Position::Named(entry.kind, entry.name)),
+                ));
             }
             PanelLocation::Remote(remote) => {
                 if let Some(parent) = remote_parent_path(&remote.path) {
@@ -6753,6 +6779,7 @@ impl AppState {
     unsafe fn exit_search_results(&mut self, panel_index: usize) {
         let Some(origin) = self.panels[panel_index].leave_search() else { return; };
         self.reset_panel_filter(panel_index);
+        self.panels[panel_index].history.close_results(&origin);
         self.request_visit(panel_index, origin);
         self.notify("wyjście z wyników wyszukiwania");
     }
@@ -6771,7 +6798,7 @@ impl AppState {
             self.notify("anulowano");
             return;
         };
-        let normalized = extension.trim().trim_start_matches('.').to_lowercase();
+        let normalized = extension.trim().trim_start_matches(['*', '.']).to_lowercase();
         if normalized.is_empty() {
             self.notify("rozszerzenie nie może być puste");
             return;
@@ -6801,9 +6828,15 @@ impl AppState {
     }
 
     unsafe fn mark_by_name_pattern(&mut self, panel_index: usize) {
+        self.notify("zaznaczanie po nazwie, pole edycji");
+        self.ask_until_accepted("", |app, typed, reason| app.ask_and_mark_by_name(panel_index, typed, reason));
+    }
+
+    unsafe fn ask_and_mark_by_name(
+        &mut self, panel_index: usize, typed: &str, reason: Option<&str>,
+    ) -> Result<Option<()>, Rejected> {
         let Some(pattern) = ({
-            self.notify("zaznaczanie po nazwie, pole edycji");
-            show_input_dialog_with_labels(
+            show_input_dialog_again(
                 self.hwnd,
                 InputDialogLabels {
                     title: "Zaznacz po nazwie",
@@ -6812,24 +6845,20 @@ impl AppState {
                     accept: "&Zaznacz",
                     cancel: "&Anuluj",
                 },
-                "",
+                typed,
                 Some(&self.nvda),
+                reason,
             )
         }) else {
             self.notify("anulowano");
-            return;
+            return Ok(None);
         };
-        let pattern = pattern.trim();
-        if pattern.is_empty() {
-            self.notify("nazwa nie może być pusta");
-            return;
+        if pattern.trim().is_empty() {
+            return Err(Rejected::new(pattern, "Wpisz wzorzec nazwy."));
         }
-        let query = match search_pattern::Pattern::filename(pattern) {
+        let query = match search_pattern::Pattern::filename(pattern.trim()) {
             Ok(query) => query,
-            Err(error) => {
-                self.report_error(error);
-                return;
-            }
+            Err(error) => return Err(Rejected::new(pattern, error)),
         };
         let panel = &mut self.panels[panel_index];
         let mut matched = 0usize;
@@ -6849,6 +6878,7 @@ impl AppState {
         self.rebuild_panel(panel_index);
         self.focus_panel(panel_index, false);
         self.announce_mark_change(format!("Zaznaczono {}", pluralized_elements(matched)));
+        Ok(None)
     }
 
     // Operation targets in list order. Checks that only need to look at them
@@ -8095,11 +8125,7 @@ impl AppState {
         }
         resource.ensure_profile_id();
         self.settings.network_resources.push(resource.clone());
-        self.settings.network_resources.sort_by(|left, right| {
-            left.effective_display_name()
-                .to_lowercase()
-                .cmp(&right.effective_display_name().to_lowercase())
-        });
+        self.settings.network_resources.sort_by_cached_key(|resource| name_order::name_key(&resource.effective_display_name()));
         self.save_settings_or_report();
         self.refresh_network_panels();
         self.notify(format!(
@@ -8632,11 +8658,7 @@ impl AppState {
         {
             *resource = updated.clone();
         }
-        self.settings.network_resources.sort_by(|left, right| {
-            left.effective_display_name()
-                .to_lowercase()
-                .cmp(&right.effective_display_name().to_lowercase())
-        });
+        self.settings.network_resources.sort_by_cached_key(|resource| name_order::name_key(&resource.effective_display_name()));
         self.update_open_remote_resources(&old_key, Some(&updated));
         self.save_settings_or_report();
         self.refresh_network_panels();
@@ -9885,7 +9907,7 @@ impl AppState {
             return;
         }
         match self.current_single_target(panel_index) {
-            Ok(path) => match open_properties_sheet(self.hwnd, &path, Some("Security")) {
+            Ok(path) => match open_properties_sheet(self.hwnd, &path, Some(&security_page_name())) {
                 Ok(()) => self.notify(format!("uprawnienia {}", display_name(&path))),
                 Err(error) => self.report_error(error),
             },
@@ -10127,31 +10149,49 @@ impl AppState {
         true
     }
 
+    // Repeat a dialog with the typed text and the reason why it was not accepted.
+    unsafe fn ask_until_accepted<T>(
+        &mut self, name: &str, mut attempt: impl FnMut(&mut Self, &str, Option<&str>) -> Result<Option<T>, Rejected>,
+    ) -> Option<T> {
+        let mut rejected = Rejected { typed: name.to_owned(), reason: String::new() };
+        loop {
+            let reason = (!rejected.reason.is_empty()).then_some(rejected.reason.as_str());
+            match attempt(self, &rejected.typed, reason) {
+                Ok(result) => return result,
+                Err(again) => rejected = again,
+            }
+        }
+    }
+
     unsafe fn rename_path_with_dialog(
         &mut self, target: &Path, name: &str, expected: Option<&transfer_io::LocalPathState>,
     ) -> Option<PathBuf> {
-        let Some(new_name) = show_rename_dialog(self.hwnd, name, Some(&self.nvda)) else {
+        self.ask_until_accepted(name, |app, typed, reason| app.ask_and_rename_path(target, typed, reason, expected))
+    }
+
+    unsafe fn ask_and_rename_path(
+        &mut self, target: &Path, name: &str, reason: Option<&str>, expected: Option<&transfer_io::LocalPathState>,
+    ) -> Result<Option<PathBuf>, Rejected> {
+        let Some(new_name) = show_rename_dialog_again(self.hwnd, name, Some(&self.nvda), reason) else {
             self.notify("anulowano");
-            return None;
+            return Ok(None);
         };
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
-            self.notify("nazwa nie może być pusta");
-            return None;
+            return Err(Rejected::new(new_name, "Wpisz nazwę."));
         }
         if let Err(message) = file_apps::validate_filename(trimmed) {
-            self.report_error(message);
-            return None;
+            return Err(Rejected::new(new_name, message));
         }
 
         let Some(parent) = target.parent() else {
             self.notify("nie można zmienić nazwy");
-            return None;
+            return Ok(None);
         };
         let destination = parent.join(trimmed);
         if target == destination {
             self.notify("Nazwa pozostała bez zmian");
-            return None;
+            return Ok(None);
         }
         let verify = |app: &mut Self| {
             if expected.is_some_and(|expected| transfer_io::LocalPathState::read(target).as_ref().ok() != Some(expected)) {
@@ -10161,7 +10201,7 @@ impl AppState {
             true
         };
         if !verify(self) {
-            return None;
+            return Ok(None);
         }
         let undo_origin = file_undo::Origin::capture(target, ItemCounts::default());
         let result = match transfer_io::rename_new(target, &destination) {
@@ -10174,10 +10214,10 @@ impl AppState {
                     ],
                 ) {
                     self.notify("anulowano");
-                    return None;
+                    return Ok(None);
                 }
                 if !verify(self) {
-                    return None;
+                    return Ok(None);
                 }
                 run_elevated_local_operation(ElevatedLocalOperation::Rename {
                     source: target.to_path_buf(),
@@ -10195,17 +10235,19 @@ impl AppState {
                 changes.record_move(target, &destination);
                 self.retarget_local_panels(&changes);
                 self.update_local_file_references(&[(target.to_owned(), destination.clone())], undoable);
-                Some(destination)
+                Ok(Some(destination))
             }
             Err(error) => {
                 if is_uac_canceled_error(&error) {
                     self.notify("anulowano");
                 } else if error.kind() == io::ErrorKind::AlreadyExists {
-                    self.report_error(NAME_TAKEN);
-                } else {
+                    return Err(Rejected::new(new_name, NAME_TAKEN));
+                } else if error.kind() == io::ErrorKind::NotFound {
                     self.report_error(error);
+                } else {
+                    return Err(Rejected::new(new_name, error));
                 }
-                None
+                Ok(None)
             }
         }
     }
@@ -10224,38 +10266,44 @@ impl AppState {
             return;
         };
 
-        let Some(new_name) = show_rename_dialog(self.hwnd, &entry.name, Some(&self.nvda)) else {
+        self.ask_until_accepted(&entry.name, |app, typed, reason| {
+            app.ask_and_rename_remote(panel_index, remote, entry.kind, &target, typed, reason)
+        });
+    }
+
+    unsafe fn ask_and_rename_remote(
+        &mut self, panel_index: usize, remote: &RemoteLocation, kind: EntryKind, target: &Path, name: &str, reason: Option<&str>,
+    ) -> Result<Option<()>, Rejected> {
+        let Some(new_name) = show_rename_dialog_again(self.hwnd, name, Some(&self.nvda), reason) else {
             self.notify("anulowano");
-            return;
+            return Ok(None);
         };
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
-            self.notify("nazwa nie może być pusta");
-            return;
+            return Err(Rejected::new(new_name, "Wpisz nazwę."));
         }
         if matches!(trimmed, "." | "..") || trimmed.contains(['/', '\\', '\0']) {
-            self.notify("podaj nazwę pozycji bez ścieżki");
-            return;
+            return Err(Rejected::new(new_name, "Podaj nazwę pozycji bez ścieżki."));
         }
         let Some(parent) = target.parent() else {
             self.notify("nie można zmienić nazwy");
-            return;
+            return Ok(None);
         };
         let destination = parent.join(trimmed);
         if target == destination {
             self.notify("Nazwa pozostała bez zmian");
-            return;
+            return Ok(None);
         }
-        if remote.resource.protocol == NetworkProtocol::WebDav && entry.kind == EntryKind::File {
-            self.rename_webdav_file(panel_index, &remote.resource, &target, &destination);
-            return;
+        if remote.resource.protocol == NetworkProtocol::WebDav && kind == EntryKind::File {
+            self.rename_webdav_file(panel_index, &remote.resource, target, &destination);
+            return Ok(None);
         }
         let mut remote = Some(remote.clone());
         let result = loop {
             let current = remote.clone().expect("remote location available");
-            let (server, from, to) = (current.clone(), target.clone(), destination.clone());
+            let (server, from, to) = (current.clone(), target.to_path_buf(), destination.clone());
             match run_server_worker(
-                self.hwnd, "Zmiana nazwy na serwerze", vec![display_name(&target)], &self.nvda,
+                self.hwnd, "Zmiana nazwy na serwerze", vec![display_name(target)], &self.nvda,
                 move |cancel| remote_rename(&server, &from, &to, cancel),
             ) {
                 Ok(()) => break Ok(()),
@@ -10274,10 +10322,10 @@ impl AppState {
         match result {
             Ok(()) => {
                 self.file_undo.record(file_undo::Kind::Rename, Vec::new(), 1);
-                if self.panels[panel_index].marked.remove(&target) {
+                if self.panels[panel_index].marked.remove(target) {
                     self.panels[panel_index].marked.insert(destination.clone());
                 }
-                let cleared = self.clear_filter_hiding(panel_index, trimmed, entry.kind);
+                let cleared = self.clear_filter_hiding(panel_index, trimmed, kind);
                 if let Err(error) = self.refresh_and_keep(panel_index, Some(destination.as_path()))
                 {
                     self.report_error(error);
@@ -10286,8 +10334,9 @@ impl AppState {
                 }
             }
             Err(error) if is_canceled_io_error(&error) => self.notify("anulowano"),
-            Err(error) => self.report_error(error),
+            Err(error) => return Err(Rejected::new(new_name, error)),
         }
+        Ok(None)
     }
 
     unsafe fn rename_webdav_file(&mut self, panel_index: usize, server: &NetworkResource, source: &Path, destination: &Path) {
@@ -10328,16 +10377,21 @@ impl AppState {
             return;
         };
 
-        let Some(name) = show_input_dialog_with_labels(
-            self.hwnd, NEW_FOLDER_DIALOG, "", Some(&self.nvda),
+        self.ask_until_accepted("", |app, typed, reason| app.ask_and_create_folder(panel_index, &base_dir, typed, reason));
+    }
+
+    unsafe fn ask_and_create_folder(
+        &mut self, panel_index: usize, base_dir: &Path, typed: &str, reason: Option<&str>,
+    ) -> Result<Option<()>, Rejected> {
+        let Some(name) = show_input_dialog_again(
+            self.hwnd, NEW_FOLDER_DIALOG, typed, Some(&self.nvda), reason,
         ) else {
             self.notify("anulowano");
-            return;
+            return Ok(None);
         };
         let trimmed = name.trim();
         if trimmed.is_empty() {
-            self.notify("nazwa katalogu nie może być pusta");
-            return;
+            return Err(Rejected::new(name, "Wpisz nazwę."));
         }
 
         let path = base_dir.join(trimmed);
@@ -10354,18 +10408,21 @@ impl AppState {
                     vec![format!("Katalog: {}", display_name(&path))],
                 ) {
                     self.notify("anulowano");
-                    return;
+                    return Ok(None);
                 }
                 match run_elevated_local_operation(ElevatedLocalOperation::CreateDir {
                     path: path.clone(),
                 }) {
                     Ok(()) => None,
-                    Err(error) if is_uac_canceled_error(&error) => return self.notify("anulowano"),
-                    Err(error) => return self.report_error(error),
+                    Err(error) if is_uac_canceled_error(&error) => {
+                        self.notify("anulowano");
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(Rejected::new(name, error)),
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return self.report_error(NAME_TAKEN),
-            Err(error) => return self.report_error(error),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(Rejected::new(name, NAME_TAKEN)),
+            Err(error) => return Err(Rejected::new(name, error)),
         };
         self.file_undo.record(file_undo::Kind::CreateFolder, undo.into_iter().collect(), 1);
         let cleared = self.clear_filter_hiding(panel_index, &display_name(&path), EntryKind::Directory);
@@ -10374,6 +10431,7 @@ impl AppState {
         } else {
             self.notify_named_item(format!("utworzono katalog {}", display_name(&path)), cleared);
         }
+        Ok(None)
     }
 
     unsafe fn create_folder_remote(&mut self, panel_index: usize, remote: &RemoteLocation) {
@@ -10382,16 +10440,23 @@ impl AppState {
             return;
         };
 
-        let Some(name) = show_input_dialog_with_labels(
-            self.hwnd, NEW_FOLDER_DIALOG, "", Some(&self.nvda),
+        self.ask_until_accepted("", |app, typed, reason| {
+            app.ask_and_create_remote_folder(panel_index, remote, &base_dir, typed, reason)
+        });
+    }
+
+    unsafe fn ask_and_create_remote_folder(
+        &mut self, panel_index: usize, remote: &RemoteLocation, base_dir: &Path, typed: &str, reason: Option<&str>,
+    ) -> Result<Option<()>, Rejected> {
+        let Some(name) = show_input_dialog_again(
+            self.hwnd, NEW_FOLDER_DIALOG, typed, Some(&self.nvda), reason,
         ) else {
             self.notify("anulowano");
-            return;
+            return Ok(None);
         };
         let trimmed = name.trim();
         if trimmed.is_empty() {
-            self.notify("nazwa katalogu nie może być pusta");
-            return;
+            return Err(Rejected::new(name, "Wpisz nazwę."));
         }
 
         let path = base_dir.join(trimmed);
@@ -10426,8 +10491,9 @@ impl AppState {
                 }
             }
             Err(error) if is_canceled_io_error(&error) => self.notify("anulowano"),
-            Err(error) => self.report_error(error),
+            Err(error) => return Err(Rejected::new(name, error)),
         }
+        Ok(None)
     }
 
     fn recycle_selection_available(&self, panel_index: usize) -> bool {
@@ -12526,7 +12592,7 @@ unsafe extern "system" fn network_dialog_proc(
             let display_label = CreateWindowExW(
                 0,
                 wide("STATIC").as_ptr(),
-                wide(&make_access_label("Nazwa wyświetlana:")).as_ptr(),
+                wide("Nazwa &wyświetlana:").as_ptr(),
                 WS_CHILD | WS_VISIBLE,
                 field_left,
                 row + 4,
@@ -14772,6 +14838,18 @@ struct InputDialogLabels<'a> {
     cancel: &'static str,
 }
 
+/// Text that a dialog did not accept, and why.
+struct Rejected {
+    typed: String,
+    reason: String,
+}
+
+impl Rejected {
+    fn new(typed: String, reason: impl ToString) -> Self {
+        Self { typed, reason: reason.to_string() }
+    }
+}
+
 const NAME_TAKEN: &str = "Plik lub folder o tej nazwie już istnieje. Podaj inną nazwę.";
 
 const RENAME_DIALOG: InputDialogLabels<'static> = InputDialogLabels {
@@ -14826,7 +14904,16 @@ unsafe fn show_rename_dialog(
     name: &str,
     nvda: Option<&NvdaController>,
 ) -> Option<String> {
-    run_input_dialog(owner, RENAME_DIALOG, name, nvda, true, false, None)
+    show_rename_dialog_again(owner, name, nvda, None)
+}
+
+unsafe fn show_rename_dialog_again(
+    owner: HWND,
+    name: &str,
+    nvda: Option<&NvdaController>,
+    reason: Option<&str>,
+) -> Option<String> {
+    run_input_dialog(owner, RENAME_DIALOG, name, nvda, true, false, reason)
 }
 
 unsafe fn run_input_dialog(
@@ -14842,7 +14929,7 @@ unsafe fn run_input_dialog(
         Some(text) => dialog_lines(text),
         None => vec![format!("Uzupełnij pole {}.", labels.field.trim().trim_end_matches(':'))],
     };
-    prompt_lines.splice(..0, reason.map(str::to_owned));
+    prompt_lines.splice(..0, reason.into_iter().flat_map(dialog_lines));
     let mut state = Box::new(InputDialogState {
         owner,
         password,
@@ -17031,7 +17118,7 @@ struct IShellLinkWVtbl {
     get_icon_location: usize,
     set_icon_location: usize,
     set_relative_path: usize,
-    resolve: usize,
+    resolve: unsafe extern "system" fn(this: *mut c_void, owner: HWND, flags: u32) -> i32,
     set_path: usize,
 }
 
@@ -17255,30 +17342,53 @@ fn resolve_windows_shortcut(path: &Path) -> io::Result<PathBuf> {
             )));
         }
 
-        let mut target = vec![0u16; 32768];
         let shell_link_vtable = *(shell_link.as_ptr() as *mut *const IShellLinkWVtbl);
-        let get_result = ((*shell_link_vtable).get_path)(
-            shell_link.as_ptr(),
-            target.as_mut_ptr(),
-            target.len() as i32,
-            null_mut(),
-            SLGP_UNCPRIORITY as u32,
-        );
-        if get_result < 0 {
-            return Err(io::Error::other(format!(
-                "nie udało się odczytać celu skrótu: 0x{get_result:08X}"
-            )));
-        }
+        let read_target = || {
+            let mut target = vec![0u16; 32768];
+            let get_result = ((*shell_link_vtable).get_path)(
+                shell_link.as_ptr(),
+                target.as_mut_ptr(),
+                target.len() as i32,
+                null_mut(),
+                SLGP_UNCPRIORITY as u32,
+            );
+            if get_result < 0 {
+                return Err(io::Error::other(format!(
+                    "nie udało się odczytać celu skrótu: 0x{get_result:08X}"
+                )));
+            }
 
-        let len = target
-            .iter()
-            .position(|ch| *ch == 0)
-            .unwrap_or(target.len());
-        if len == 0 {
-            return Err(io::Error::other("skrót nie zawiera celu pliku"));
+            let len = target
+                .iter()
+                .position(|ch| *ch == 0)
+                .unwrap_or(target.len());
+            if len == 0 {
+                return Err(io::Error::other("skrót nie zawiera celu pliku"));
+            }
+            Ok(PathBuf::from(String::from_utf16_lossy(&target[..len])))
+        };
+        let target = read_target()?;
+        if shortcut_target_missing(&target) {
+            // Windows can find a target that was moved, but must not ask or search the disk for it.
+            const FLAGS: u32 = (SLR_NO_UI | SLR_NOUPDATE | SLR_NOSEARCH) as u32 | 1000 << 16;
+            if ((*shell_link_vtable).resolve)(shell_link.as_ptr(), null_mut(), FLAGS) == 0 {
+                return read_target();
+            }
         }
-        Ok(PathBuf::from(String::from_utf16_lossy(&target[..len])))
+        Ok(target)
     }
+}
+
+// Other errors, such as no access, do not prove that the target is gone.
+fn shortcut_target_missing(target: &Path) -> bool {
+    target.is_absolute() && !is_network_path(target) && target.ancestors().last().is_some_and(Path::is_dir)
+        && target.symlink_metadata().is_err_and(|error| path_is_gone(&error))
+}
+
+// `ErrorKind::NotFound` also covers a server that does not answer and a disconnected drive.
+fn path_is_gone(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    error.raw_os_error().is_some_and(|code| [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND].contains(&(code as u32)))
 }
 
 fn local_path_is_directory(path: &Path) -> bool {
@@ -17451,6 +17561,33 @@ fn sanitize_file_component(value: &str) -> String {
         "remote".to_string()
     } else {
         output
+    }
+}
+
+/// The properties window finds a tab only by its name in the Windows display language.
+fn security_page_name() -> String {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::LoadStringW;
+    const TITLE: u32 = 2;
+    const POLISH: u16 = 0x15;
+
+    unsafe {
+        // This library adds the tab.
+        let library = LoadLibraryExW(wide("rshx32.dll").as_ptr(), null_mut(),
+            LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if !library.is_null() {
+            let mut name = [0u16; 128];
+            let length = LoadStringW(library, TITLE, name.as_mut_ptr(), name.len() as i32);
+            FreeLibrary(library);
+            if length > 0 {
+                return String::from_utf16_lossy(&name[..length as usize]);
+            }
+        }
+        if GetUserDefaultUILanguage() & 0x3ff == POLISH { "Zabezpieczenia" } else { "Security" }.to_owned()
     }
 }
 
@@ -17819,9 +17956,17 @@ fn build_measured_progress_lines(
     lines
 }
 
+// Encryption gives a different text each time. Reusing the first one lets a save
+// recognize that a password has not changed.
+static PROTECTED_SECRETS: Mutex<std::collections::BTreeMap<String, String>> = Mutex::new(std::collections::BTreeMap::new());
+
 fn protect_secret(secret: &str) -> io::Result<String> {
     if secret.is_empty() {
         return Ok(String::new());
+    }
+    let mut known = PROTECTED_SECRETS.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(encoded) = known.get(secret) {
+        return Ok(encoded.clone());
     }
     let mut input_bytes = secret.as_bytes().to_vec();
     let input = CRYPT_INTEGER_BLOB {
@@ -17855,6 +18000,7 @@ fn protect_secret(secret: &str) -> io::Result<String> {
     unsafe {
         LocalFree(output.pbData as _);
     }
+    known.insert(secret.to_owned(), encoded.clone());
     Ok(encoded)
 }
 
@@ -17995,6 +18141,7 @@ fn load_settings() -> (AppSettings, Option<&'static str>) {
     let staged = settings_io::restore_path(&path);
     let mut notice = None;
     if staged.exists() {
+        let _lock = settings_io::lock_profile(&path);
         if read_settings_document(&staged).is_ok() && settings_io::apply_staged_restore(&path).is_ok() {
             let snapshot = fs::read(&path).and_then(|bytes| settings_io::write_settings(&settings_io::recovery_path(&path), &bytes));
             notice = Some(if snapshot.is_ok() {
@@ -18006,32 +18153,39 @@ fn load_settings() -> (AppSettings, Option<&'static str>) {
             notice = Some("Nie udało się wczytać wybranej konfiguracji");
         }
     }
-    let backup = || read_settings_document(&settings_io::recovery_path(&path));
-    let document = match read_settings_document(&path) {
+    match read_current_settings(&path) {
+        Ok((settings, problem)) => (settings, notice.or(problem)),
+        Err(_) => (AppSettings::default(), notice.or_else(|| path.exists().then_some("Nie można odczytać ustawień Amiga FM"))),
+    }
+}
+
+/// The settings on disk, or the last good copy when the file is missing or damaged.
+fn read_current_settings(path: &Path) -> io::Result<(AppSettings, Option<&'static str>)> {
+    let mut notice = None;
+    let backup = || read_settings_document(&settings_io::recovery_path(path));
+    let document = match read_settings_document(path) {
         Ok(current) => {
-            if notice.is_none() && current.get("keyboard_shortcuts_version").is_none()
+            if current.get("keyboard_shortcuts_version").is_none()
                 && let Ok(previous) = backup()
             {
                 let mut merged = current.clone();
                 if settings_io::restore_legacy_fields(&mut merged, &previous)
                     && let Ok(recovered) = serde_json::from_value::<PersistedAppSettings>(merged)
                 {
-                    return (recovered.into_runtime(), Some("Odzyskano ustawienia pominięte przez starszą wersję Amiga FM"));
+                    return Ok((recovered.into_runtime(), Some("Odzyskano ustawienia pominięte przez starszą wersję Amiga FM")));
                 }
             }
             current
         }
-        Err(_) => match backup() {
-            Ok(previous) => {
-                notice = notice.or(Some("Wczytano ostatnią działającą kopię ustawień"));
-                previous
-            }
-            Err(_) => return (AppSettings::default(), notice.or_else(|| path.exists().then_some("Nie można odczytać ustawień Amiga FM"))),
-        },
+        Err(_) => {
+            let previous = backup()?;
+            notice = Some("Wczytano ostatnią działającą kopię ustawień");
+            previous
+        }
     };
     let settings = serde_json::from_value::<PersistedAppSettings>(document)
         .map(PersistedAppSettings::into_runtime).unwrap_or_default();
-    (settings, notice)
+    Ok((settings, notice))
 }
 
 fn read_settings_document(path: &Path) -> io::Result<serde_json::Value> {
@@ -18091,16 +18245,36 @@ impl PersistedAppSettings {
     }
 }
 
-fn save_settings_file(settings: &AppSettings) -> io::Result<()> {
-    let path = settings_file_path();
+/// Write what changed since `saved`, the state this window loaded or saved last,
+/// and keep what another window has saved meanwhile. Returns the new saved state.
+fn save_settings_file(path: &Path, settings: &AppSettings, saved: &serde_json::Value) -> io::Result<serde_json::Value> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let persisted = persist_app_settings(settings)?;
+    let mine = settings_value(settings)?;
+    let _lock = settings_io::lock_profile(path)?;
+    let mut merged = None;
+    if let Ok((mut current, _)) = read_current_settings(path) {
+        // An old file has no connection identifiers yet. Use the ones given by this window.
+        for resource in current.network_resources.iter_mut().filter(|resource| resource.profile_id.is_empty()) {
+            if let Some(known) = settings.network_resources.iter().find(|known| known.stable_key() == resource.stable_key()) {
+                resource.profile_id.clone_from(&known.profile_id);
+            }
+        }
+        let document = settings_merge::merge(saved, &mine, &settings_value(&current)?);
+        // Loading applies the usual limits and settles keys assigned in both windows.
+        merged = Some(serde_json::from_value::<PersistedAppSettings>(document).map_err(io::Error::other)?.into_runtime());
+    }
+    let persisted = persist_app_settings(merged.as_ref().unwrap_or(settings))?;
     let contents = serde_json::to_string_pretty(&persisted)
         .map_err(|error| io::Error::other(error.to_string()))?;
-    settings_io::write_changed_settings(&path, contents.as_bytes())?;
-    settings_io::write_changed_settings(&settings_io::recovery_path(&path), contents.as_bytes())
+    settings_io::write_changed_settings(path, contents.as_bytes())?;
+    settings_io::write_changed_settings(&settings_io::recovery_path(path), contents.as_bytes())?;
+    Ok(mine)
+}
+
+fn settings_value(settings: &AppSettings) -> io::Result<serde_json::Value> {
+    serde_json::to_value(persist_app_settings(settings)?).map_err(io::Error::other)
 }
 
 fn persist_app_settings(settings: &AppSettings) -> io::Result<PersistedAppSettings> {
@@ -18765,7 +18939,7 @@ fn read_network_resource_entries(resources: &[NetworkResource]) -> Vec<PanelEntr
         .cloned()
         .map(PanelEntry::network_resource)
         .collect::<Vec<_>>();
-    entries.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
+    entries.sort_by_cached_key(|entry| name_order::name_key(&entry.name));
     entries
 }
 
@@ -26018,6 +26192,156 @@ mod tests {
             let favorite = restored.favorites.assigned_to(1).unwrap();
             assert_eq!(remote_shell_path(&favorite.path), "/Żółć %20");
         }
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_settings_and_a_damaged_file_is_repaired() {
+        struct Window { path: PathBuf, settings: AppSettings, saved: serde_json::Value }
+        impl Window {
+            fn open(path: &Path) -> Self {
+                let mut settings = read_current_settings(path).map(|(settings, _)| settings).unwrap_or_default();
+                settings.migrate_network_profile_ids();
+                Self { path: path.to_owned(), saved: settings_value(&settings).unwrap(), settings }
+            }
+            fn save(&mut self) {
+                self.saved = save_settings_file(&self.path, &self.settings, &self.saved).unwrap();
+            }
+        }
+        let connection = |host: &str, password: &str| {
+            let mut resource = NetworkResource { host: host.into(), password: password.into(), ..Default::default() };
+            resource.ensure_profile_id();
+            resource
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profil").join("settings.json");
+        let mut first = Window::open(&path);
+        first.settings.favorites.directories = vec!["C:\\Stary".into(), "C:\\Wspólny".into()];
+        first.settings.network_resources = vec![connection("stary", "hasło"), connection("wspolny", "tajne")];
+        first.save();
+
+        let mut second = Window::open(&path);
+        second.settings.favorites.directories = vec!["C:\\Nowy".into(), "C:\\Wspólny".into()];
+        second.settings.network_resources.remove(0);
+        second.settings.network_resources.push(connection("nowy", "tajne"));
+        second.settings.keyboard_shortcuts.replace(PanelAction::Rename, Vec::new());
+        second.settings.check_updates_on_start = !second.settings.check_updates_on_start;
+        second.save();
+        second.save();
+        // The first window still has its old lists.
+        first.settings.favorites.files.push("C:\\Plik.txt".into());
+        first.settings.network_resources[1].sudo_password = "sudo".into();
+        first.settings.view_options.show_size = true;
+        first.save();
+        second.save();
+
+        let result = Window::open(&path).settings;
+        assert_eq!(result.favorites.directories, [PathBuf::from("C:\\Nowy"), PathBuf::from("C:\\Wspólny")]);
+        assert_eq!(result.favorites.files, [PathBuf::from("C:\\Plik.txt")]);
+        assert_eq!(result.network_resources.iter()
+            .map(|resource| (resource.host.as_str(), resource.password.as_str(), resource.sudo_password.as_str())).collect::<Vec<_>>(),
+            [("wspolny", "tajne", "sudo"), ("nowy", "tajne", "")]);
+        assert!(result.keyboard_shortcuts.has_override(PanelAction::Rename));
+        assert!(result.view_options.show_size);
+        assert_eq!(result.check_updates_on_start, second.settings.check_updates_on_start);
+
+        let good = fs::read(&path).unwrap();
+        assert_eq!(fs::read(settings_io::recovery_path(&path)).unwrap(), good);
+        fs::write(&path, b"\0\0\0").unwrap();
+        first.save();
+        assert_eq!(Window::open(&path).settings.favorites.directories, result.favorites.directories);
+        for damaged in [path.clone(), settings_io::recovery_path(&path)] {
+            fs::write(damaged, b"{").unwrap();
+        }
+        first.save();
+        assert_eq!(Window::open(&path).settings.favorites.files, [PathBuf::from("C:\\Plik.txt")]);
+    }
+
+    // Nothing here may start through the shell: its windows open on the user's desktop.
+    #[test]
+    fn shortcut_targets_are_found_and_a_broken_one_is_recognized() {
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink as NewLink};
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER as INPROC, CoCreateInstance as create, IPersistFile};
+        use windows::core::{HSTRING, Interface};
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+        let _com = unsafe { ComApartment::new().unwrap() };
+        let shortcut = |name: &str, target: &Path| unsafe {
+            let link: IShellLinkW = create(&NewLink, None, INPROC).unwrap();
+            link.SetPath(&HSTRING::from(target)).unwrap();
+            let path = root.join(name);
+            link.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(path.as_path()), true).unwrap();
+            path
+        };
+        let own = std::env::current_exe().unwrap();
+        let program = shortcut("program.lnk", &own);
+        assert_eq!(resolve_windows_shortcut(&program).unwrap().file_name(), own.file_name());
+
+        let folder = root.join("Folder");
+        fs::create_dir(&folder).unwrap();
+        let to_folder = shortcut("folder.lnk", &folder);
+        assert!(local_path_is_directory(&resolve_windows_shortcut(&to_folder).unwrap()));
+        let moved = root.join("Przeniesiony");
+        let missing = shortcut("brak.lnk", &moved.join("plik.txt"));
+        assert!(shortcut_target_missing(&resolve_windows_shortcut(&missing).unwrap()));
+        assert!(!shortcut_target_missing(&own));
+
+        let old = root.join("przed.txt");
+        fs::write(&old, "").unwrap();
+        let to_moved = shortcut("przeniesiony.lnk", &old);
+        let new = folder.join("po.txt");
+        fs::rename(&old, &new).unwrap();
+        assert_eq!(resolve_windows_shortcut(&to_moved).unwrap().file_name(), new.file_name());
+
+        // A server or a drive that is away does not prove that the file is gone.
+        assert!(!shortcut_target_missing(Path::new(r"\\127.0.0.1\brak-takiego-udzialu\plik.txt")));
+        let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+        if let Some(free) = (0..26u8).find(|letter| mask & (1 << letter) == 0) {
+            assert!(!shortcut_target_missing(Path::new(&format!("{}:\\plik.txt", (b'A' + free) as char))));
+        }
+        for (code, gone) in [(2, true), (3, true), (5, false), (15, false), (53, false), (67, false)] {
+            assert_eq!(path_is_gone(&io::Error::from_raw_os_error(code)), gone);
+        }
+    }
+
+    #[test]
+    fn security_tab_has_the_name_used_by_windows() {
+        let name = security_page_name();
+        assert!(!name.is_empty() && !name.contains(['&', '%']), "{name}");
+        let language = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3ff;
+        for (expected, id) in [("Zabezpieczenia", 0x15), ("Security", 0x09)] {
+            assert_eq!(name == expected, language == id);
+        }
+    }
+
+    #[test]
+    fn going_up_from_the_network_returns_to_its_row_among_the_drives() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.panels[0].location = PanelLocation::NetworkResources;
+        unsafe {
+            app.go_up(0);
+            assert_eq!(app.panels[0].location, PanelLocation::Drives);
+            let row = PanelEntry::network_placeholder();
+            assert_eq!(app.panels[0].pending_key, Some((row.kind, row.name)));
+            app.panels[0].load_cancel.cancel();
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
+    fn typed_letter_case_selects_only_windows_files() {
+        let row = |path: &str| PanelEntry { path: Some(path.into()), kind: EntryKind::File, ..PanelEntry::loading() };
+        let mut panel = PanelModel::new("LEWY", PanelLocation::Filesystem(r"D:\Próba".into()), PathBuf::new(), false).unwrap();
+        panel.entries = vec![row(r"D:\Próba"), row(r"D:\Próba\Żółw.md"), row(r"D:\Próba\żółw.md")];
+        panel.select_path(Path::new(r"D:\Próba\żółw.md"));
+        assert_eq!(panel.selected, 2);
+        panel.select_path(Path::new(r"d:\próba\ŻÓŁW.MD"));
+        assert_eq!(panel.selected, 1);
+        panel.location = PanelLocation::Archive(ArchiveLocation::root(r"D:\a.zip".into()));
+        panel.selected = 0;
+        panel.select_path(Path::new(r"d:\próba\ŻÓŁW.MD"));
+        assert_eq!(panel.selected, 0);
     }
 
     #[test]

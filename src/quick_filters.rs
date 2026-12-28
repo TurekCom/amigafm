@@ -196,6 +196,14 @@ impl Slots {
         }
     }
 
+    // A custom filter exists only in its digit, so replacing it there deletes it.
+    fn custom_lost_by(&self, index: usize, filter: Option<&Filter>) -> Option<&str> {
+        let current = self.0[index].as_ref().filter(|current| matches!(current, Filter::Custom { .. }))?;
+        let mut after = self.clone();
+        after.assign(index, filter.cloned());
+        (!after.0.contains(&Some(current.clone()))).then(|| current.name())
+    }
+
     fn catalog(&self) -> Vec<Filter> {
         BuiltIn::ALL
             .iter()
@@ -370,6 +378,17 @@ impl AppState {
             } else {
                 catalog.get(index).cloned()
             };
+            if index != custom
+                && let Some(name) = self.settings.quick_filters.custom_lost_by(slot, filter.as_ref())
+                && !confirm_yes_no(
+                    self.hwnd,
+                    "Usuń własny filtr",
+                    format!("Własny filtr „{name}” jest zapisany tylko pod cyfrą {}. Ta zmiana usunie go razem ze wzorcem. Usunąć filtr?", slot + 1),
+                    &self.nvda,
+                )
+            {
+                continue;
+            }
             let previous = self.settings.quick_filters.clone();
             self.settings.quick_filters.assign(slot, filter);
             if let Err(error) = self.save_settings() {
@@ -481,7 +500,14 @@ mod tests {
                 query: "*.md".into(),
             }),
         );
+        assert_eq!(slots.custom_lost_by(5, None), Some("Moje notatki"));
+        let unassigned = Filter::BuiltIn { kind: BuiltIn::CurrentExtension };
+        let assigned = slots.get(1).cloned();
+        assert_eq!(slots.custom_lost_by(5, assigned.as_ref()), None);
+        assert_eq!(slots.custom_lost_by(5, slots.get(6)), None);
+        assert_eq!(slots.custom_lost_by(4, None), None);
         slots.assign(4, None);
+        assert_eq!(slots.custom_lost_by(5, Some(&unassigned)), Some("Moje notatki"));
         assert_eq!(slots.label(5), None);
         let serialized = serde_json::to_string(&slots).unwrap();
         let loaded: Slots = serde_json::from_str(&serialized).unwrap();
