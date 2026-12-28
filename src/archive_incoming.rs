@@ -161,7 +161,7 @@ impl<'a> Contents<'a> {
     /// Asks about every selected item that would replace something in the archive.
     fn resolve(
         &self, plan: &mut Plan<'_>, shown: &Path, outcome: &mut Outcome, cancel: &AtomicBool,
-        ask: &mut dyn FnMut(&Path, Vec<String>) -> io::Result<ConflictChoice>,
+        ask: &mut dyn FnMut(&Path, ConflictBackup, Vec<String>) -> io::Result<ConflictChoice>,
     ) -> io::Result<()> {
         let mut taken: HashSet<String> = plan.roots.iter().map(|root| member_key(&plan.inside.join(&root.member))).collect();
         for mut root in std::mem::take(&mut plan.roots) {
@@ -169,8 +169,9 @@ impl<'a> Contents<'a> {
             let member = plan.inside.join(&root.member);
             let overlap = self.overlap(&source, &member, cancel)?;
             if overlap.mixed || !overlap.files.is_empty() {
-                match ask(&shown.join(&member), overlap.details(&source))? {
-                    // Replace chosen for all items must not cost the other answers.
+                let backup = if overlap.mixed { ConflictBackup::ArchiveMixed } else { ConflictBackup::Archive };
+                match ask(&shown.join(&member), backup, overlap.details(&source))? {
+                    // The window does not offer it, and it must not cost the other answers.
                     ConflictChoice::Replace if overlap.mixed => {
                         outcome.skipped += 1;
                         outcome.blocked.push(display_name(&source));
@@ -401,7 +402,7 @@ impl Outcome {
 
 pub(super) fn add_to_existing(
     archive: &ArchiveLocation, targets: &[PathBuf], source: &Path, move_mode: bool, cancel: &AtomicBool,
-    ask: &mut dyn FnMut(&Path, Vec<String>) -> io::Result<ConflictChoice>,
+    ask: &mut dyn FnMut(&Path, ConflictBackup, Vec<String>) -> io::Result<ConflictChoice>,
 ) -> io::Result<Outcome> {
     if !archive_can_be_updated(archive) {
         return Err(io::Error::other("Archiwum docelowe jest tylko do odczytu"));
@@ -501,7 +502,7 @@ mod tests {
             fs::write(&archive_stream, b"archive metadata").unwrap();
             let before = fs::read(&path).unwrap();
 
-            let mut unasked = |_: &Path, _| -> io::Result<ConflictChoice> { panic!("no name is taken") };
+            let mut unasked = |_: &Path, _, _| -> io::Result<ConflictChoice> { panic!("no name is taken") };
             let copied_group = add_to_existing(&archive, std::slice::from_ref(&copied), &source, false, &cancel, &mut unasked).unwrap();
             assert!(copied_group.kept.is_empty());
             assert!(matches!(copied_group.history.as_slice(), [UndoStep::Archive(_)]));
@@ -576,13 +577,13 @@ mod tests {
         let read = |member: &str| read_7z_item_prefix(&path, Path::new(member), None, 100, &cancel).unwrap();
 
         // Giving up changes nothing.
-        let refused = add_to_existing(&archive, &targets, &source, true, &cancel, &mut |_, _| Ok(ConflictChoice::Cancel));
+        let refused = add_to_existing(&archive, &targets, &source, true, &cancel, &mut |_, _, _| Ok(ConflictChoice::Cancel));
         assert!(is_canceled_io_error(&refused.err().unwrap()));
         assert_eq!(fs::read(&path).unwrap(), before);
 
         // Skipped sources stay, also when moving, and the rest is added.
         let mut asked = Vec::new();
-        let result = add_to_existing(&archive, &targets, &source, true, &cancel, &mut |target, details| {
+        let result = add_to_existing(&archive, &targets, &source, true, &cancel, &mut |target, _, details| {
             asked.push((display_name(target), details.join(" ")));
             Ok(ConflictChoice::Skip)
         }).unwrap();
@@ -594,7 +595,7 @@ mod tests {
         assert_eq!(read("Rok/Plan.txt"), b"newer in the archive");
 
         // Keeping both versions uses a free name; replacing a folder keeps its other files.
-        let result = add_to_existing(&archive, &[plan.clone(), photos.clone()], &source, false, &cancel, &mut |target, _| {
+        let result = add_to_existing(&archive, &[plan.clone(), photos.clone()], &source, false, &cancel, &mut |target, _, _| {
             Ok(if target.ends_with("PLAN.txt") { ConflictChoice::KeepBoth } else { ConflictChoice::Replace })
         }).unwrap();
         assert_eq!(result.renamed, [PathBuf::from("PLAN (2).txt")]);
@@ -608,7 +609,11 @@ mod tests {
         fs::remove_dir_all(&photos).unwrap();
         fs::write(&photos, b"file").unwrap();
         let before = fs::read(&path).unwrap();
-        let mut replace = |_: &Path, _| Ok(ConflictChoice::Replace);
+        let mut kinds = Vec::new();
+        let mut replace = |_: &Path, backup, _| {
+            kinds.push(backup);
+            Ok(ConflictChoice::Replace)
+        };
         let result = add_to_existing(&archive, &[photos.clone()], &source, false, &cancel, &mut replace).unwrap();
         assert_eq!(result.summary(false),
             "Archiwum pozostało bez zmian. Pominięto 1 element. Nie można zastąpić folderu plikiem ani pliku folderem: Zdjęcia");
@@ -617,9 +622,10 @@ mod tests {
         let result = add_to_existing(&archive, &[plan.clone(), photos.clone()], &source, true, &cancel, &mut replace).unwrap();
         assert_eq!((result.added, result.skipped, result.moved.len()), (1, 1, 1));
         assert!(photos.exists() && !plan.exists());
+        assert!(kinds == [ConflictBackup::ArchiveMixed, ConflictBackup::Archive, ConflictBackup::ArchiveMixed]);
         assert_eq!(read("Rok/PLAN.txt"), b"older, but longer than the archived one");
         assert_eq!(read("Rok/Zdjęcia/a.jpg"), b"other photo");
-        let result = add_to_existing(&archive, &[photos], &source, false, &cancel, &mut |_, _| Ok(ConflictChoice::Skip)).unwrap();
+        let result = add_to_existing(&archive, &[photos], &source, false, &cancel, &mut |_, _, _| Ok(ConflictChoice::Skip)).unwrap();
         assert!(result.history.is_empty());
         assert_eq!(result.summary(false), "Archiwum pozostało bez zmian. Pominięto 1 element");
     }

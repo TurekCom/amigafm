@@ -648,6 +648,7 @@ pub(super) fn recycle_unchanged_copy(
     path: &Path, parent: &LocalPathState, snapshot: &mut CopySnapshot, cancel: &AtomicBool,
     verify_contents: impl Fn(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
+    let _released = super::panel_watch::release_below(path);
     let original_name = path.file_name().ok_or_else(|| io::Error::other("Brak nazwy kopii"))?;
     let original_parent = open_undo_parent(path.parent().ok_or_else(|| io::Error::other("Brak folderu kopii"))?, parent)?;
     let root = undo_rename_source(path)?;

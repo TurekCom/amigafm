@@ -102,6 +102,21 @@ impl AppState {
         }
     }
 
+    /// Reads again the panels that show something moved away, except those already read.
+    pub(super) unsafe fn refresh_panels_left_behind(&mut self, gone: &HashSet<PathBuf>, done: [bool; 2]) {
+        for (index, done) in done.into_iter().enumerate() {
+            let panel = &mut self.panels[index];
+            if done || !gone.iter().any(|path| panel.includes_local_path(path) || panel.is_within(path)) {
+                continue;
+            }
+            panel.marked.retain(|path| !gone.contains(path));
+            let preferred = panel.selected_entry().and_then(|entry| entry.path.clone()).filter(|path| !gone.contains(path));
+            if let Err(error) = self.refresh_panel_after_mutation(index, preferred) {
+                self.report_error(error);
+            }
+        }
+    }
+
     /// Says once what is unavailable and shows a place that works.
     pub(super) unsafe fn leave_lost_place(&mut self, index: usize, lost: LostPlace, favorite: Option<String>) {
         let mut message = lost.message(favorite.as_deref());
@@ -230,6 +245,16 @@ mod tests {
                 assert!(results.iter().any(|text| text.contains(said)), "{results:?}");
                 assert_eq!(app.active_panel, 0);
             }
+            // The same after a move to a server, where no local path replaces the old one.
+            fs::create_dir_all(album.join("CD1")).unwrap();
+            app.panels[1].location = PanelLocation::Filesystem(album.join("CD1"));
+            app.start_panel_load(1, None);
+            load(&mut app);
+            fs::remove_dir_all(&album).unwrap();
+            app.refresh_panels_left_behind(&HashSet::from([album.clone()]), [true, false]);
+            assert!(!app.panels[0].loading && app.panels[1].loading);
+            load(&mut app);
+            assert_eq!(app.panels[1].location, PanelLocation::Filesystem(dir.path().to_path_buf()));
             // A folder elsewhere stays as it was.
             app.panels[1].location = PanelLocation::Filesystem(other.clone());
             app.start_panel_load(1, None);

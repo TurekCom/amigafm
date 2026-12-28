@@ -518,6 +518,8 @@ impl CopyStep {
     fn restore(&mut self, progress: &mut ProgressReporter) -> io::Result<OperationResult> {
         let cancel = &progress.cancel_flag;
         let digests = &self.digests;
+        // A panel can show the copy under another address of the same folder.
+        let _released = panel_watch::release_below(&self.displayed);
         transfer_io::recycle_unchanged_copy(&self.current, &self.parent, &mut self.snapshot, cancel, |path| {
             match digests {
                 Some(digests) => archive_move::verify_saved_digests(path, digests, cancel),
@@ -1014,13 +1016,15 @@ impl AppState {
                 continue;
             }
             let panel = &mut self.panels[index];
-            if let PanelLocation::Filesystem(folder) = &panel.location
-                && let Some(parent) = applied.iter().find_map(|step| match step {
-                    UndoStep::Created(step) if step.identity.is_directory() && folder.starts_with(&step.path) => {
-                        step.path.parent()
-                    }
-                    _ => None,
-                })
+            // The panel can show a folder or an archive inside a copy that is gone now.
+            let removed = applied.iter().flat_map(|step| match step {
+                UndoStep::Created(step) => [Some(&step.path), None],
+                UndoStep::Copy(step) => [Some(&step.displayed), Some(&step.current)],
+                _ => [None, None],
+            }).flatten();
+            if !panel.is_search_active()
+                && let Some(parent) = removed.filter(|path| panel.is_within(path))
+                    .min_by_key(|path| path.components().count()).and_then(|path| path.parent())
             {
                 panel.location = PanelLocation::Filesystem(parent.to_path_buf());
                 panel.last_filesystem_path = parent.to_path_buf();
@@ -1355,6 +1359,67 @@ mod tests {
         assert_eq!(fs::read(&original).unwrap(), b"new data");
         assert_eq!(fs::read(&occupied).unwrap(), b"old data");
         assert!(!step.current.try_exists().unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the Windows Recycle Bin and NTFS"]
+    fn copy_undo_is_not_blocked_by_a_panel_inside_the_copy() {
+        let root = setup("undo-copy-watched");
+        let (source, target) = (root.join("Album"), root.join("Kopia"));
+        fs::create_dir_all(source.join("CD1")).unwrap();
+        fs::write(source.join("CD1").join("1.txt"), b"song").unwrap();
+        let (_, undo) = unsafe { copy_item(&source, &target, &root, summarize_path(&source).unwrap(), &mut reporter(None)) }.unwrap();
+        let UndoStep::Copy(mut step) = undo.unwrap() else { panic!("expected a copy record") };
+        let token = Arc::new(panel_watch::LoadToken::new(PanelSort::default()));
+        let (stop, watched) = (token.clone(), target.join("CD1"));
+        let (ready, started) = mpsc::channel();
+        let task = thread::spawn(move || {
+            let watch = panel_watch::Watch::open(&watched).expect("local folder");
+            ready.send(()).unwrap();
+            watch.run(&stop, null_mut(), false, false, |_, _| true);
+        });
+        started.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(fs::rename(&target, root.join("Inna")).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        // Stop after the copy has left its place, so that nothing goes to the real Recycle Bin.
+        let error = transfer_io::recycle_unchanged_copy(&step.current, &step.parent, &mut step.snapshot, &AtomicBool::new(false),
+            |path| if path == target { Ok(()) } else { Err(io::Error::other("przeniesiono")) }).unwrap_err();
+        assert_eq!(error.to_string(), "przeniesiono");
+        assert_eq!(fs::read(target.join("CD1").join("1.txt")).unwrap(), b"song");
+        token.cancel();
+        task.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn panels_inside_an_undone_copy_return_to_its_folder() {
+        let root = setup("undo-copy-panels");
+        let (source, target) = (root.join("Album"), root.join("Kopia"));
+        fs::create_dir_all(source.join("CD1")).unwrap();
+        let (_, undo) = unsafe { copy_item(&source, &target, &root, summarize_path(&source).unwrap(), &mut reporter(None)) }.unwrap();
+        let step = undo.unwrap();
+        fs::remove_dir_all(&target).unwrap();
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        unsafe {
+            let parent = CreateWindowExW(0, wide("STATIC").as_ptr(), null(), 0, 0, 0, 800, 600,
+                null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            app.hwnd = parent;
+            app.create_controls().unwrap();
+            app.panels[0].location = PanelLocation::Filesystem(target.join("CD1"));
+            app.panels[1].location = PanelLocation::Archive(ArchiveLocation::root(target.join("CD1").join("a.zip")));
+            app.refresh_after_undo(std::slice::from_ref(&step), None, [false; 2]);
+            for panel in &app.panels {
+                assert!(panel.loading);
+                assert_eq!(panel.location, PanelLocation::Filesystem(root.clone()));
+            }
+            app.panels[0].location = PanelLocation::Filesystem(source.clone());
+            app.refresh_after_undo(&[step], None, [false, true]);
+            assert_eq!(app.panels[0].location, PanelLocation::Filesystem(source));
+            app.panels.iter().for_each(|panel| panel.load_cancel.cancel());
+            DestroyWindow(parent);
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
