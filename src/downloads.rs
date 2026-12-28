@@ -342,7 +342,7 @@ fn run_yt(
 fn yt_error(reason: &str) -> io::Error {
     let reason = reason.to_ascii_lowercase();
     let says = |texts: &[&str]| texts.iter().any(|text| reason.contains(text));
-    if says(&["no space left on device", "[errno 28]", "not enough space on the disk"]) {
+    if says(&["no space left on device", "[errno 28]", "not enough space on the disk", "winerror 112]"]) {
         return io::Error::new(io::ErrorKind::StorageFull, "Brak miejsca na dysku.");
     }
     if says(&["getaddrinfo failed", "failed to resolve", "network is unreachable", "failed to establish a new connection",
@@ -1317,6 +1317,7 @@ mod tests {
     fn only_a_full_disk_and_a_lost_network_are_told_apart() {
         let kind = |text| yt_error(text).kind();
         assert_eq!(kind("ERROR: unable to write data: [Errno 28] No space left on device"), io::ErrorKind::StorageFull);
+        assert_eq!(kind("ERROR: [WinError 112] Za mało miejsca na dysku"), io::ErrorKind::StorageFull);
         assert_eq!(kind("ERROR: Unable to download webpage: [Errno 11001] getaddrinfo failed"), io::ErrorKind::NotConnected);
         assert_eq!(kind("ERROR: [youtube] x: Private video. Sign in"), io::ErrorKind::Other);
     }
