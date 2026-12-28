@@ -23,6 +23,7 @@ mod document_conversion;
 mod deferred_files;
 mod document_preview;
 mod document_window;
+mod error_text;
 mod exe_details;
 mod favorites;
 mod file_apps;
@@ -388,6 +389,8 @@ const WM_UPDATE_PANEL_FILTER: u32 = WM_APP + 13;
 const WM_REMOTE_EDIT_EVENT: u32 = WM_APP + 14;
 const PROGRESS_SHOW_TIMER: usize = 1;
 const PROGRESS_OPEN_DELAY_MS: u32 = 700;
+// After this time the outcome has been heard before a slow listing arrives.
+const RESULT_SPEECH_LIMIT: Duration = Duration::from_secs(3);
 const WM_CUT_MSG: u32 = 0x0300;
 const WM_COPY_MSG: u32 = 0x0301;
 const WM_PASTE_MSG: u32 = 0x0302;
@@ -3199,6 +3202,11 @@ impl ProgressDialogOptions {
         }
     }
 
+    // The caller reports the outcome once the window has closed.
+    fn archive_task() -> Self {
+        Self { auto_close_on_success: true, auto_close_on_cancel: true, ..Self::default() }
+    }
+
     fn preparation() -> Self {
         Self { auto_close_on_retryable_error: false, ..Self::file_transfer() }
     }
@@ -3324,6 +3332,8 @@ struct AppState {
     cloud_folders: cloud_folders::Snapshot,
     file_undo: file_undo::History,
     remote_edits: remote_edit::Sessions,
+    // The outcome of the last operation, until the list it changed is read again.
+    result_speech: Option<(String, Instant)>,
 }
 
 struct ProgressReporter {
@@ -4481,6 +4491,7 @@ impl AppState {
             cloud_folders: cloud_folders::Snapshot::default(),
             file_undo: file_undo::History::default(),
             remote_edits: remote_edit::Sessions::default(),
+            result_speech: None,
         })
     }
 
@@ -4941,20 +4952,44 @@ impl AppState {
         if let Some(cancel) = self.file_details_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
-        self.status_line = message.into();
+        self.status_line = error_text::for_display(message);
         self.update_status_control();
     }
 
     fn notify(&mut self, message: impl Into<String>) {
-        let message = message.into();
+        let message = error_text::for_display(message);
         self.set_status(message.clone());
         self.nvda.speak(&message);
     }
 
     fn notify_non_interrupting(&mut self, message: impl Into<String>) {
-        let message = message.into();
+        let message = error_text::for_display(message);
         self.set_status(message.clone());
         self.nvda.speak_non_interrupting(&message);
+    }
+
+    // Reports the outcome of an operation that has just requested a new listing.
+    // Reading that listing stops speech, so it has to repeat the outcome.
+    fn notify_result(&mut self, message: impl Into<String>) {
+        let message = error_text::for_display(message);
+        self.keep_result_speech(&message);
+        self.notify_non_interrupting(message);
+    }
+
+    fn keep_result_speech(&mut self, message: &str) {
+        let earlier = self.take_result_speech();
+        self.result_speech = Some((after_result(earlier, message), Instant::now()));
+    }
+
+    fn take_result_speech(&mut self) -> Option<String> {
+        self.result_speech.take().filter(|(_, at)| at.elapsed() < RESULT_SPEECH_LIMIT).map(|(text, _)| text)
+    }
+
+    fn notify_extra_result(&mut self, message: &str) {
+        if self.view_options.announce_extra_actions {
+            self.keep_result_speech(message);
+        }
+        self.notify_extra_action(message);
     }
 
     fn notify_extra_action(&mut self, message: impl Into<String>) {
@@ -4970,11 +5005,12 @@ impl AppState {
     }
 
     fn report_error_for(&mut self, owner: HWND, error: impl std::fmt::Display) {
+        let error = error_text::for_display(error.to_string());
         self.notify(format!("błąd: {error}"));
         unsafe {
             MessageBoxW(
                 owner,
-                wide(&error.to_string()).as_ptr(),
+                wide(&error).as_ptr(),
                 wide("Błąd").as_ptr(),
                 MB_OK | MB_ICONERROR,
             );
@@ -4997,7 +5033,8 @@ impl AppState {
     fn announce_selection(&mut self) {
         let message = self.panels[self.active_panel].selection_announcement(self.view_options);
         self.set_status(self.navigation_status(&message));
-        self.nvda.speak(&message);
+        let result = self.take_result_speech();
+        self.nvda.speak(&after_result(result, &message));
         unsafe {
             self.update_media_preview_for_focus();
         }
@@ -5395,7 +5432,9 @@ impl AppState {
                             self.notify_non_interrupting(count);
                         }
                     } else if let Some(search) = &self.panels[message.panel_index].search_state {
-                        self.notify(search.report.announcement(matches));
+                        let found = search.report.announcement(matches);
+                        let result = self.take_result_speech();
+                        self.notify(after_result(result, &found));
                     } else {
                         self.announce_selection();
                         if let Some(count) = self.panels[message.panel_index].folder_count_announcement(self.view_options) {
@@ -5497,6 +5536,7 @@ impl AppState {
     }
 
     unsafe fn handle_panel_action(&mut self, panel_index: usize, action: PanelAction) {
+        self.result_speech = None;
         self.commit_name_jump(panel_index, false);
         self.panels[panel_index].name_jump.reset();
         self.activate_panel(panel_index, matches!(action, PanelAction::SwitchPanel));
@@ -5951,8 +5991,9 @@ impl AppState {
                     self.go_up(panel_index);
                     return;
                 }
+                let drive = self.panels[panel_index].current_dir_owned();
                 self.panels[panel_index].location = PanelLocation::Drives;
-                if let Err(error) = self.refresh_and_keep(panel_index, None) {
+                if let Err(error) = self.refresh_and_keep(panel_index, drive.as_deref()) {
                     self.report_error(error);
                 }
             }
@@ -6011,6 +6052,7 @@ impl AppState {
                         PanelLocation::Media(_) => None,
                         PanelLocation::Filesystem(current) => Some(current.clone()),
                         PanelLocation::Remote(current) => Some(current.path.clone()),
+                        PanelLocation::Archive(current) if current.inside_path.as_os_str().is_empty() => Some(current.archive_path.clone()),
                         PanelLocation::Archive(current) => Some(current.inside_path.clone()),
                         PanelLocation::Partition(_) | PanelLocation::PartitionList(_) | PanelLocation::Drives
                         | PanelLocation::NetworkResources
@@ -6083,6 +6125,10 @@ impl AppState {
                 _ => self.open_local_file_or_link(panel_index, entry),
             },
             EntryKind::NetworkPlaceholder => {
+                if let PanelLocation::Remote(remote) = self.panels[panel_index].location.clone() {
+                    self.show_connections(panel_index, &remote);
+                    return;
+                }
                 self.panels[panel_index].search_state = None;
                 self.panels[panel_index].location = PanelLocation::NetworkResources;
                 if let Err(error) = self.refresh_and_keep(panel_index, None) {
@@ -6294,6 +6340,7 @@ impl AppState {
             }
             PanelLocation::Remote(remote) => {
                 if let Some(parent) = remote_parent_path(&remote.path) {
+                    let child = remote.path.clone();
                     let next_remote = if remote.sftp_privilege_mode != SftpPrivilegeMode::Normal {
                         remote.downgraded_sftp_location(parent.clone())
                     } else {
@@ -6305,14 +6352,11 @@ impl AppState {
                         }
                     };
                     self.panels[panel_index].location = PanelLocation::Remote(next_remote);
-                    if let Err(error) = self.refresh_and_keep(panel_index, Some(parent.as_path())) {
+                    if let Err(error) = self.refresh_and_keep(panel_index, Some(child.as_path())) {
                         self.report_error(error);
                     }
                 } else {
-                    self.panels[panel_index].location = PanelLocation::NetworkResources;
-                    if let Err(error) = self.refresh_and_keep(panel_index, None) {
-                        self.report_error(error);
-                    }
+                    self.show_connections(panel_index, &remote);
                 }
             }
             PanelLocation::Archive(archive) => {
@@ -6360,7 +6404,7 @@ impl AppState {
                     }
                 } else {
                     self.panels[panel_index].location = PanelLocation::Drives;
-                    if let Err(error) = self.refresh_and_keep(panel_index, None) {
+                    if let Err(error) = self.refresh_and_keep(panel_index, Some(path.as_path())) {
                         self.report_error(error);
                     }
                 }
@@ -6890,16 +6934,10 @@ impl AppState {
             moving,
             false,
         );
-        if !committed.is_empty() {
-            let done = committed.len();
-            let total = clipboard.entries.len();
+        // An incomplete transfer has already reported how much it saved.
+        if committed.len() == clipboard.entries.len() {
             let verb = if moving { "Przeniesiono" } else { "Wklejono" };
-            let count = if done == total {
-                pluralized_elements(done)
-            } else {
-                format!("{done} z {total}")
-            };
-            self.notify_non_interrupting(format!("{verb} {count}."));
+            self.notify_result(format!("{verb} {}.", pluralized_elements(committed.len())));
         }
         if !moving {
             return HashSet::new();
@@ -7568,6 +7606,8 @@ impl AppState {
         let partial_destination = partial_destination.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let mut committed: HashSet<_> = settled.iter().filter(|(_, done)| **done).map(|(path, _)| path.clone()).collect();
         let mut local_moves = std::mem::take(&mut *local_moves.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let canceled = outcome == WorkerOutcome::Canceled;
+        let skipped = settled.values().filter(|done| !**done).count();
         let finished = match outcome {
             WorkerOutcome::Success => true,
             WorkerOutcome::Canceled => false,
@@ -7642,12 +7682,16 @@ impl AppState {
         let reloaded = self.retarget_local_panels(&moved_paths);
         self.update_local_file_references(&local_moves, undoable);
 
+        let summary = partial_transfer_summary(move_mode, canceled, committed.len(), skipped, targets.len());
         if committed.is_empty() {
             if let Some(path) = partial_destination
                 && let Some(panel_index) = destination_panel_index
                 && let Err(error) = self.refresh_panel_after_mutation(panel_index, Some(path))
             {
                 self.report_error(error);
+            }
+            if let Some(summary) = summary {
+                self.notify_result(summary);
             }
             return committed;
         }
@@ -7708,8 +7752,11 @@ impl AppState {
             self.remember_transfer_directory(&destination_dir, destination_remote.as_ref());
             if show_prompt && targets.len() > 1 && committed.len() == targets.len() {
                 let verb = if move_mode { "Przeniesiono" } else { "Skopiowano" };
-                self.notify_non_interrupting(format!("{verb}. {}", pluralized_elements(committed.len())));
+                self.notify_result(format!("{verb}. {}", pluralized_elements(committed.len())));
             }
+        }
+        if let Some(summary) = summary {
+            self.notify_result(summary);
         }
         committed
     }
@@ -8702,7 +8749,7 @@ impl AppState {
                 return Some(Ok(()));
             }
             Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
-            Ok(WorkerOutcome::Error(message)) => self.report_error(message),
+            Ok(WorkerOutcome::Error(message)) => self.set_status(message),
             Err(error) => self.report_error(error),
         }
         None
@@ -8758,7 +8805,7 @@ impl AppState {
             Ok(WorkerOutcome::Success) => Some(target),
             Ok(WorkerOutcome::Canceled) => None,
             Ok(WorkerOutcome::Error(message)) => {
-                self.report_error(message);
+                self.set_status(message);
                 None
             }
             Err(error) => {
@@ -8853,7 +8900,7 @@ impl AppState {
             "Wypakowywanie",
             initial_lines,
             Some(&self.nvda),
-            ProgressDialogOptions::default(),
+            ProgressDialogOptions::archive_task(),
             move |progress_hwnd, sender, cancel_flag, conflict_receiver| {
                 let mut progress = ProgressReporter::new(
                     sender,
@@ -8912,7 +8959,12 @@ impl AppState {
                         (message.clone(), WorkerOutcome::Error(message))
                     }
                 };
-                progress.finish(&message, message.trim_end_matches('.').to_owned(), outcome);
+                let speech = if matches!(outcome, WorkerOutcome::Error(_)) {
+                    message.trim_end_matches('.').to_owned()
+                } else {
+                    String::new()
+                };
+                progress.finish(&message, speech, outcome);
             },
         ) {
             Ok(outcome) => outcome,
@@ -8930,15 +8982,15 @@ impl AppState {
             }
         }
         match outcome {
-            WorkerOutcome::Success => self.notify_non_interrupting(archive_extraction_summary(
+            WorkerOutcome::Success => self.notify_result(archive_extraction_summary(
                 "Wypakowywanie ukończone.",
                 tally,
             )),
-            WorkerOutcome::Canceled => self.notify(archive_extraction_summary(
+            WorkerOutcome::Canceled => self.notify_result(archive_extraction_summary(
                 "Wypakowywanie anulowane.",
                 tally,
             )),
-            WorkerOutcome::Error(message) => self.report_error(message),
+            WorkerOutcome::Error(message) => self.set_status(message),
         }
     }
 
@@ -9096,7 +9148,7 @@ impl AppState {
             "Tworzenie archiwum",
             initial_lines,
             Some(&self.nvda),
-            ProgressDialogOptions::default(),
+            ProgressDialogOptions::archive_task(),
             move |progress_hwnd, sender, cancel_flag, conflict_receiver| {
                 let mut progress = ProgressReporter::new(
                     sender,
@@ -9109,7 +9161,7 @@ impl AppState {
                 if progress.is_canceled() {
                     progress.finish(
                         "Tworzenie archiwum anulowane.",
-                        "anulowano".to_string(),
+                        String::new(),
                         WorkerOutcome::Canceled,
                     );
                     return;
@@ -9130,14 +9182,14 @@ impl AppState {
                         );
                         progress.finish(
                             "Tworzenie archiwum ukończone.",
-                            "tworzenie archiwum ukończone".to_string(),
+                            String::new(),
                             WorkerOutcome::Success,
                         );
                     }
                     Err(error) if is_canceled_io_error(&error) => {
                         progress.finish(
                             "Tworzenie archiwum anulowane.",
-                            "anulowano".to_string(),
+                            String::new(),
                             WorkerOutcome::Canceled,
                         );
                     }
@@ -9166,10 +9218,10 @@ impl AppState {
                         }
                     }
                 }
-                self.notify_non_interrupting("tworzenie archiwum ukończone".to_string());
+                self.notify_result("tworzenie archiwum ukończone");
             }
             WorkerOutcome::Canceled => self.notify("anulowano"),
-            WorkerOutcome::Error(message) => self.report_error(message),
+            WorkerOutcome::Error(message) => self.set_status(message),
         }
     }
 
@@ -9251,15 +9303,15 @@ impl AppState {
             ],
             Some(&self.nvda),
             move |cancel| join_split_files(&targets, &worker_output, cancel),
-            Some("łączenie archiwum ukończone"),
+            None,
         );
         match outcome {
             Ok(WorkerOutcome::Success) => {
                 let _ = self.refresh_and_keep(panel_index, Some(&output));
-                self.notify_non_interrupting("łączenie archiwum ukończone".to_string());
+                self.notify_result("łączenie archiwum ukończone");
             }
             Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
-            Ok(WorkerOutcome::Error(message)) => self.report_error(message),
+            Ok(WorkerOutcome::Error(message)) => self.set_status(message),
             Err(error) => self.report_error(error),
         }
     }
@@ -9383,15 +9435,15 @@ impl AppState {
             ],
             Some(&self.nvda),
             move |cancel| create_sha256_file(&targets, &worker_output, replace, cancel),
-            Some("Suma kontrolna została utworzona"),
+            None,
         );
         match outcome {
             Ok(WorkerOutcome::Success) => {
                 let _ = self.refresh_and_keep(panel_index, Some(&output));
-                self.notify_non_interrupting("Suma kontrolna została utworzona".to_string());
+                self.notify_result("Suma kontrolna została utworzona");
             }
             Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
-            Ok(WorkerOutcome::Error(message)) => self.report_error(message),
+            Ok(WorkerOutcome::Error(message)) => self.set_status(message),
             Err(error) => self.report_error(error),
         }
     }
@@ -9436,7 +9488,7 @@ impl AppState {
                 }
                 Ok(())
             },
-            Some("Suma kontrolna jest poprawna"),
+            None,
         );
         match outcome {
             Ok(WorkerOutcome::Success) => {
@@ -9449,7 +9501,7 @@ impl AppState {
                 self.notify_non_interrupting(message);
             }
             Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
-            Ok(WorkerOutcome::Error(message)) => self.report_error(message),
+            Ok(WorkerOutcome::Error(message)) => self.set_status(message),
             Err(error) => self.report_error(error),
         }
     }
@@ -9692,8 +9744,9 @@ impl AppState {
 
     unsafe fn rename_local_path(&mut self, panel_index: usize, target: &Path, name: &str) {
         let Some(destination) = self.rename_path_with_dialog(target, name, None) else { return; };
+        let cleared = self.clear_filter_hiding_rename(panel_index, target, &destination);
         if self.follow_panel_rename(panel_index, target, &destination) {
-            self.notify_non_interrupting(format!("zmieniono nazwę na {}", display_name(&destination)));
+            self.notify_named_item(format!("zmieniono nazwę na {}", display_name(&destination)), cleared);
         }
     }
 
@@ -9790,6 +9843,8 @@ impl AppState {
             Err(error) => {
                 if is_uac_canceled_error(&error) {
                     self.notify("anulowano");
+                } else if error.kind() == io::ErrorKind::AlreadyExists {
+                    self.report_error(NAME_TAKEN);
                 } else {
                     self.report_error(error);
                 }
@@ -9835,7 +9890,7 @@ impl AppState {
             return;
         }
         if remote.resource.protocol == NetworkProtocol::WebDav && entry.kind == EntryKind::File {
-            self.rename_webdav_file(&remote.resource, &target, &destination);
+            self.rename_webdav_file(panel_index, &remote.resource, &target, &destination);
             return;
         }
         let mut remote = Some(remote.clone());
@@ -9865,11 +9920,12 @@ impl AppState {
                 if self.panels[panel_index].marked.remove(&target) {
                     self.panels[panel_index].marked.insert(destination.clone());
                 }
+                let cleared = self.clear_filter_hiding(panel_index, trimmed, entry.kind);
                 if let Err(error) = self.refresh_and_keep(panel_index, Some(destination.as_path()))
                 {
                     self.report_error(error);
                 } else {
-                    self.notify_non_interrupting(format!("zmieniono nazwę na {}", trimmed));
+                    self.notify_named_item(format!("zmieniono nazwę na {}", trimmed), cleared);
                 }
             }
             Err(error) if is_canceled_io_error(&error) => self.notify("anulowano"),
@@ -9877,7 +9933,7 @@ impl AppState {
         }
     }
 
-    unsafe fn rename_webdav_file(&mut self, server: &NetworkResource, source: &Path, destination: &Path) {
+    unsafe fn rename_webdav_file(&mut self, panel_index: usize, server: &NetworkResource, source: &Path, destination: &Path) {
         let relocation = Arc::new(Mutex::new(None));
         let saved = relocation.clone();
         let (resource, from, to) = (server.clone(), source.to_path_buf(), destination.to_path_buf());
@@ -9892,8 +9948,9 @@ impl AppState {
             Ok(WorkerOutcome::Success) => {
                 let entry = relocation.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
                 self.file_undo.record(file_undo::Kind::Rename, entry.into_iter().collect(), 1);
+                let cleared = self.clear_filter_hiding(panel_index, &display_name(destination), EntryKind::File);
                 self.refresh_webdav_after_rename(server, source, destination);
-                self.notify_non_interrupting(format!("Zmieniono nazwę na {}", display_name(destination)));
+                self.notify_named_item(format!("Zmieniono nazwę na {}", display_name(destination)), cleared);
             }
             Err(error) => self.report_error(error),
             _ => {}
@@ -9950,13 +10007,15 @@ impl AppState {
                     Err(error) => return self.report_error(error),
                 }
             }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return self.report_error(NAME_TAKEN),
             Err(error) => return self.report_error(error),
         };
         self.file_undo.record(file_undo::Kind::CreateFolder, undo.into_iter().collect(), 1);
+        let cleared = self.clear_filter_hiding(panel_index, &display_name(&path), EntryKind::Directory);
         if let Err(error) = self.refresh_and_keep(panel_index, Some(&path)) {
             self.report_error(error);
         } else {
-            self.notify_non_interrupting(format!("utworzono katalog {}", display_name(&path)));
+            self.notify_named_item(format!("utworzono katalog {}", display_name(&path)), cleared);
         }
     }
 
@@ -10002,10 +10061,11 @@ impl AppState {
         };
         match result {
             Ok(()) => {
+                let cleared = self.clear_filter_hiding(panel_index, trimmed, EntryKind::Directory);
                 if let Err(error) = self.refresh_and_keep(panel_index, Some(path.as_path())) {
                     self.report_error(error);
                 } else {
-                    self.notify_non_interrupting(format!("utworzono katalog {}", trimmed));
+                    self.notify_named_item(format!("utworzono katalog {}", trimmed), cleared);
                 }
             }
             Err(error) if is_canceled_io_error(&error) => self.notify("anulowano"),
@@ -10192,11 +10252,11 @@ impl AppState {
         }
         match outcome {
             Ok(WorkerOutcome::Success) if completed_count > 1 => {
-                self.notify_non_interrupting(format!("Przeniesiono do Kosza Windows. {}", pluralized_elements(completed_count)));
+                self.notify_result(format!("Przeniesiono do Kosza Windows. {}", pluralized_elements(completed_count)));
             }
-            Ok(WorkerOutcome::Success) => self.notify_extra_action("Przeniesiono do Kosza Windows"),
+            Ok(WorkerOutcome::Success) => self.notify_extra_result("Przeniesiono do Kosza Windows"),
             Ok(WorkerOutcome::Canceled) if completed_count > 0 => {
-                self.notify_non_interrupting("Anulowano. Część pozycji przeniesiono do Kosza Windows");
+                self.notify_result("Anulowano. Część pozycji przeniesiono do Kosza Windows");
             }
             Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
             Ok(WorkerOutcome::Error(message)) if completed_count > 0 => {
@@ -10324,12 +10384,12 @@ impl AppState {
                 if let Err(error) = targets.iter().try_for_each(|target| validate_path_removed(target)) {
                     self.report_error(error);
                 } else if targets.len() > 1 && deleted.removed.len() == targets.len() {
-                    self.notify_non_interrupting(format!("Usunięto trwale. {}", pluralized_elements(deleted.removed.len())));
+                    self.notify_result(format!("Usunięto trwale. {}", pluralized_elements(deleted.removed.len())));
                 } else {
-                    self.notify_extra_action("Usunięto trwale");
+                    self.notify_extra_result("Usunięto trwale");
                 }
             }
-            Some(Ok(false)) if deleted.changed => self.notify("Anulowano. Część pozycji usunięto trwale"),
+            Some(Ok(false)) if deleted.changed => self.notify_result("Anulowano. Część pozycji usunięto trwale"),
             Some(Ok(false)) => self.notify("anulowano"),
             Some(Err(error)) => self.report_error(error),
             None => {}
@@ -10445,13 +10505,13 @@ impl AppState {
             return;
         }
         match result {
-            Ok(()) => self.notify_extra_action("Usunięto z serwera"),
+            Ok(()) => self.notify_extra_result("Usunięto z serwera"),
             Err(error) if is_canceled_io_error(&error) && deleted.changed => {
-                self.notify("Anulowano. Część pozycji usunięto z serwera");
+                self.notify_result("Anulowano. Część pozycji usunięto z serwera");
             }
             // A command stopped halfway does not say what it has removed.
             Err(error) if is_canceled_io_error(&error) && deleted.uncertain => {
-                self.notify("Anulowano. Część pozycji mogła zostać usunięta z serwera");
+                self.notify_result("Anulowano. Część pozycji mogła zostać usunięta z serwera");
             }
             Err(error) if is_canceled_io_error(&error) => self.notify("anulowano"),
             Err(error) if deleted.changed => self.report_error(format!("Część pozycji usunięto z serwera. {error}")),
@@ -10580,6 +10640,7 @@ impl AppState {
                     show_info_prompt(self.hwnd, "Wynik przenoszenia do archiwum", lines, Some(&self.nvda));
                 }
             }
+            Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
             Ok(_) => {}
             Err(error) => self.report_error(error),
         }
@@ -13950,7 +14011,8 @@ unsafe extern "system" fn progress_dialog_proc(
                         let should_auto_close = (state.options.auto_close_on_success && outcome == WorkerOutcome::Success)
                             || (state.options.auto_close_on_cancel && outcome == WorkerOutcome::Canceled);
                         let should_auto_close_retryable = state.options.closes_for_sftp_retry(&outcome);
-                        state.lines = lines;
+                        let speech = error_text::for_display(speech);
+                        state.lines = lines.into_iter().map(error_text::for_display).collect();
                         state.running = false;
                         state.current_line =
                             state.current_line.min(state.lines.len().saturating_sub(1));
@@ -13965,6 +14027,7 @@ unsafe extern "system" fn progress_dialog_proc(
                             if !should_auto_close_retryable && !speech.is_empty() {
                                 if let Some(app) = numbered_choices::owner_app(owner) {
                                     app.nvda.speak(&speech);
+                                    app.keep_result_speech(&speech);
                                 }
                             }
                             return 0;
@@ -14238,6 +14301,8 @@ struct InputDialogLabels<'a> {
     accept: &'static str,
     cancel: &'static str,
 }
+
+const NAME_TAKEN: &str = "Plik lub folder o tej nazwie już istnieje. Podaj inną nazwę.";
 
 const RENAME_DIALOG: InputDialogLabels<'static> = InputDialogLabels {
     title: "Zmiana nazwy",
@@ -21136,16 +21201,22 @@ fn download_sftp_file_via_sudo_to_temp_for_preview(
     }
 }
 
+const SUDO_NAME_TAKEN: &str = "amigafm-name-taken";
+
+// A failed sudo command asks for another password, so a taken name is reported as output.
+fn sudo_create_dir_command(path: &Path) -> String {
+    let path = shell_quote_posix(&remote_shell_path(path));
+    format!("if [ -e {path} ] || [ -L {path} ]; then echo {SUDO_NAME_TAKEN}; else mkdir -- {path}; fi")
+}
+
 fn remote_create_dir(remote: &RemoteLocation, path: &Path, cancel: &AtomicBool) -> io::Result<()> {
     if remote.uses_sftp_sudo() {
-        exec_sftp_sudo_command(
-            &remote.resource,
-            &format!(
-                "mkdir -p -- {}",
-                shell_quote_posix(&remote_shell_path(path))
-            ),
-        )?;
-        return Ok(());
+        let output = exec_sftp_sudo_command(&remote.resource, &sudo_create_dir_command(path))?;
+        return if output.lines().any(|line| line == SUDO_NAME_TAKEN) {
+            Err(io::Error::new(io::ErrorKind::AlreadyExists, NAME_TAKEN))
+        } else {
+            Ok(())
+        };
     }
     let mut client = connect_remote_client_unless_canceled(&remote.resource, cancel)?;
     let result = client.create_dir(path);
@@ -22520,6 +22591,32 @@ fn speak_mark_change(nvda: &NvdaController, options: ViewOptions, status: &str) 
     if options.braille_mark_changes {
         nvda.braille_message(status);
     }
+}
+
+fn after_result(result: Option<String>, message: &str) -> String {
+    match result {
+        Some(result) => format!("{}. {message}", result.trim_end_matches('.')),
+        None => message.to_owned(),
+    }
+}
+
+// Complete transfers are confirmed separately. This tells what a canceled,
+// failed or partly skipped one has done.
+fn partial_transfer_summary(move_mode: bool, canceled: bool, done: usize, skipped: usize, total: usize) -> Option<String> {
+    if done == total {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if canceled {
+        parts.push("Anulowano".to_owned());
+    }
+    if done > 0 {
+        parts.push(format!("{} {done} z {total}", if move_mode { "Przeniesiono" } else { "Skopiowano" }));
+    }
+    if skipped > 0 {
+        parts.push(format!("Pominięto {}", pluralized_elements(skipped)));
+    }
+    (!parts.is_empty()).then(|| parts.join(". "))
 }
 
 fn pluralized_elements(count: usize) -> String {
@@ -24394,6 +24491,28 @@ fn last_error_message(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unfinished_transfers_say_what_was_done() {
+        for (move_mode, canceled, done, skipped, total, expected) in [
+            (false, false, 5, 0, 5, None),
+            (false, true, 0, 0, 5, Some("Anulowano")),
+            (false, true, 4, 0, 10, Some("Anulowano. Skopiowano 4 z 10")),
+            (true, false, 3, 2, 5, Some("Przeniesiono 3 z 5. Pominięto 2 elementy")),
+            (false, false, 0, 1, 1, Some("Pominięto 1 element")),
+            (false, false, 0, 0, 3, None),
+        ] {
+            assert_eq!(partial_transfer_summary(move_mode, canceled, done, skipped, total).as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn sudo_folder_creation_reports_a_taken_name_without_failing() {
+        assert_eq!(
+            sudo_create_dir_command(Path::new("/srv/Nowy folder")),
+            "if [ -e '/srv/Nowy folder' ] || [ -L '/srv/Nowy folder' ]; then echo amigafm-name-taken; else mkdir -- '/srv/Nowy folder'; fi",
+        );
+    }
 
     #[test]
     fn startup_checks_only_local_folders_before_the_window_exists() {

@@ -931,8 +931,9 @@ impl AppState {
             self.file_undo.groups.push(group);
         }
         match outcome {
-            Ok(WorkerOutcome::Success) => self.notify_non_interrupting(kind.success(has_replacements(&applied))),
-            Ok(WorkerOutcome::Canceled) if partial => self.notify_non_interrupting("Cofnięto część operacji"),
+            Ok(WorkerOutcome::Success) => self.notify_result(kind.success(has_replacements(&applied))),
+            Ok(WorkerOutcome::Canceled) if partial => self.notify_result("Anulowano. Cofnięto część operacji"),
+            Ok(WorkerOutcome::Canceled) => self.notify_result("anulowano"),
             Err(error) => self.report_error(error),
             _ => {}
         }

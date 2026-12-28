@@ -50,6 +50,7 @@ impl AppState {
         ];
         let title = transfer_confirmation(true, &members, &destination.display().to_string());
         if !show_transfer_prompt(self.hwnd, &title, lines, Some(&self.nvda)) {
+            self.notify("anulowano");
             return;
         }
 
@@ -100,8 +101,9 @@ impl AppState {
             }
         }
         match outcome {
-            Ok(WorkerOutcome::Success) if result.skipped > 0 => self.notify_non_interrupting(result.summary()),
-            Ok(WorkerOutcome::Canceled) if result.saved > 0 => self.notify_non_interrupting(result.summary()),
+            Ok(WorkerOutcome::Success) if result.skipped > 0 => self.notify_result(result.summary()),
+            Ok(WorkerOutcome::Canceled) if result.saved > 0 => self.notify_result(format!("Anulowano. {}", result.summary())),
+            Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
             Err(error) => self.report_error(error),
             _ => {}
         }
