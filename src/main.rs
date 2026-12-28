@@ -9463,6 +9463,8 @@ impl AppState {
             self.hwnd,
             vec![
                 "Ustaw tryb uprawnień cyframi albo polami wyboru.".to_string(),
+                "Pola wyboru ustawiają komplet praw. Niezaznaczone prawa zostaną odebrane.".to_string(),
+                "Program nie zna bieżących praw. Pusty tryb zostawia je bez zmian.".to_string(),
                 "Właściciel i grupa są opcjonalne.".to_string(),
                 format!("Elementy: {}", summarize_targets(&targets)),
             ],
@@ -12495,13 +12497,15 @@ unsafe extern "system" fn sftp_permissions_dialog_proc(
             }
             if is_permission_checkbox_id(id) {
                 if let Some(state) = sftp_permissions_dialog_state_mut(hwnd) {
-                    let mode = permission_mode_from_dialog(state);
-                    SetWindowTextW(state.mode_hwnd, wide(&mode).as_ptr());
-                    if let Some(app) = app_state_mut(state.owner) {
-                        app.nvda.speak(&format!("tryb uprawnień {mode}"));
-                    }
+                    update_permission_mode(state);
                     return 0;
                 }
+            }
+            if id == ID_PERM_MODE && code == windows_sys::Win32::UI::WindowsAndMessaging::EN_CHANGE as u16 {
+                if let Some(state) = sftp_permissions_dialog_state_mut(hwnd) {
+                    show_typed_permissions(state);
+                }
+                return 0;
             }
             match id {
                 ID_DIALOG_OK => {
@@ -13633,36 +13637,49 @@ unsafe fn sftp_permissions_dialog_focus_order(state: &SftpPermissionsDialogState
     order
 }
 
-unsafe fn permission_mode_from_dialog(state: &SftpPermissionsDialogState) -> String {
-    let digit = |read: HWND, write: HWND, execute: HWND| -> u8 {
-        let mut value = 0u8;
-        if is_button_checked(read) {
-            value += 4;
+// Read, write and execute for the owner, the group and others.
+fn permissions_in_mode(mode: &str) -> [bool; 9] {
+    let bits = normalize_unix_mode_input(mode)
+        .ok()
+        .flatten()
+        .and_then(|mode| u32::from_str_radix(&mode, 8).ok())
+        .unwrap_or(0);
+    std::array::from_fn(|index| bits & (0o400 >> index) != 0)
+}
+
+// Keep the special digit already typed. No rights at all means no change of mode;
+// removing every right needs a typed 000.
+fn mode_for_permissions(permissions: [bool; 9], typed: &str) -> String {
+    let typed = normalize_unix_mode_input(typed).ok().flatten().unwrap_or_default();
+    let special = typed.chars().next().filter(|_| typed.len() == 4).unwrap_or('0');
+    let bits = permissions.iter().fold(0, |bits, &on| bits << 1 | u32::from(on));
+    if bits == 0 && special == '0' {
+        String::new()
+    } else {
+        format!("{special}{bits:03o}")
+    }
+}
+
+unsafe fn update_permission_mode(state: &SftpPermissionsDialogState) {
+    let permissions = state.permission_hwnds.map(|control| is_button_checked(control));
+    let mode = mode_for_permissions(permissions, &read_window_text(state.mode_hwnd));
+    SetWindowTextW(state.mode_hwnd, wide(&mode).as_ptr());
+    if let Some(app) = app_state_mut(state.owner) {
+        app.nvda.speak(&if mode.is_empty() {
+            "tryb pusty, uprawnienia bez zmian".to_owned()
+        } else {
+            format!("tryb uprawnień {mode}")
+        });
+    }
+}
+
+unsafe fn show_typed_permissions(state: &SftpPermissionsDialogState) {
+    let permissions = permissions_in_mode(&read_window_text(state.mode_hwnd));
+    for (control, on) in state.permission_hwnds.into_iter().zip(permissions) {
+        if is_button_checked(control) != on {
+            set_radio_checked(control, on);
         }
-        if is_button_checked(write) {
-            value += 2;
-        }
-        if is_button_checked(execute) {
-            value += 1;
-        }
-        value
-    };
-    let owner = digit(
-        state.permission_hwnds[0],
-        state.permission_hwnds[1],
-        state.permission_hwnds[2],
-    );
-    let group = digit(
-        state.permission_hwnds[3],
-        state.permission_hwnds[4],
-        state.permission_hwnds[5],
-    );
-    let other = digit(
-        state.permission_hwnds[6],
-        state.permission_hwnds[7],
-        state.permission_hwnds[8],
-    );
-    format!("0{owner}{group}{other}")
+    }
 }
 
 unsafe extern "system" fn progress_dialog_proc(
@@ -14689,11 +14706,7 @@ unsafe fn show_sftp_permissions_dialog(
                     let checked = !is_button_checked(focused);
                     set_radio_checked(focused, checked);
                     if state.permission_hwnds.contains(&focused) {
-                        let mode = permission_mode_from_dialog(&state);
-                        SetWindowTextW(state.mode_hwnd, wide(&mode).as_ptr());
-                        if let Some(app) = app_state_mut(state.owner) {
-                            app.nvda.speak(&format!("tryb uprawnień {mode}"));
-                        }
+                        update_permission_mode(&state);
                     }
                     continue;
                 }
