@@ -20447,16 +20447,66 @@ fn archive_password_error(encrypted: bool, has_password: bool) -> Option<&'stati
 
 // 7-Zip would update an archive that already has this name.
 fn archive_name_error(output: &Path, split: bool) -> Option<String> {
-    let mut first_part = output.as_os_str().to_owned();
-    first_part.push(".001");
-    for path in [Some(output), split.then_some(Path::new(&first_part))].into_iter().flatten() {
-        match transfer_io::path_exists(path) {
-            Ok(false) => {}
-            Ok(true) => return Some(format!("Nazwa {} jest zajęta. Wpisz inną nazwę.", display_name(path))),
-            Err(error) => return Some(format!("Nie można użyć tej nazwy. {error}")),
+    let taken = match transfer_io::path_exists(output) {
+        Ok(true) => Ok(Some(output.to_path_buf())),
+        Ok(false) if split => archive_volumes(output).map(|volumes| volumes.into_iter().min()),
+        Ok(false) => Ok(None),
+        Err(error) => Err(error),
+    };
+    match taken {
+        Ok(None) => None,
+        Ok(Some(path)) => Some(format!("Nazwa {} jest zajęta. Wpisz inną nazwę.", display_name(&path))),
+        Err(error) => Some(format!("Nie można użyć tej nazwy. {error}")),
+    }
+}
+
+// The parts of a split archive: its name followed by .001, .002 and so on.
+// 7-Zip adds .tmp to the parts it has not finished.
+fn archive_volumes(output: &Path) -> io::Result<Vec<PathBuf>> {
+    let (Some(parent), Some(name)) = (output.parent(), output.file_name()) else { return Ok(Vec::new()); };
+    let entries = match fs::read_dir(parent) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut volumes = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        let part = if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("tmp")) {
+            path.with_extension("")
+        } else {
+            path.clone()
+        };
+        if split_part_number(&part).is_some() && part.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case(name)) {
+            volumes.push(path);
         }
     }
-    None
+    Ok(volumes)
+}
+
+// The name was free when packing started, so these files are the unfinished result.
+fn discard_unfinished_archive(output: &Path, split: bool, error: io::Error) -> io::Error {
+    let mut left = Vec::new();
+    match archive_volumes(output) {
+        Ok(volumes) if split => left = volumes,
+        Err(_) if split => left.push(output.with_added_extension("001")),
+        _ => {}
+    }
+    left.push(output.to_path_buf());
+    // An antivirus scanner can hold a new file for a moment.
+    for attempt in 0..10 {
+        left.retain(|path| !matches!(fs::remove_file(path).map_err(|error| error.kind()),
+            Ok(()) | Err(io::ErrorKind::NotFound)));
+        if left.is_empty() {
+            return error;
+        }
+        if attempt < 9 {
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+    let reason = if is_canceled_io_error(&error) { "Anulowano tworzenie archiwum".to_string() } else { error.to_string() };
+    io::Error::other(format!(
+        "{}. Nie udało się usunąć niepełnego pliku {}", reason.trim_end_matches('.'), display_name(&left[0]),
+    ))
 }
 
 fn create_archive_with_7z_progress(
@@ -20475,30 +20525,33 @@ fn create_archive_with_7z_progress(
     {
         return Err(io::Error::other(reason));
     }
-    if let Some(reason) = archive_name_error(output_path, !options.volume_size.trim().is_empty()) {
+    let split = !options.volume_size.trim().is_empty();
+    if let Some(reason) = archive_name_error(output_path, split) {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, reason));
     }
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    if options.format.compressed_tar_codec().is_some() {
-        return create_compressed_tar_archive_progress(
+    let result = if options.format.compressed_tar_codec().is_some() {
+        create_compressed_tar_archive_progress(
             output_path,
             targets,
             options,
             source_counts,
             progress,
-        );
-    }
-    create_direct_7z_archive_progress(
-        output_path,
-        targets,
-        options,
-        ItemCounts::default(),
-        source_counts,
-        progress,
-        "Trwa tworzenie archiwum.",
-    )
+        )
+    } else {
+        create_direct_7z_archive_progress(
+            output_path,
+            targets,
+            options,
+            ItemCounts::default(),
+            source_counts,
+            progress,
+            "Trwa tworzenie archiwum.",
+        )
+    };
+    result.map_err(|error| discard_unfinished_archive(output_path, split, error))
 }
 
 fn archive_create_progress_total(source_counts: ItemCounts, format: ArchiveFormat) -> ItemCounts {
@@ -24800,10 +24853,67 @@ mod tests {
         fs::write(dir.path().join("Projekt.7z.001"), b"").unwrap();
         assert_eq!(archive_name_error(&output, false), None);
         assert!(archive_name_error(&output, true).unwrap().contains("Projekt.7z.001"));
+        fs::rename(dir.path().join("Projekt.7z.001"), dir.path().join("Projekt.7z.003")).unwrap();
+        assert!(archive_name_error(&output, true).unwrap().contains("Projekt.7z.003"));
         fs::write(&output, b"").unwrap();
         assert!(archive_name_error(&output, false).unwrap().contains("Projekt.7z jest zajęta"));
         assert!(archive_password_error(true, false).is_some() && archive_password_error(false, true).is_some());
         assert!(archive_password_error(true, true).is_none() && archive_password_error(false, false).is_none());
+    }
+
+    #[test]
+    #[ignore = "wymaga 7-Zip"]
+    fn canceled_packing_leaves_no_archive_and_the_name_can_be_used_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Losowe.bin");
+        // Random data does not compress, so 7-Zip is still writing when it is stopped.
+        let mut data = Vec::new();
+        let mut random = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..8_000_000 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            data.extend_from_slice(&random.to_le_bytes());
+        }
+        fs::write(&source, &data).unwrap();
+        let counts = ItemCounts { files: 1, directories: 0, bytes: data.len() as u64 };
+        for (format, volume_size) in [(ArchiveFormat::SevenZip, ""), (ArchiveFormat::Zip, ""),
+            (ArchiveFormat::Zip, "100k"), (ArchiveFormat::TarGz, ""), (ArchiveFormat::TarGz, "100k")]
+        {
+            let split = !volume_size.is_empty();
+            let options = ArchiveCreateOptions {
+                format, name: String::new(), compression_level: 1, encrypted: false, encryption: String::new(),
+                password: String::new(), volume_size: volume_size.into(),
+            };
+            let output = dir.path().join(format!("Losowe{volume_size}.{}", format.extension()));
+            let foreign = [output.with_added_extension("txt"), output.with_added_extension("tmp")];
+            foreign.iter().for_each(|path| fs::write(path, b"keep").unwrap());
+            let written = if split { output.with_added_extension("002") } else { output.clone() };
+            let run = |cancel: &Arc<AtomicBool>| {
+                let (events, _) = mpsc::channel();
+                let (_, conflicts) = mpsc::channel();
+                let mut progress = ProgressReporter::new(events, null_mut(), cancel.clone(), "próba", counts, conflicts);
+                create_archive_with_7z_progress(&output, std::slice::from_ref(&source), &options, counts, &mut progress)
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (stop, seen) = (cancel.clone(), written.clone());
+            let watcher = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let started = || seen.exists() || seen.with_added_extension("tmp").exists();
+                while !started() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                stop.store(true, Ordering::Relaxed);
+                Instant::now() < deadline
+            });
+            let error = run(&cancel).unwrap_err();
+            assert!(watcher.join().unwrap(), "{format:?} {volume_size}");
+            assert!(is_canceled_io_error(&error), "{error}");
+            assert!(!output.exists() && archive_volumes(&output).unwrap().is_empty(), "{volume_size}");
+            assert!(foreign.iter().all(|path| fs::read(path).unwrap() == b"keep"));
+            run(&Arc::new(AtomicBool::new(false))).unwrap();
+            assert!(written.exists());
+        }
     }
 
     #[test]
