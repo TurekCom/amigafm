@@ -24334,6 +24334,15 @@ fn choose_system_application(target: &str) -> io::Result<()> {
     Err(io::Error::other("system nie otworzył zasobu"))
 }
 
+fn exit_question(unsent: &[String]) -> Vec<String> {
+    let mut lines = vec!["Czy zamknąć program?".to_string()];
+    if !unsent.is_empty() {
+        lines.push(format!("Serwer WebDAV nie potwierdził zapisu zmian w plikach: {}.", unsent.join(", ")));
+        lines.push("Po zamknięciu programu zmiany zostaną w kopiach roboczych na tym komputerze. Aby do nich wrócić, otwórz te pliki ponownie z serwera.".to_string());
+    }
+    lines
+}
+
 fn confirm_exit(hwnd: HWND) -> bool {
     unsafe {
         // A disabled owner already has a modal operation (possibly a copy).
@@ -24341,21 +24350,23 @@ fn confirm_exit(hwnd: HWND) -> bool {
         if windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd) == 0 {
             return false;
         }
-        let nvda = app_state_mut(hwnd).map(|app| &app.nvda);
+        let app = app_state_mut(hwnd);
+        let unsent = app.as_ref().map(|app| app.remote_edits.unsent()).unwrap_or_default();
+        let nvda = app.map(|app| &app.nvda);
         show_choice_prompt(
             hwnd,
             "Zamknij program",
-            vec!["Czy zamknąć program?".to_string()],
+            exit_question(&unsent),
             vec![
                 DialogButton {
                     id: ID_DIALOG_YES,
                     label: "&Tak",
-                    is_default: true,
+                    is_default: unsent.is_empty(),
                 },
                 DialogButton {
                     id: ID_DIALOG_NO,
                     label: "&Nie",
-                    is_default: false,
+                    is_default: !unsent.is_empty(),
                 },
             ],
             nvda,

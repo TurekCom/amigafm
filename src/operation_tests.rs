@@ -763,6 +763,13 @@ pub(super) fn webdav_listing(href: &str) -> (&'static str, String) {
 }
 
 #[test]
+fn closing_the_program_mentions_only_unsent_webdav_changes() {
+    assert_eq!(exit_question(&[]), ["Czy zamknąć program?"]);
+    let lines = exit_question(&["plan.docx".to_owned(), "b.txt".to_owned()]);
+    assert!(lines[1].contains("plan.docx, b.txt") && lines.len() == 3);
+}
+
+#[test]
 fn webdav_file_is_not_a_folder_even_when_its_listing_succeeds() {
     let (resource, server) = webdav_replies(vec![webdav_listing("/plik.txt")]);
     let remote = resource.as_remote_location().unwrap();

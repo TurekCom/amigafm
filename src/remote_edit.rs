@@ -983,6 +983,24 @@ fn save_journal(root: &Path, journal: &Journal) -> io::Result<()> {
     settings_io::write_settings(&root.join(STATE), &serde_json::to_vec(journal)?)
 }
 
+fn has_unsent_changes(document: &Path) -> bool {
+    let journal = document
+        .parent()
+        .and_then(Path::parent)
+        .and_then(|root| fs::read(root.join(STATE)).ok())
+        .and_then(|data| serde_json::from_slice::<Journal>(&data).ok());
+    let Some(journal) = journal else {
+        return true;
+    };
+    if journal.conflict || journal.pending.is_some() {
+        return true;
+    }
+    match File::open(document).and_then(|file| fingerprint(file, io::sink())) {
+        Ok(local) => local.digest != journal.original.digest,
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
+}
+
 #[derive(PartialEq, Eq)]
 enum SyncState {
     Idle,
@@ -1145,6 +1163,18 @@ impl Sessions {
 
     pub(super) fn has_open_copies(&self) -> bool {
         !self.active.is_empty()
+    }
+
+    /// Names of the open copies with changes that the server has not confirmed.
+    pub(super) fn unsent(&self) -> Vec<String> {
+        let mut names = self
+            .active
+            .values()
+            .filter(|session| has_unsent_changes(&session.document))
+            .map(|session| crate::display_name(&session.document))
+            .collect::<Vec<_>>();
+        names.sort();
+        names
     }
 
     pub(super) fn sync_gate(&self) -> Arc<RwLock<()>> {
@@ -1618,6 +1648,9 @@ mod tests {
         assert!(matches!(answer, Ok(Freshness::Updated)));
         assert_eq!(fs::read(&document).unwrap(), b"newer");
         assert!(sessions.ask("other", false).is_none());
+        assert!(sessions.unsent().is_empty());
+        fs::write(&document, b"not sent").unwrap();
+        assert_eq!(sessions.unsent(), ["Żółć 50%.txt"]);
         let watcher = sessions.active.remove("k").unwrap().watcher;
         watcher.join().unwrap();
         server.join().unwrap();
