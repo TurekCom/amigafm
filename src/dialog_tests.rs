@@ -3,7 +3,7 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_UP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, CB_SHOWDROPDOWN, EnumThreadWindows, GUITHREADINFO, GetDlgItem, GetGUIThreadInfo,
-    LB_GETTEXT, LB_GETTEXTLEN,
+    LB_GETTEXT,
 };
 
 unsafe extern "system" fn first_window(hwnd: HWND, found: LPARAM) -> i32 {
@@ -59,9 +59,9 @@ impl Form {
     fn first_line(&self) -> String {
         unsafe {
             let list = self.control(ID_DIALOG_INFO);
-            let length = SendMessageW(list, LB_GETTEXTLEN, 0, 0).max(0) as usize;
-            let mut text = vec![0u16; length + 1];
-            SendMessageW(list, LB_GETTEXT, 0, text.as_mut_ptr() as LPARAM);
+            // The dialog can put a longer line here between asking for the length and the text.
+            let mut text = vec![0u16; 4096];
+            let length = SendMessageW(list, LB_GETTEXT, 0, text.as_mut_ptr() as LPARAM).max(0) as usize;
             String::from_utf16_lossy(&text[..length])
         }
     }
@@ -152,9 +152,9 @@ fn archive_form_stays_open_until_its_name_and_password_make_sense() {
     let taken = folder.path().join("Projekt.7z");
     fs::write(&taken, b"previous").unwrap();
     fs::write(folder.path().join("Części.zip.001"), b"part").unwrap();
-    assert!(archive_name_error(&taken).unwrap().contains("Projekt.7z"));
-    assert!(archive_name_error(&folder.path().join("Części.zip")).is_some());
-    assert!(archive_name_error(&folder.path().join("Wolne.7z")).is_none());
+    assert!(archive_name_error(&taken, false).unwrap().contains("Projekt.7z"));
+    assert!(archive_name_error(&folder.path().join("Części.zip"), true).is_some());
+    assert!(archive_name_error(&folder.path().join("Wolne.7z"), true).is_none());
 
     let base = folder.path().to_path_buf();
     let options = drive(ID_ARCHIVE_TYPE, move || unsafe {

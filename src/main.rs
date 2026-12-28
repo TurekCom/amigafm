@@ -391,8 +391,9 @@ const WM_UPDATE_PANEL_FILTER: u32 = WM_APP + 13;
 const WM_REMOTE_EDIT_EVENT: u32 = WM_APP + 14;
 const PROGRESS_SHOW_TIMER: usize = 1;
 const PROGRESS_OPEN_DELAY_MS: u32 = 700;
-// After this time the outcome has been heard before a slow listing arrives.
+// An outcome is heard before a slow listing arrives and must not be repeated then.
 const RESULT_SPEECH_LIMIT: Duration = Duration::from_secs(3);
+const RESULT_SPEECH_PER_CHAR: Duration = Duration::from_millis(60);
 const WM_CUT_MSG: u32 = 0x0300;
 const WM_COPY_MSG: u32 = 0x0301;
 const WM_PASTE_MSG: u32 = 0x0302;
@@ -3000,6 +3001,7 @@ struct SftpPermissionsDialogState {
     owner_hwnd: HWND,
     recursive_hwnd: HWND,
     permission_hwnds: [HWND; 9],
+    mode_from_boxes: bool,
     ok_hwnd: HWND,
     cancel_hwnd: HWND,
 }
@@ -4988,7 +4990,9 @@ impl AppState {
     }
 
     fn take_result_speech(&mut self) -> Option<String> {
-        self.result_speech.take().filter(|(_, at)| at.elapsed() < RESULT_SPEECH_LIMIT).map(|(text, _)| text)
+        self.result_speech.take().filter(|(text, at)| {
+            at.elapsed() < RESULT_SPEECH_LIMIT.min(RESULT_SPEECH_PER_CHAR * text.chars().count() as u32)
+        }).map(|(text, _)| text)
     }
 
     fn notify_extra_result(&mut self, message: &str) {
@@ -10232,7 +10236,8 @@ impl AppState {
                 match result {
                     Ok(OperationResult::Canceled | OperationResult::Skipped) => progress.finish(
                         "Przenoszenie do Kosza anulowane.",
-                        "anulowano".to_string(),
+                        // The caller also knows how much has been recycled.
+                        String::new(),
                         WorkerOutcome::Canceled,
                     ),
                     Ok(OperationResult::Done) => progress.finish(
@@ -12619,11 +12624,14 @@ unsafe extern "system" fn sftp_permissions_dialog_proc(
             if is_permission_checkbox_id(id) {
                 if let Some(state) = sftp_permissions_dialog_state_mut(hwnd) {
                     update_permission_mode(state);
+                    // The new text above reported a typed change.
+                    state.mode_from_boxes = true;
                     return 0;
                 }
             }
             if id == ID_PERM_MODE && code == windows_sys::Win32::UI::WindowsAndMessaging::EN_CHANGE as u16 {
                 if let Some(state) = sftp_permissions_dialog_state_mut(hwnd) {
+                    state.mode_from_boxes = false;
                     show_typed_permissions(state);
                 }
                 return 0;
@@ -12642,6 +12650,13 @@ unsafe extern "system" fn sftp_permissions_dialog_proc(
                                     return 0;
                                 }
                             };
+                        if state.mode_from_boxes && mode.is_some() && !is_button_checked(state.permission_hwnds[0]) {
+                            if let Some(app) = app_state_mut(state.owner) {
+                                app.nvda.speak(OWNER_WOULD_LOSE_READ);
+                            }
+                            SetFocus(state.permission_hwnds[0]);
+                            return 0;
+                        }
                         let owner =
                             match normalize_unix_owner_input(&read_window_text(state.owner_hwnd)) {
                                 Ok(owner) => owner,
@@ -13109,7 +13124,7 @@ unsafe extern "system" fn archive_create_dialog_proc(
                             password,
                             volume_size: read_window_text(state.volume_hwnd).trim().to_string(),
                         };
-                        if let Some(reason) = archive_name_error(&archive_output_path(&state.base_dir, &options)) {
+                        if let Some(reason) = archive_name_error(&archive_output_path(&state.base_dir, &options), !options.volume_size.is_empty()) {
                             refuse_archive_options(state, &reason, state.name_hwnd);
                             return 0;
                         }
@@ -13781,6 +13796,9 @@ unsafe fn sftp_permissions_dialog_focus_order(state: &SftpPermissionsDialogState
     order.push(state.cancel_hwnd);
     order
 }
+
+// The boxes set all rights at once, so ticking one for the group alone would lock the owner out.
+const OWNER_WOULD_LOSE_READ: &str = "Właściciel straciłby odczyt. Zaznacz też prawa właściciela albo wpisz tryb cyframi.";
 
 // Read, write and execute for the owner, the group and others.
 fn permissions_in_mode(mode: &str) -> [bool; 9] {
@@ -14787,6 +14805,7 @@ unsafe fn show_sftp_permissions_dialog(
         owner_hwnd: null_mut(),
         recursive_hwnd: null_mut(),
         permission_hwnds: [null_mut(); 9],
+        mode_from_boxes: false,
         ok_hwnd: null_mut(),
         cancel_hwnd: null_mut(),
     });
@@ -20409,10 +20428,10 @@ fn archive_password_error(encrypted: bool, has_password: bool) -> Option<&'stati
 }
 
 // 7-Zip would update an archive that already has this name.
-fn archive_name_error(output: &Path) -> Option<String> {
+fn archive_name_error(output: &Path, split: bool) -> Option<String> {
     let mut first_part = output.as_os_str().to_owned();
     first_part.push(".001");
-    for path in [output, Path::new(&first_part)] {
+    for path in [Some(output), split.then_some(Path::new(&first_part))].into_iter().flatten() {
         match transfer_io::path_exists(path) {
             Ok(false) => {}
             Ok(true) => return Some(format!("Nazwa {} jest zajęta. Wpisz inną nazwę.", display_name(path))),
@@ -20438,7 +20457,7 @@ fn create_archive_with_7z_progress(
     {
         return Err(io::Error::other(reason));
     }
-    if let Some(reason) = archive_name_error(output_path) {
+    if let Some(reason) = archive_name_error(output_path, !options.volume_size.trim().is_empty()) {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, reason));
     }
     if let Some(parent) = output_path.parent() {
@@ -21290,7 +21309,7 @@ fn sudo_create_dir_command(path: &Path) -> String {
 fn remote_create_dir(remote: &RemoteLocation, path: &Path, cancel: &AtomicBool) -> io::Result<()> {
     if remote.uses_sftp_sudo() {
         let output = exec_sftp_sudo_command(&remote.resource, &sudo_create_dir_command(path))?;
-        return if output.lines().any(|line| line == SUDO_NAME_TAKEN) {
+        return if output.trim_end().ends_with(SUDO_NAME_TAKEN) {
             Err(io::Error::new(io::ErrorKind::AlreadyExists, NAME_TAKEN))
         } else {
             Ok(())
@@ -22687,6 +22706,8 @@ fn partial_transfer_summary(move_mode: bool, canceled: bool, done: usize, skippe
     let mut parts = Vec::new();
     if canceled {
         parts.push("Anulowano".to_owned());
+    } else if done > 0 && done + skipped < total {
+        parts.push("Przerwano przez błąd".to_owned());
     }
     if done > 0 {
         parts.push(format!("{} {done} z {total}", if move_mode { "Przeniesiono" } else { "Skopiowano" }));
@@ -24579,6 +24600,7 @@ mod tests {
             (true, false, 3, 2, 5, Some("Przeniesiono 3 z 5. Pominięto 2 elementy")),
             (false, false, 0, 1, 1, Some("Pominięto 1 element")),
             (false, false, 0, 0, 3, None),
+            (false, false, 3, 0, 10, Some("Przerwano przez błąd. Skopiowano 3 z 10")),
         ] {
             assert_eq!(partial_transfer_summary(move_mode, canceled, done, skipped, total).as_deref(), expected);
         }
@@ -24717,6 +24739,57 @@ mod tests {
         assert_eq!(searched[0].path.as_ref(), Some(&visible_file));
         assert_eq!(search.scan(&query, true, &canceled).0.len(), 3);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sftp_permission_boxes_and_the_typed_mode_describe_the_same_rights() {
+        let boxes = |mode: &str| permissions_in_mode(mode).map(u8::from);
+        assert_eq!(boxes("644"), [1, 1, 0, 1, 0, 0, 1, 0, 0]);
+        assert_eq!(boxes("4755"), [1, 1, 1, 1, 0, 1, 1, 0, 1]);
+        for partial in ["", "64", "9", "000"] {
+            assert_eq!(boxes(partial), [0; 9], "{partial}");
+        }
+        for mode in ["0644", "4755", "0020"] {
+            assert_eq!(mode_for_permissions(permissions_in_mode(mode), mode), mode);
+        }
+        let mut permissions = permissions_in_mode("4755");
+        permissions[4] = true;
+        assert_eq!(mode_for_permissions(permissions, "4755"), "4775");
+        assert_eq!(mode_for_permissions([false; 9], "644"), "");
+    }
+
+    #[test]
+    fn creating_an_archive_refuses_taken_names_and_unclear_passwords() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("Projekt.7z");
+        assert_eq!(archive_name_error(&output, true), None);
+        fs::write(dir.path().join("Projekt.7z.001"), b"").unwrap();
+        assert_eq!(archive_name_error(&output, false), None);
+        assert!(archive_name_error(&output, true).unwrap().contains("Projekt.7z.001"));
+        fs::write(&output, b"").unwrap();
+        assert!(archive_name_error(&output, false).unwrap().contains("Projekt.7z jest zajęta"));
+        assert!(archive_password_error(true, false).is_some() && archive_password_error(false, true).is_some());
+        assert!(archive_password_error(true, true).is_none() && archive_password_error(false, false).is_none());
+    }
+
+    #[test]
+    fn enter_presses_the_focused_button_and_otherwise_the_default_one() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON};
+        unsafe {
+            let parent = CreateWindowExW(0, wide("STATIC").as_ptr(), null(), 0, 0, 0, 100, 100,
+                null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            let child = |class: &str, style: i32, id: usize| CreateWindowExW(0, wide(class).as_ptr(), null(),
+                WS_CHILD | style as u32, 0, 0, 10, 10, parent, id as _, GetModuleHandleW(null()), null());
+            for (class, style, id, expected) in [
+                ("BUTTON", BS_DEFPUSHBUTTON, 11, 11), ("BUTTON", BS_PUSHBUTTON, 12, 12),
+                ("BUTTON", BS_AUTOCHECKBOX, 13, 11), ("EDIT", 0, 14, 11), ("LISTBOX", 0, 15, 11),
+            ] {
+                let control = child(class, style, id);
+                assert!(!control.is_null());
+                assert_eq!(command_for_enter(control, 11), expected, "{class} {id}");
+            }
+            DestroyWindow(parent);
+        }
     }
 
     #[test]

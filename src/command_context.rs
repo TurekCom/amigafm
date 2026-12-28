@@ -538,8 +538,9 @@ impl AppState {
             PanelAction::ClipboardCopy if archive && targets() => {
                 Some("Schowek nie działa w archiwum. Polecenie „Kopiuj” wypakowuje do drugiego panelu")
             }
-            PanelAction::ClipboardCut if archive && targets() => {
-                Some("Schowek nie działa w archiwum. Polecenie „Przenieś” przenosi do drugiego panelu")
+            PanelAction::ClipboardCut if targets() && let PanelLocation::Archive(archive) = &panel.location => {
+                archive_folder_unavailable(archive)
+                    .or(Some("Schowek nie działa w archiwum. Polecenie „Przenieś” przenosi do drugiego panelu"))
             }
             PanelAction::ClipboardPaste if let PanelLocation::Archive(archive) = &panel.location => {
                 archive_folder_unavailable(archive)
@@ -2371,13 +2372,21 @@ mod tests {
         entry.path = Some(PathBuf::from("Dokument.txt"));
         entry.kind = EntryKind::File;
         app.panels[0].entries = vec![entry];
-        for (action, command) in [
-            (PanelAction::ClipboardCopy, panel_commands::COPY.name), (PanelAction::ClipboardCut, panel_commands::MOVE.name),
-        ] {
-            assert!(app.action_unavailable(0, action).unwrap().contains(&format!("„{command}”")));
+        let named = |app: &AppState, action, command: &str| app.action_unavailable(0, action).unwrap().contains(&format!("„{command}”"));
+        assert!(named(&app, PanelAction::ClipboardCopy, panel_commands::COPY.name));
+        // A command that would refuse as well is not recommended.
+        for action in [PanelAction::ClipboardCut, PanelAction::ClipboardPaste] {
+            let reason = app.action_unavailable(0, action).unwrap();
+            assert!([ARCHIVE_REQUIRES_7ZIP, "Archiwum jest tylko do odczytu"].contains(&reason), "{reason}");
         }
-        let paste = app.action_unavailable(0, PanelAction::ClipboardPaste).unwrap();
-        assert!([ARCHIVE_REQUIRES_7ZIP, "Archiwum jest tylko do odczytu"].contains(&paste), "{paste}");
+        let directory = tempfile::tempdir().unwrap();
+        let writable = directory.path().join("Paczka.zip");
+        fs::write(&writable, b"sample").unwrap();
+        app.panels[0].location = PanelLocation::Archive(ArchiveLocation::root(writable));
+        if seven_zip_executable().is_ok() {
+            assert!(named(&app, PanelAction::ClipboardCut, panel_commands::MOVE.name));
+            assert!(named(&app, PanelAction::ClipboardPaste, panel_commands::COPY.name));
+        }
         unsafe {
             DeleteObject(app.font as _);
             DeleteObject(app.background_brush as _);
