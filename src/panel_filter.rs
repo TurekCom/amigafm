@@ -98,6 +98,14 @@ impl PanelFilter {
         self.append(entries, 0);
     }
 
+    fn hides(&self, name: &str, kind: EntryKind) -> bool {
+        match &self.pattern {
+            None => false,
+            Some(Ok(query)) => self.preset_label.is_some() && kind != EntryKind::File || !query.matches(name),
+            Some(Err(_)) => true,
+        }
+    }
+
     pub fn append(&mut self, entries: &[PanelEntry], start: usize) {
         if let Some(Ok(query)) = &self.pattern {
             self.visible
@@ -420,6 +428,32 @@ impl AppState {
         }
     }
 
+    // A created or renamed item has to stay under the cursor, so a filter that
+    // would hide it is removed.
+    pub(super) unsafe fn clear_filter_hiding(&mut self, panel_index: usize, name: &str, kind: EntryKind) -> bool {
+        if !self.panels[panel_index].filter.hides(name, kind) {
+            return false;
+        }
+        self.reset_panel_filter(panel_index);
+        self.rebuild_panel(panel_index);
+        true
+    }
+
+    pub(super) unsafe fn clear_filter_hiding_rename(&mut self, panel_index: usize, source: &Path, destination: &Path) -> bool {
+        let kind = self.panels[panel_index].entries.iter()
+            .find(|entry| entry.path.as_deref() == Some(source)).map(|entry| entry.kind);
+        kind.is_some_and(|kind| self.clear_filter_hiding(panel_index, &display_name(destination), kind))
+    }
+
+    // The cursor already reads the name, so only a removed filter needs the full message.
+    pub(super) fn notify_named_item(&mut self, message: String, filter_cleared: bool) {
+        if filter_cleared {
+            self.notify_result(format!("{message}. Filtr wyczyszczony."));
+        } else {
+            self.notify_non_interrupting(message);
+        }
+    }
+
     fn restore_filter_anchor_if_clear(&mut self, panel_index: usize) {
         let panel = &mut self.panels[panel_index];
         if !panel.filter.active() {
@@ -590,6 +624,44 @@ mod tests {
         filter.set_query("biały".into());
         filter.rebuild(&entries);
         assert_eq!(filter.entry_index(0, entries.len()), Some(1));
+    }
+
+    #[test]
+    fn a_filter_is_cleared_only_for_a_new_item_it_would_hide() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        unsafe {
+            let parent = CreateWindowExW(
+                0, wide("STATIC").as_ptr(), null(), 0, 0, 0, 800, 600,
+                null_mut(), null_mut(), GetModuleHandleW(null()), null(),
+            );
+            assert!(!parent.is_null());
+            app.hwnd = parent;
+            app.create_controls().unwrap();
+            app.panels[0].entries = vec![file("jeden.txt"), file("kadr.png")];
+            let filter = |app: &mut AppState, query: &str, preset: Option<&str>| {
+                let panel = &mut app.panels[0];
+                panel.filter.set_query(query.into());
+                panel.filter.preset_label = preset.map(str::to_owned);
+                panel.filter.rebuild(&panel.entries);
+            };
+            assert!(!app.clear_filter_hiding(0, "Nowy", EntryKind::Directory));
+            filter(&mut app, "txt", None);
+            assert!(!app.clear_filter_hiding(0, "dwa.txt", EntryKind::File));
+            assert!(app.panels[0].filter.active());
+            assert!(!app.clear_filter_hiding_rename(0, Path::new("jeden.txt"), Path::new("trzy.txt")));
+            assert!(app.clear_filter_hiding_rename(0, Path::new("jeden.txt"), Path::new("jeden.md")));
+            assert!(!app.panels[0].filter.active());
+            assert_eq!(app.panels[0].visible_entries().count(), 2);
+            // A preset lists files only, so it hides every folder.
+            filter(&mut app, "txt", Some("Dokumenty"));
+            assert!(app.clear_filter_hiding(0, "txt", EntryKind::Directory));
+            assert!(!app.panels[0].filter.active());
+            app.notify_named_item("utworzono katalog txt".into(), true);
+            assert_eq!(app.status_line, "utworzono katalog txt. Filtr wyczyszczony.");
+            DestroyWindow(parent);
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
     }
 
     #[test]

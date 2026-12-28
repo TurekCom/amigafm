@@ -710,10 +710,11 @@ impl AppState {
             match create_text_file(&path) {
                 Ok(undo) => {
                     self.file_undo.record(file_undo::Kind::CreateFile, undo.into_iter().collect(), 1);
+                    let cleared = self.clear_filter_hiding(panel_index, &display_name(&path), EntryKind::File);
                     if let Err(error) = self.refresh_and_keep(panel_index, Some(&path)) {
                         self.report_error(error);
                     }
-                    self.notify(format!("Utworzono {}", display_name(&path)));
+                    self.notify_named_item(format!("Utworzono {}", display_name(&path)), cleared);
                     if open_after_create {
                         self.open_file_with_rule(&path, Purpose::Editor, Origin::Windows);
                     }

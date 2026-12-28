@@ -9710,8 +9710,9 @@ impl AppState {
 
     unsafe fn rename_local_path(&mut self, panel_index: usize, target: &Path, name: &str) {
         let Some(destination) = self.rename_path_with_dialog(target, name, None) else { return; };
+        let cleared = self.clear_filter_hiding_rename(panel_index, target, &destination);
         if self.follow_panel_rename(panel_index, target, &destination) {
-            self.notify_non_interrupting(format!("zmieniono nazwę na {}", display_name(&destination)));
+            self.notify_named_item(format!("zmieniono nazwę na {}", display_name(&destination)), cleared);
         }
     }
 
@@ -9855,7 +9856,7 @@ impl AppState {
             return;
         }
         if remote.resource.protocol == NetworkProtocol::WebDav && entry.kind == EntryKind::File {
-            self.rename_webdav_file(&remote.resource, &target, &destination);
+            self.rename_webdav_file(panel_index, &remote.resource, &target, &destination);
             return;
         }
         let mut remote = Some(remote.clone());
@@ -9885,11 +9886,12 @@ impl AppState {
                 if self.panels[panel_index].marked.remove(&target) {
                     self.panels[panel_index].marked.insert(destination.clone());
                 }
+                let cleared = self.clear_filter_hiding(panel_index, trimmed, entry.kind);
                 if let Err(error) = self.refresh_and_keep(panel_index, Some(destination.as_path()))
                 {
                     self.report_error(error);
                 } else {
-                    self.notify_non_interrupting(format!("zmieniono nazwę na {}", trimmed));
+                    self.notify_named_item(format!("zmieniono nazwę na {}", trimmed), cleared);
                 }
             }
             Err(error) if is_canceled_io_error(&error) => self.notify("anulowano"),
@@ -9897,7 +9899,7 @@ impl AppState {
         }
     }
 
-    unsafe fn rename_webdav_file(&mut self, server: &NetworkResource, source: &Path, destination: &Path) {
+    unsafe fn rename_webdav_file(&mut self, panel_index: usize, server: &NetworkResource, source: &Path, destination: &Path) {
         let relocation = Arc::new(Mutex::new(None));
         let saved = relocation.clone();
         let (resource, from, to) = (server.clone(), source.to_path_buf(), destination.to_path_buf());
@@ -9912,8 +9914,9 @@ impl AppState {
             Ok(WorkerOutcome::Success) => {
                 let entry = relocation.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
                 self.file_undo.record(file_undo::Kind::Rename, entry.into_iter().collect(), 1);
+                let cleared = self.clear_filter_hiding(panel_index, &display_name(destination), EntryKind::File);
                 self.refresh_webdav_after_rename(server, source, destination);
-                self.notify_non_interrupting(format!("Zmieniono nazwę na {}", display_name(destination)));
+                self.notify_named_item(format!("Zmieniono nazwę na {}", display_name(destination)), cleared);
             }
             Err(error) => self.report_error(error),
             _ => {}
@@ -9974,10 +9977,11 @@ impl AppState {
             Err(error) => return self.report_error(error),
         };
         self.file_undo.record(file_undo::Kind::CreateFolder, undo.into_iter().collect(), 1);
+        let cleared = self.clear_filter_hiding(panel_index, &display_name(&path), EntryKind::Directory);
         if let Err(error) = self.refresh_and_keep(panel_index, Some(&path)) {
             self.report_error(error);
         } else {
-            self.notify_non_interrupting(format!("utworzono katalog {}", display_name(&path)));
+            self.notify_named_item(format!("utworzono katalog {}", display_name(&path)), cleared);
         }
     }
 
@@ -10023,10 +10027,11 @@ impl AppState {
         };
         match result {
             Ok(()) => {
+                let cleared = self.clear_filter_hiding(panel_index, trimmed, EntryKind::Directory);
                 if let Err(error) = self.refresh_and_keep(panel_index, Some(path.as_path())) {
                     self.report_error(error);
                 } else {
-                    self.notify_non_interrupting(format!("utworzono katalog {}", trimmed));
+                    self.notify_named_item(format!("utworzono katalog {}", trimmed), cleared);
                 }
             }
             Err(error) if is_canceled_io_error(&error) => self.notify("anulowano"),

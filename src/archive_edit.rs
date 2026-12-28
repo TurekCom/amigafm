@@ -208,6 +208,7 @@ impl AppState {
         let worker_name = name.clone();
         let Some(mut undo) = self.apply_archive_edit("Tworzenie folderu w archiwum", info,
             move |cancel| create_archive_folder(&archive, &worker_name, cancel)) else { return; };
+        let cleared = self.clear_filter_hiding(panel, &name, EntryKind::Directory);
         for index in 0..self.panels.len() {
             if self.shows_archive(index, &undo.path) {
                 self.start_panel_load(index, (index == panel).then(|| undo.first_member.clone()));
@@ -217,13 +218,14 @@ impl AppState {
             undo.first_member = previous;
         }
         self.record_archive_edit(Kind::ArchiveFolder, undo);
-        self.notify_non_interrupting(format!("Utworzono folder {name}"));
+        self.notify_named_item(format!("Utworzono folder {name}"), cleared);
     }
 
     pub(super) unsafe fn rename_in_archive(&mut self, panel: usize, archive: ArchiveLocation) {
         let Some(entry) = self.panels[panel].selected_entry().filter(|entry| entry.is_operable()) else { return; };
         let Some(source) = entry.path.clone() else { return; };
         let old_name = entry.name.clone();
+        let kind = entry.kind;
         let Some(name) = show_rename_dialog(self.hwnd, &old_name, Some(&self.nvda)) else {
             return self.notify("anulowano");
         };
@@ -240,6 +242,8 @@ impl AppState {
         let Some(undo) = self.apply_archive_edit("Zmiana nazwy w archiwum", info,
             move |cancel| rename_archive_member(&archive, &source, &name, cancel)) else { return; };
         let (old, new) = undo.rename.as_ref().unwrap();
+        let new_name = display_name(new);
+        let cleared = self.clear_filter_hiding(panel, &new_name, kind);
         for index in 0..self.panels.len() {
             if self.shows_archive(index, &undo.path) {
                 let preferred = self.retarget_archive_panel(index, old, new);
@@ -247,6 +251,9 @@ impl AppState {
             }
         }
         self.record_archive_edit(Kind::Rename, undo);
+        if cleared {
+            self.notify_named_item(format!("Zmieniono nazwę na {new_name}"), true);
+        }
     }
 
     pub(super) unsafe fn delete_selected_archive(&mut self, panel: usize, archive: ArchiveLocation) {
