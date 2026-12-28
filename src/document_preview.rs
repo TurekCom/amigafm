@@ -266,7 +266,7 @@ pub(super) fn text_document(format: Format, title: &str, source: &str) -> io::Re
 }
 
 // Markdown has no letters, Roman numerals or numbers out of order, so these stay as text.
-// It also joins neighbouring lists and needs a blank line before a list starting with another number.
+// It also needs a blank line before a list starting with another number.
 fn markdown_list(handlers: &dyn htmd::element_handler::Handlers, element: &htmd::element_handler::Element)
     -> Option<htmd::element_handler::HandlerResult>
 {
@@ -286,19 +286,7 @@ fn markdown_list(handlers: &dyn htmd::element_handler::Handlers, element: &htmd:
     {
         let list = handlers.fallback(element)?.content;
         let list = list.trim_matches('\n');
-        let siblings = element.node.parent().map(|parent| {
-            let mut previous = None;
-            for child in parent.children().iter() {
-                if child == *element.node { break; }
-                if let Some(tag) = child.tag_name() { previous = Some(tag == "ol"); }
-            }
-            previous == Some(true)
-        });
-        return if siblings == Some(true) {
-            frame(&format!("<!-- -->\n\n{list}"), true)
-        } else {
-            frame(list, start.is_some_and(|start| start != 1))
-        };
+        return frame(list, start.is_some_and(|start| start != 1));
     }
     let count = children.iter().filter(|child| is_item(child.tag_name())).count() as i64;
     let mut next = start.unwrap_or(if reversed { count } else { 1 });
@@ -338,7 +326,7 @@ fn list_format(kind: &str) -> &'static str {
 }
 
 pub(super) fn html_to_markdown(markup: &str) -> io::Result<String> {
-    markdown_converter().build().convert(clean_html(markup).to_string())
+    markdown_converter().build().convert(html_for_markdown(markup))
 }
 
 pub(super) fn pdf_html_to_markdown(markup: &str) -> io::Result<String> {
@@ -356,13 +344,34 @@ pub(super) fn pdf_html_to_markdown(markup: &str) -> io::Result<String> {
             }
         })
         .build()
-        .convert(clean_html(markup).to_string())
+        .convert(html_for_markdown(markup))
+}
+
+// Markdown joins neighbouring lists, so a comment has to stand between them.
+fn html_for_markdown(markup: &str) -> String {
+    const END: &str = "</ol>";
+    let cleaned = clean_html(markup).to_string();
+    let mut output = String::with_capacity(cleaned.len());
+    let mut rest = cleaned.as_str();
+    while let Some(at) = rest.find(END) {
+        let (before, after) = rest.split_at(at + END.len());
+        output.push_str(before);
+        if after.trim_start().starts_with("<ol") {
+            output.push_str("<!-- -->");
+        }
+        rest = after;
+    }
+    output.push_str(rest);
+    output
 }
 
 fn markdown_converter() -> htmd::HtmlToMarkdownBuilder {
     htmd::HtmlToMarkdown::builder()
         .options(htmd::options::Options { pad_table_cells: false, ..Default::default() })
         .add_handler(vec!["ol"], markdown_list)
+        .comment_handler(|_: &dyn htmd::element_handler::Handlers, _: &htmd::node::Node<'_>, _: htmd::element_handler::Context| {
+            Some("\n\n<!-- -->\n\n".into())
+        })
 }
 
 fn build_document(
@@ -427,12 +436,19 @@ fn whole_page(title: &str, markup: &str, before: &str, after: &str) -> String {
     )
 }
 
-pub(super) fn html_for_offline_conversion(markup: &str) -> String {
+// Pandoc skips the numbers of single items and the reversed order, so the result has a warning then.
+pub(super) fn html_for_offline_conversion(markup: &str) -> (String, Option<String>) {
     let mut sanitizer = html_sanitizer();
     for tag in ["img", "source", "video", "audio"] {
         sanitizer.rm_tag_attributes(tag, ["src", "srcset", "poster"]);
     }
-    sanitizer.clean(markup).to_string()
+    let html = sanitizer.clean(markup).to_string();
+    let changed = html.split('<').any(|tag| {
+        let tag = tag.split('>').next().unwrap_or_default();
+        tag.starts_with("li ") && tag.contains(" value=") || tag.starts_with("ol ") && tag.contains(" reversed=")
+    });
+    let warning = changed.then(|| "Numery niektórych punktów list mogą być inne niż w pliku źródłowym.".to_owned());
+    (html, warning)
 }
 
 fn clean_html(markup: &str) -> ammonia::Document {
@@ -506,7 +522,8 @@ impl PlainHtml {
             list.next = if list.reversed { number.saturating_sub(1) } else { number.saturating_add(1) };
             let label = written(number, list_format(&list.kind));
             self.write(&format!("{label}. "));
-            self.label = Some((self.text.len() - label.len() - 1, label));
+            // Preformatted text keeps the space after the number.
+            self.label = Some((self.text.trim_end().len() - label.len() - 1, label));
             self.after_number = true;
         }
     }
@@ -608,7 +625,8 @@ pub(super) fn from_epub(reader: impl Read + Seek, title: &str, canceled: &Atomic
     let cut = shorter_end(&book.html, PREVIEW_LIMIT).and_then(|end| {
         const START: &str = "<article><span id=\"epub-rozdzial-";
         let start = book.html[..end].rfind(START)? + START.len();
-        let last = book.html[start..].split('"').next()?;
+        let chapter = book.html[start..].split('"').next()?.parse::<usize>().ok()?;
+        let last = book.places.get(chapter - 1)?;
         Some(format!("Pokazano części książki od 1 do {last} z {}.", book.total))
     });
     build_document(title, book.html, None, book.warning, cut.or(book.cut))
@@ -632,6 +650,8 @@ struct Book {
     warning: Option<String>,
     cut: Option<String>,
     total: usize,
+    // The number in the table of contents of every chapter read.
+    places: Vec<usize>,
 }
 
 fn epub_markup(reader: impl Read + Seek, limit: usize, canceled: &AtomicBool) -> io::Result<Book> {
@@ -643,7 +663,8 @@ fn epub_markup(reader: impl Read + Seek, limit: usize, canceled: &AtomicBool) ->
     let mut warning: Option<String> = None;
     let spine = epub_spine(&mut archive)?;
     let total = spine.len();
-    for entry in spine {
+    let mut places = Vec::new();
+    for (entry, place) in spine.into_iter().zip(1..) {
         check_canceled(canceled)?;
         let found = match entry {
             Some((url, path)) => part_bytes(&mut archive, &path)?.map(|chapter| (url, path, chapter)),
@@ -666,6 +687,7 @@ fn epub_markup(reader: impl Read + Seek, limit: usize, canceled: &AtomicBool) ->
         }
         warning = warning.or(decoding);
         chapters.push((url, path, chapter));
+        places.push(place);
         if cut.is_some() {
             break;
         }
@@ -699,7 +721,7 @@ fn epub_markup(reader: impl Read + Seek, limit: usize, canceled: &AtomicBool) ->
             "Części tej książki EPUB nie zawierają tekstu."
         }));
     }
-    Ok(Book { html: markup, warning, cut, total })
+    Ok(Book { html: markup, warning, cut, total, places })
 }
 
 fn append_epub_article(markup: &mut String, index: usize, cleaned: &str) {
@@ -1202,22 +1224,31 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
     }
 
     // The text boxes of a drawing, with a mark for what cannot be shown as text.
-    fn drawing(&self, node: Node<'a, 'input>, out: &mut String) {
-        let mut boxes = self.boxes.borrow_mut();
-        for node in node.descendants() {
-            // A nested box is found later, with the text of the outer one.
-            if node.ancestors().skip(1).any(|other| boxes.last() == Some(&other)) {
-                continue;
-            }
+    fn drawing(&self, node: Node<'a, 'input>, out: &mut String) -> io::Result<()> {
+        let mut waiting = vec![node];
+        while let Some(node) = waiting.pop() {
+            check_canceled(self.canceled)?;
             match node.tag_name().name() {
-                "txbxContent" => boxes.push(node),
+                // A nested box is found later, with the text of the outer one.
+                "txbxContent" => {
+                    self.boxes.borrow_mut().push(node);
+                    continue;
+                }
                 "chart" | "relIds" => {
                     self.skip("wykresy lub diagramy");
                     out.push_str(" [wykres lub diagram] ");
                 }
+                // Old WordArt.
+                "textpath" => {
+                    if let Some(text) = attr(node, "string") {
+                        let _ = write!(out, " {} ", escape(text));
+                    }
+                }
                 _ => {}
             }
+            waiting.extend(node.children().rev().filter(Node::is_element));
         }
+        Ok(())
     }
 
     fn heading(&self, properties: Node<'a, 'input>) -> Option<usize> {
@@ -1458,7 +1489,7 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
                     self.skip("osadzone obiekty");
                     out.push_str(" [obiekt] ");
                 }
-                "pict" => self.drawing(node, out),
+                "pict" => self.drawing(node, out)?,
                 "footnoteReference" => self.note_reference(node, 0, out),
                 "endnoteReference" => self.note_reference(node, 1, out),
                 "drawing" => {
@@ -1469,7 +1500,7 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
                     {
                         out.push_str(&format!(" <span>{}</span> ", escape(description)));
                     }
-                    self.drawing(node, out);
+                    self.drawing(node, out)?;
                 }
                 _ => {}
             }
@@ -1760,6 +1791,11 @@ mod tests {
         for text in ["-   I. E", "-   1\\. F", "-   7\\. G", "-   2\\. H", "-   1\\. I"] {
             assert!(markdown.contains(text), "{markdown}");
         }
+        assert_eq!(html_to_text("<pre><ol><li>1. Wstęp</li></ol></pre>"), "1. Wstęp");
+        for (html, warned) in [("<ol><li id='a' value='7'>G</li></ol>", true), ("<ol reversed><li>H</li></ol>", true),
+            ("<ol start='7'><li>value= reversed=</li></ol>", false)] {
+            assert_eq!(html_for_offline_conversion(html).1.is_some(), warned, "{html}");
+        }
         assert!(html_to_markdown("<p>01. x</p>").is_ok_and(|text| !markdown_to_html(&text).contains("<ol")));
     }
 
@@ -1781,6 +1817,9 @@ mod tests {
         let html = word(&body, &numbers, "", &[]);
         assert_eq!(html, "<p>art. 10-12✓α</p><p>Nowy xml</p><p>Ramka</p><ol><li>W ramce</li></ol>\
             <table><tbody><tr><td><ol start=\"2\"><li>Komórka</li></ol></td></tr></tbody></table><ol start=\"3\"><li>Dalej</li></ol>");
+        let art = "<w:t>Tytuł</w:t><w:pict><v:shape xmlns:v='urn:v'><v:textpath string='Zaproszenie'/><w:txbxContent>\
+            <w:p><w:r><w:t>Obok</w:t></w:r></w:p></w:txbxContent></v:shape></w:pict>";
+        assert_eq!(word(&run(art), "", "", &[]), "<p>Tytuł Zaproszenie </p><p>Obok</p>");
         let lost = run("<m:oMath><m:r><m:t>x2</m:t></m:r></m:oMath><w:t>dalej</w:t><w:object/><m:oMath/><w:sym w:font='Webdings' w:char='F001'/>");
         assert_eq!(word(&lost, "", "", &[]), "<p>Uwaga: Dokument zawiera elementy, których treści tu nie ma: wzory, osadzone obiekty, nietypowe symbole.</p>\
             <p> [wzór] dalej [obiekt]  [wzór] [symbol]</p>");
@@ -1886,6 +1925,13 @@ mod tests {
         let view = from_epub(book(&grown), "K", &GO).unwrap();
         assert!(std::fs::read_to_string(&view.page.unwrap().file.path).unwrap()
             .contains("skrócony. Pokazano części książki od 1 do 2 z 3. Ostatnia część może być niepełna. Całość"));
+        // A chapter missing before the cut is counted too.
+        let list = "<itemref idref='z'/><itemref idref='a'/><itemref idref='a'/><itemref idref='a'/>";
+        let opf = format!("<package><manifest><item id='a' href='a'/></manifest><spine>{list}</spine></package>");
+        let damaged = package(&[("META-INF/container.xml", b"<container><rootfile full-path='k.opf'/></container>"),
+            ("k.opf", opf.as_bytes()), ("a", grown[0])]);
+        let view = from_epub(damaged, "K", &GO).unwrap();
+        assert!(std::fs::read_to_string(&view.page.unwrap().file.path).unwrap().contains("od 1 do 3 z 4."));
         assert!(page.contains("<main><p>Uwaga: dokument jest za długi na podgląd i został skrócony. Pokazano części książki od 1 do 1 z 3."));
         assert!(page.contains("<p>Koniec podglądu."));
         assert!(whole_epub(book(&parts), "K", &GO).unwrap().0.contains("Koniec"));

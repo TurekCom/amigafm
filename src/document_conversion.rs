@@ -583,7 +583,7 @@ fn convert_one(
         return Err(io::Error::other("Źródło nie jest plikiem."));
     }
     let check_canceled = || if canceled.load(Ordering::Acquire) { Err(io::Error::from(io::ErrorKind::Interrupted)) } else { Ok(()) };
-    let mut warning = None;
+    let mut warning;
     let contents = match format {
         Format::Pdf => {
             drop(file);
@@ -628,7 +628,14 @@ fn convert_one(
     };
     check_canceled()?;
     if let Some(engine) = pandoc {
-        let contents = if format == Format::Pdf { contents } else { document_preview::html_for_offline_conversion(&contents) };
+        let contents = if format == Format::Pdf { contents } else {
+            let (html, numbers) = document_preview::html_for_offline_conversion(&contents);
+            warning = match (warning, numbers) {
+                (Some(first), Some(second)) => Some(format!("{first} {second}")),
+                (first, second) => first.or(second),
+            };
+            html
+        };
         return transfer_io::stage_converted_file(output, settings.keep_both, canceled, |staged| {
             engine.export_html(&contents, title, staged, settings.target, canceled)
         }).map(|path| (path, warning));
