@@ -611,7 +611,9 @@ fn document_count_label(path: &Path, format: super::document_preview::Format, ca
             counts = book_counts(&fs::File::open(path)?, format, canceled)?;
         }
         Format::Pdf => {
-            let document = pdf_import::extract(path, canceled)?;
+            let document = pdf_import::extract(path, &pdf_import::Reading {
+                canceled, keep_pages: false, limit: Some(std::time::Duration::from_secs(90)),
+            }, |_, _| {})?;
             for page in document.text_pages() {
                 counts.word_in_progress = false;
                 counts.push(page.trim());

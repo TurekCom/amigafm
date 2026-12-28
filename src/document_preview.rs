@@ -205,6 +205,17 @@ pub(super) fn preview_working_file(
     result.map(|()| working)
 }
 
+pub(super) fn from_pdf_text(title: &str, html: String, pages: usize) -> io::Result<Document> {
+    // Escaped text cannot look like the heading of a page.
+    let cut = shorter_end(&html, PREVIEW_LIMIT).and_then(|end| {
+        let last = html[..end].rmatch_indices(">Strona ").find_map(|(at, name)| {
+            html[at + name.len()..end].split_once("</h2>")?.0.parse::<usize>().ok()
+        })?;
+        Some(format!("Pokazano strony od 1 do {last} z {pages}, ostatnia może być niepełna. "))
+    });
+    build_document(title, html, None, None, cut)
+}
+
 pub(super) fn from_rendered_html(title: &str, html: String) -> io::Result<Document> {
     build_document(title, html, None, None, None)
 }
@@ -1482,6 +1493,10 @@ mod tests {
         let html = std::fs::read_to_string(&cut.page.as_ref().unwrap().file.path).unwrap();
         assert!(html.contains("skrócony. Pokazano około 63 procent treści."));
         assert!(html.contains("jaźń</p><p>Koniec podglądu.") && html.len() < PREVIEW_LIMIT + 4096);
+        let pages: String = (1..=900).map(|n| format!("<section><h2>Strona {n}</h2>{}</section>", paragraph.repeat(200))).collect();
+        let cut = from_pdf_text("K", pages, 900).unwrap();
+        let html = std::fs::read_to_string(&cut.page.as_ref().unwrap().file.path).unwrap();
+        assert!(html.contains("Pokazano strony od 1 do 632 z 900, ostatnia"), "{:?}", html.split("skrócony").nth(1).map(|s| &s[..60]));
         assert_eq!(shorter_end("krótki", 7), None);
         assert_eq!(shorter_end("ab <a href='x'>c", 6), Some(3));
     }

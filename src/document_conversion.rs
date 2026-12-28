@@ -431,7 +431,7 @@ impl AppState {
                             transfer_io::stage_converted_file(&output, settings.keep_both, &canceled,
                                 |staged| image_conversion::convert(&prepared.path, staged, to)).map(|path| (path, None))
                         } else {
-                            convert_one(&prepared.path, &name, &output, settings, &canceled, &mut pdf)
+                            convert_one(&prepared.path, &name, &output, settings, &canceled, &mut pdf, &mut progress)
                         }
                     })();
                     match outcome {
@@ -559,6 +559,7 @@ fn convert_one(
     settings: Conversion,
     canceled: &AtomicBool,
     pdf: &mut Option<pdf_export::Renderer>,
+    progress: &mut dyn FnMut(f64, Option<f64>),
 ) -> io::Result<(PathBuf, Option<String>)> {
     let format = Format::convertible(source).ok_or_else(|| io::Error::other(SUPPORTED))?;
     let pandoc = markdown_export::OUTPUTS.contains(&settings.target)
@@ -580,7 +581,9 @@ fn convert_one(
     let contents = match format {
         Format::Pdf => {
             drop(file);
-            let pages = pdf_import::extract(source, canceled)?;
+            let reading = pdf_import::Reading { canceled, keep_pages: false, limit: None };
+            let pages = pdf_import::extract(source, &reading, |done, total| progress(done as f64, Some(total as f64)))?;
+            warning = pages.notice().map(|notice| format!("Tekst jest niepełny. {notice}"));
             match settings.target {
                 ConversionTarget::PlainText => pdf_import::into_text(&pages),
                 ConversionTarget::Html | ConversionTarget::Word | ConversionTarget::Epub => pdf_import::into_html(title, &pages),
@@ -893,7 +896,7 @@ mod tests {
             fs::write(&source, bytes).unwrap();
             let output = output_path(&source, None, target).unwrap();
             let settings = Conversion { target, folder: 0, keep_both: true };
-            let (path, warning) = convert_one(&source, name, &output, settings, &AtomicBool::new(false), &mut None).unwrap();
+            let (path, warning) = convert_one(&source, name, &output, settings, &AtomicBool::new(false), &mut None, &mut |_, _| {}).unwrap();
             (fs::read_to_string(path).unwrap(), warning)
         };
         let (text, warning) = convert("stary.txt", b"\x8cwi\xeato \xb9", ConversionTarget::Html);
@@ -1049,7 +1052,7 @@ mod tests {
             ("test.epub", "epub.txt", PlainText),
         ] {
             let settings = Conversion { target, folder: 0, keep_both: false };
-            let (result, _) = convert_one(&root.join(input), input, &root.join(output), settings, &canceled, &mut None).unwrap();
+            let (result, _) = convert_one(&root.join(input), input, &root.join(output), settings, &canceled, &mut None, &mut |_, _| {}).unwrap();
             if target == PlainText {
                 assert!(fs::read_to_string(result).unwrap().contains(text));
             }
@@ -1074,15 +1077,15 @@ mod tests {
         fs::write(&target, previous).unwrap();
         let mut settings = Conversion { target: ConversionTarget::Html, folder: 1, keep_both: false };
         let canceled = AtomicBool::new(false);
-        assert!(convert_one(&source, "Notatka.md", &target, settings, &canceled, &mut None).is_err());
+        assert!(convert_one(&source, "Notatka.md", &target, settings, &canceled, &mut None, &mut |_, _| {}).is_err());
         settings.keep_both = true;
-        let (result, _) = convert_one(&source, "Notatka.md", &target, settings, &canceled, &mut None).unwrap();
+        let (result, _) = convert_one(&source, "Notatka.md", &target, settings, &canceled, &mut None, &mut |_, _| {}).unwrap();
         assert_eq!(result, right.join("Notatka (2).html"));
         assert!(fs::read_to_string(&result).unwrap().contains("<h1>Oryginał</h1>"));
         assert_eq!(fs::read(&target).unwrap(), previous);
         assert_eq!(fs::read_to_string(&source).unwrap(), "# Oryginał");
         canceled.store(true, Ordering::Release);
-        let error = convert_one(&source, "Notatka.md", &target, settings, &canceled, &mut None).unwrap_err();
+        let error = convert_one(&source, "Notatka.md", &target, settings, &canceled, &mut None, &mut |_, _| {}).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert_eq!(fs::read_dir(&right).unwrap().count(), 2);
         fs::remove_file(source).unwrap();

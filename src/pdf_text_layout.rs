@@ -10,9 +10,11 @@ const MIN_PAIRED_ROWS: usize = 3;
 const MAX_LINKS: usize = 2048;
 const MAX_LINK_GLYPHS: usize = 512;
 
-pub(super) fn read_pages(doc: &Document) -> Vec<PageText> {
+// `report` gets every page, its index and the number of pages in the document.
+pub(super) fn read_pages(doc: &Document, mut report: impl FnMut(usize, usize, &PageText)) -> Vec<PageText> {
     let untagged = doc.catalog().is_ok_and(|catalog| !catalog.has(b"StructTreeRoot"));
     let order = doc.get_pages();
+    let total = order.len();
     let numbers = order.iter().map(|(&number, &id)| (id, number)).collect();
     let destinations = Destinations::new(doc, &numbers);
     let mut pages = Vec::new();
@@ -34,7 +36,9 @@ pub(super) fn read_pages(doc: &Document) -> Vec<PageText> {
         }).collect();
         let reordered = output.layout.take().filter(|_| untagged).and_then(Layout::reading_order);
         let text = reordered.filter(|text| same_words(&plain, text)).unwrap_or(plain);
-        pages.push(PageText { text, recognized: false, links });
+        let page = PageText { text, recognized: false, unread: false, links };
+        report(pages.len(), total, &page);
+        pages.push(page);
     }
     pages
 }
@@ -378,7 +382,7 @@ mod tests {
         text.push_str("1 0 0 1 110 633 Tm (Footer spanning both columns and staying below the full content) Tj ET");
         let doc = document(&text, false, 0);
         let plain = plain_text(&doc);
-        let ordered = &read_pages(&doc)[0].text;
+        let ordered = &read_pages(&doc, |_, _, _| {})[0].text;
         assert!(plain.find("Right paragraph from line 1").unwrap() < plain.find("Left paragraph from line 2").unwrap());
         assert!(ordered.find("Left paragraph from line 4").unwrap() < ordered.find("Right paragraph from line 1").unwrap());
         assert!(ordered.starts_with("Heading of this long document"));
@@ -386,7 +390,7 @@ mod tests {
         assert!(same_words(&plain, ordered));
         for (tagged, rotation) in [(true, 0), (false, 90)] {
             let doc = document(&text, tagged, rotation);
-            assert_eq!(read_pages(&doc)[0].text, plain_text(&doc));
+            assert_eq!(read_pages(&doc, |_, _, _| {})[0].text, plain_text(&doc));
         }
     }
 
@@ -395,7 +399,7 @@ mod tests {
         let doc = document("BT /F1 11 Tf 1 0 0 1 60 730 Tm (City) Tj 1 0 0 1 340 730 Tm (Population) Tj \
             1 0 0 1 60 715 Tm (Gdynia) Tj 1 0 0 1 340 715 Tm (244000) Tj \
             1 0 0 1 60 700 Tm (Gdansk) Tj 1 0 0 1 340 700 Tm (486000) Tj ET", false, 0);
-        assert_eq!(read_pages(&doc)[0].text, plain_text(&doc));
+        assert_eq!(read_pages(&doc, |_, _, _| {})[0].text, plain_text(&doc));
     }
 
     #[test]
@@ -410,7 +414,7 @@ mod tests {
         }
         text.push_str("ET");
         let doc = document(&text, false, 0);
-        let ordered = &read_pages(&doc)[0].text;
+        let ordered = &read_pages(&doc, |_, _, _| {})[0].text;
         assert!(ordered.find("Left paragraph at line 5").unwrap() < ordered.find("Right paragraph at line 1").unwrap());
         assert!(same_words(&plain_text(&doc), ordered));
     }
