@@ -4823,8 +4823,8 @@ impl AppState {
     unsafe fn show_context_menu(&mut self, panel_index: usize) {
         self.activate_panel(panel_index, false);
         self.refresh_cloud_folders();
-        // TrackPopupMenu sends WM_INITMENUPOPUP, which enables the right commands.
         let menu = self.create_panel_context_menu(panel_index);
+        self.remove_unavailable_commands(menu, panel_index);
         let mut rect: RECT = std::mem::zeroed();
         GetWindowRect(self.panels[panel_index].list_hwnd, &mut rect);
         let x = rect.left + 24;

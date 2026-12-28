@@ -800,6 +800,35 @@ impl AppState {
         }
     }
 
+    // The menu bar shows every command, but a context menu only lists what can be
+    // done here. Otherwise extracting is read out on a document and most of the
+    // menu on a drive is dead.
+    pub(super) unsafe fn remove_unavailable_commands(&self, menu: HMENU, panel_index: usize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::DeleteMenu;
+        // Going from the end, a separator stays only between two kept groups.
+        let mut follows_command = false;
+        for position in (0..GetMenuItemCount(menu).max(0)).rev() {
+            let submenu = GetSubMenu(menu, position);
+            let id = GetMenuItemID(menu, position);
+            let keep = if !submenu.is_null() {
+                self.remove_unavailable_commands(submenu, panel_index);
+                GetMenuItemCount(submenu) > 0
+            } else if id == 0 {
+                std::mem::take(&mut follows_command)
+            } else {
+                u16::try_from(id).is_ok_and(|id| self.menu_command_available(panel_index, id))
+            };
+            if !keep {
+                DeleteMenu(menu, position as u32, MF_BYPOSITION);
+            } else if id != 0 {
+                follows_command = true;
+            }
+        }
+        if GetMenuItemCount(menu) > 0 && GetSubMenu(menu, 0).is_null() && GetMenuItemID(menu, 0) == 0 {
+            DeleteMenu(menu, 0, MF_BYPOSITION);
+        }
+    }
+
     pub(super) fn toggle_keyboard_help(&mut self) {
         self.panels[self.active_panel].name_jump.reset();
         self.keyboard_help = !self.keyboard_help;
@@ -1392,7 +1421,7 @@ mod tests {
         thread_local! {
             static APP: Cell<*mut AppState> = const { Cell::new(null_mut()) };
             static MENU: Cell<HMENU> = const { Cell::new(null_mut()) };
-            static STATES: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+            static STATES: Cell<Option<(bool, bool)>> = const { Cell::new(None) };
         }
         unsafe extern "system" fn probe(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             unsafe {
@@ -1404,8 +1433,8 @@ mod tests {
                     }
                     WM_ENTERIDLE | WM_TIMER => {
                         if STATES.get().is_none() && !MENU.get().is_null() {
-                            let state = |id: u16| GetMenuState(MENU.get(), u32::from(id), MF_BYCOMMAND) & MF_GRAYED;
-                            STATES.set(Some((state(IDM_RENAME), state(IDM_COPY))));
+                            let missing = |id: u16| GetMenuState(MENU.get(), u32::from(id), MF_BYCOMMAND) == u32::MAX;
+                            STATES.set(Some((missing(IDM_RENAME), missing(IDM_COPY))));
                         }
                         EndMenu();
                     }
@@ -1435,8 +1464,58 @@ mod tests {
             app.show_context_menu(0);
             KillTimer(app.hwnd, 1);
             // Copying needs a folder in the other panel, renaming does not.
-            assert_eq!(STATES.get(), Some((0, MF_GRAYED)));
+            assert_eq!(STATES.get(), Some((false, true)));
             DestroyWindow(app.hwnd);
+        }
+    }
+
+    #[test]
+    fn context_menu_lists_only_commands_that_work_on_the_selection() {
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["Dokument.docx", "Paczka.zip"] {
+            fs::write(directory.path().join(name), b"sample").unwrap();
+        }
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        for panel in &mut app.panels {
+            panel.location = PanelLocation::Filesystem(directory.path().to_owned());
+            panel.entries = read_filesystem_entries(directory.path(), false, &AtomicBool::new(false)).unwrap();
+        }
+        app.panels[0].entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let ids = |app: &AppState| unsafe {
+            let menu = app.create_panel_context_menu(0);
+            app.remove_unavailable_commands(menu, 0);
+            let ids: Vec<_> = (0..GetMenuItemCount(menu)).map(|position| {
+                let submenu = GetSubMenu(menu, position);
+                assert!(submenu.is_null() || GetMenuItemCount(submenu) > 0);
+                GetMenuItemID(menu, position)
+            }).collect();
+            DestroyMenu(menu);
+            assert!(ids[0] != 0 && *ids.last().unwrap() != 0, "{ids:?}");
+            assert!(ids.windows(2).all(|pair| pair != [0, 0]), "{ids:?}");
+            for &id in ids.iter().filter(|&&id| id != 0 && id != u32::MAX) {
+                assert!(app.menu_command_available(0, id as u16));
+            }
+            ids
+        };
+        let extract = [IDM_EXTRACT_HERE, IDM_EXTRACT_TO_FOLDER, IDM_EXTRACT_TO_OTHER_PANEL].map(u32::from);
+        app.panels[0].selected = 0;
+        let document = ids(&app);
+        assert!(document.contains(&u32::from(IDM_COPY)) && !extract.iter().any(|id| document.contains(id)));
+        assert!(!document.contains(&u32::from(IDM_EDIT_NETWORK_CONNECTION)));
+        app.panels[0].selected = 1;
+        let archive = ids(&app);
+        assert!(extract.iter().all(|id| archive.contains(id) == seven_zip_executable().is_ok()));
+        app.panels[0].entries.clear();
+        app.panels[0].selected = 0;
+        let empty = ids(&app);
+        assert!(empty.contains(&u32::from(IDM_NEW_FOLDER)) && !empty.contains(&u32::from(IDM_RENAME)));
+        app.panels[0].location = PanelLocation::Drives;
+        app.panels[0].entries = read_drive_entries();
+        let drives = ids(&app);
+        assert!(drives.contains(&u32::from(IDM_PROPERTIES)) && drives.len() < 15, "{drives:?}");
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
         }
     }
 
