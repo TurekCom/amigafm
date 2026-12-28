@@ -8780,6 +8780,16 @@ impl AppState {
             self.notify("brak archiwów do wypakowania");
             return;
         }
+        let mut destinations = vec![destination];
+        if self.unpacks_beside_found_archives(panel_index, mode) {
+            destinations = jobs.iter().filter_map(|job| job.archive_path.parent()).map(Path::to_path_buf).collect();
+            destinations.sort();
+            destinations.dedup();
+        }
+        let destination_label = match destinations.as_slice() {
+            [single] => single.display().to_string(),
+            _ => "obok każdego archiwum".to_string(),
+        };
         let mut counts = ItemCounts::default();
         let mut job_summaries = Vec::new();
         for job in &jobs {
@@ -8800,7 +8810,7 @@ impl AppState {
         }
         let lines = vec![
             format!("Archiwa: {}", pluralized_elements(jobs.len())),
-            format!("Cel: {}", destination.display()),
+            format!("Cel: {destination_label}"),
             format!("Obiekty: {}", counts_description(counts)),
             format!("Rozmiar: {}", format_bytes(counts.bytes)),
         ];
@@ -8810,7 +8820,7 @@ impl AppState {
             }).cloned().collect();
             show_transfer_prompt(
                 self.hwnd,
-                &format!("Wypakuj {} do {}", confirmation_items(&sources), destination.display()),
+                &format!("Wypakuj {} do {destination_label}", confirmation_items(&sources)),
                 lines,
                 Some(&self.nvda),
             )
@@ -8821,12 +8831,11 @@ impl AppState {
             self.notify("anulowano");
             return;
         }
-        let displayed_destination = destination.clone();
         let initial_lines = build_progress_lines(
             "wypakowywanie",
             "Przygotowanie operacji.",
             None,
-            Some(&destination),
+            destinations.first().map(PathBuf::as_path),
             ItemCounts::default(),
             counts,
             Duration::default(),
@@ -8908,7 +8917,7 @@ impl AppState {
         let tally = tally_receiver.try_recv().unwrap_or_default();
         if tally.saved > 0 {
             for index in 0..self.panels.len() {
-                if self.panels[index].current_dir() == Some(displayed_destination.as_path()) {
+                if self.panels[index].current_dir().is_some_and(|folder| destinations.iter().any(|path| path == folder)) {
                     let _ = self.refresh_panel_after_mutation(index, None);
                 }
             }
@@ -8949,6 +8958,11 @@ impl AppState {
         }
     }
 
+    // Search results come from many folders, so the panel has no common one.
+    fn unpacks_beside_found_archives(&self, panel_index: usize, mode: ExtractMode) -> bool {
+        self.panels[panel_index].is_search_active() && !matches!(mode, ExtractMode::OtherPanel)
+    }
+
     fn has_archive_to_extract(&self, panel_index: usize) -> bool {
         match &self.panels[panel_index].location {
             PanelLocation::Archive(_) => self.has_targets(panel_index),
@@ -8985,10 +8999,15 @@ impl AppState {
                     if !is_archive_file_path(&target) {
                         continue;
                     }
-                    let destination = if matches!(mode, ExtractMode::NamedFolder) {
-                        base_destination.join(archive_output_folder_name(&target))
+                    let base = if self.unpacks_beside_found_archives(panel_index, mode) {
+                        target.parent().unwrap_or(base_destination)
                     } else {
-                        base_destination.to_path_buf()
+                        base_destination
+                    };
+                    let destination = if matches!(mode, ExtractMode::NamedFolder) {
+                        base.join(archive_output_folder_name(&target))
+                    } else {
+                        base.to_path_buf()
                     };
                     jobs.push(ArchiveExtractJob {
                         archive_path: target,

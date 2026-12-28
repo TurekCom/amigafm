@@ -2314,6 +2314,35 @@ mod tests {
     }
 
     #[test]
+    fn archives_found_by_a_search_are_unpacked_next_to_themselves() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        let root = PathBuf::from(r"C:\Próba");
+        let paths = [root.join(r"Jeden\A.zip"), root.join(r"Dwa\B.zip")];
+        app.panels[0].begin_search(wide_search::SearchDefinition {
+            pattern: "*.zip".into(), roots: vec![root.clone()], recursive: true,
+        }, search_pattern::Pattern::filename("*.zip").unwrap());
+        app.panels[0].entries = paths.iter().map(|path| {
+            let mut entry = PanelEntry::loading();
+            entry.path = Some(path.clone());
+            entry.kind = EntryKind::File;
+            entry
+        }).collect();
+        app.panels[0].marked.extend(paths);
+        let destinations = |app: &AppState, mode, base: &Path| app.archive_extract_jobs(0, mode, base).unwrap()
+            .into_iter().map(|job| job.destination).collect::<Vec<_>>();
+        assert_eq!(destinations(&app, ExtractMode::Here, &root), [root.join("Dwa"), root.join("Jeden")]);
+        assert_eq!(destinations(&app, ExtractMode::NamedFolder, &root), [root.join(r"Dwa\B"), root.join(r"Jeden\A")]);
+        let other = Path::new(r"D:\Cel");
+        assert_eq!(destinations(&app, ExtractMode::OtherPanel, other), [other, other]);
+        app.panels[0].search_state = None;
+        assert_eq!(destinations(&app, ExtractMode::Here, &root), [root.as_path(), root.as_path()]);
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
     fn ctrl_enter_uses_the_result_folder_only_in_search_results() {
         let mut app = AppState::with_settings(AppSettings::default()).unwrap();
         let action = PanelAction::ShowResultFolder;
