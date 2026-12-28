@@ -472,6 +472,85 @@ fn download_name(url: &Url, disposition: &str) -> String {
     safe_name(&name.unwrap_or_else(|| percent_decode_lossy(fallback)))
 }
 
+#[derive(Default)]
+struct Batch {
+    saved: Vec<PathBuf>,
+    failed: Vec<(String, String)>,
+    untried: usize,
+    canceled: bool,
+}
+
+impl Batch {
+    fn total(&self) -> usize {
+        self.saved.len() + self.failed.len() + self.untried
+    }
+
+    // The first line is spoken, the rest gives the reasons.
+    fn report(&self, sent_later: bool) -> Vec<String> {
+        let (saved, total) = (self.saved.len(), self.total());
+        if self.canceled {
+            return vec![match (saved, sent_later) {
+                (0, _) => "Anulowano pobieranie.".into(),
+                (_, true) => "Anulowano pobieranie. Do folderu docelowego nic nie wysłano.".into(),
+                _ => format!("Anulowano pobieranie. Wcześniej zapisano {saved} z {total}."),
+            }];
+        }
+        if self.failed.is_empty() {
+            return vec![format!("Pobieranie ukończone. Liczba plików: {total}.")];
+        }
+        if let ([(name, reason)], 1) = (self.failed.as_slice(), total) {
+            return vec![format!("Błąd pobierania: {name}: {reason}")];
+        }
+        let names = self.failed.iter().take(5).map(|(name, _)| name.as_str()).collect::<Vec<_>>().join("; ");
+        let more = self.failed.len().saturating_sub(5);
+        let mut summary = format!("Pobrano {saved} z {total}. Nie udało się: {names}");
+        if more > 0 {
+            summary.push_str(&format!("; i jeszcze {more}"));
+        }
+        summary.push('.');
+        if self.untried > 0 {
+            summary.push_str(&format!(" Przerwano z braku miejsca na dysku. Nie próbowano pobrać: {}.", self.untried));
+        }
+        let mut lines = vec![summary];
+        lines.extend(self.failed.iter().map(|(name, reason)| format!("{name}: {reason}")));
+        lines
+    }
+}
+
+fn save_all(
+    files: Vec<Download>,
+    folder: &Path,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(usize, &str, String, Option<u8>),
+) -> Batch {
+    let mut batch = Batch { untried: files.len(), ..Batch::default() };
+    for (i, file) in files.into_iter().enumerate() {
+        if cancel.load(Ordering::Acquire) {
+            batch.canceled = true;
+            break;
+        }
+        let title = file.title().to_string();
+        progress(i, &title, "Łączenie z serwerem".into(), None);
+        match file.save(folder, cancel, |status, percent| progress(i, &title, status, percent)) {
+            Ok(path) => batch.saved.push(path),
+            Err(_) if cancel.load(Ordering::Acquire) => {
+                batch.canceled = true;
+                break;
+            }
+            Err(e) => {
+                let full = matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded);
+                batch.failed.push((title, e.to_string()));
+                if full {
+                    batch.untried -= 1;
+                    break;
+                }
+            }
+        }
+        batch.untried -= 1;
+    }
+    batch
+}
+
 fn publish(path: &Path, folder: &Path, name: &str) -> io::Result<PathBuf> {
     file_apps::validate_filename(name).map_err(io::Error::other)?;
     let source = Path::new(name);
@@ -921,6 +1000,7 @@ impl AppState {
             None => self.panels[panel].current_dir_owned().unwrap(),
         };
         let total = files.len();
+        let sent_later = tmp.is_some();
         let (published, paths) = mpsc::channel();
         let outcome = run_progress_dialog(
             self.hwnd,
@@ -929,54 +1009,32 @@ impl AppState {
             Some(&self.nvda),
             ProgressDialogOptions::preparation(),
             move |hwnd, sender, flag, _| {
-                let result =
-                    files
-                        .into_iter()
-                        .enumerate()
-                        .try_for_each(|(i, file)| -> io::Result<()> {
-                            canceled(&flag)?;
-                            let heading = format!("Pobieranie, plik {} z {total}", i + 1);
-                            let title = file.title().to_string();
-                            let update = |status: String, p: Option<u8>| {
-                                let percent = p.map(|p| ((i * 100 + usize::from(p)) / total) as u8);
-                                let _ = sender.send(ProgressEvent::Measured(
-                                    vec![heading.clone(), title.clone(), status],
-                                    percent,
-                                ));
-                                PostMessageW(hwnd, WM_PROGRESS_EVENT, 0, 0);
-                            };
-                            update("Łączenie z serwerem".into(), None);
-                            let path = file
-                                .save(&folder, &flag, update)
-                                .map_err(|e| io::Error::new(e.kind(), format!("{title}: {e}")))?;
-                            let _ = published.send(path);
-                            Ok(())
-                        });
-                let (outcome, speech) = match result {
-                    Ok(()) => (
-                        WorkerOutcome::Success,
-                        format!("Pobieranie ukończone. Liczba plików: {total}."),
-                    ),
-                    Err(_) if flag.load(Ordering::Acquire) => {
-                        (WorkerOutcome::Canceled, "Anulowano pobieranie.".into())
-                    }
-                    Err(e) => (
-                        WorkerOutcome::Error(e.to_string()),
-                        format!("Błąd pobierania: {e}"),
-                    ),
-                };
-                let _ = sender.send(ProgressEvent::Finished {
-                    lines: vec![speech.clone()],
-                    speech,
-                    outcome,
+                let batch = save_all(files, &folder, &flag, |i, title, status, p| {
+                    let percent = p.map(|p| ((i * 100 + usize::from(p)) / total) as u8);
+                    let _ = sender.send(ProgressEvent::Measured(
+                        vec![format!("Pobieranie, plik {} z {total}", i + 1), title.into(), status],
+                        percent,
+                    ));
+                    PostMessageW(hwnd, WM_PROGRESS_EVENT, 0, 0);
                 });
+                let lines = batch.report(sent_later);
+                let speech = lines[0].clone();
+                let outcome = if batch.canceled {
+                    WorkerOutcome::Canceled
+                } else if batch.failed.is_empty() {
+                    WorkerOutcome::Success
+                } else {
+                    WorkerOutcome::Error(speech.clone())
+                };
+                let _ = published.send(batch.saved);
+                let _ = sender.send(ProgressEvent::Finished { lines, speech, outcome });
                 PostMessageW(hwnd, WM_PROGRESS_EVENT, 0, 0);
             },
         )?;
-        let paths = paths.try_iter().collect::<Vec<_>>();
+        let paths = paths.try_iter().flatten().collect::<Vec<_>>();
         if !paths.is_empty() {
             if tmp.is_some() {
-                if outcome != WorkerOutcome::Success {
+                if outcome == WorkerOutcome::Canceled {
                     return Ok(());
                 }
                 self.transfer_targets(
@@ -989,9 +1047,6 @@ impl AppState {
                 );
             } else {
                 self.refresh_panel_after_mutation(panel, paths.first().cloned())?;
-                if matches!(outcome, WorkerOutcome::Success) {
-                    self.focus_panel(panel, false);
-                }
             }
         }
         Ok(())
@@ -1113,6 +1168,61 @@ mod tests {
             "https://example.org/a"
         );
         assert_eq!(list.back().location(), &PanelLocation::Drives);
+    }
+
+    fn serve(answers: Vec<String>) -> (Url, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = thread::spawn(move || {
+            for answer in answers {
+                let (mut socket, _) = listener.accept().unwrap();
+                BufReader::new(&socket).lines().map(Result::unwrap).take_while(|s| !s.is_empty()).for_each(drop);
+                write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\n{answer}").unwrap();
+            }
+        });
+        (base, server)
+    }
+
+    #[test]
+    fn a_failed_item_does_not_stop_the_rest_and_is_named() {
+        let (base, server) = serve(vec![
+            "Content-Length: 3\r\n\r\nabc".into(),
+            // Shorter than announced, like a broken transfer.
+            "Content-Length: 9\r\n\r\nabc".into(),
+            "Content-Length: 3\r\n\r\nabc".into(),
+        ]);
+        let files = || ["a.txt", "b.txt", "c.txt"].map(|name| {
+            Download::File(request(base.join(name).unwrap(), None, false).unwrap(), name.into())
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let mut seen = Vec::new();
+        let batch = save_all(files().into(), tmp.path(), &AtomicBool::new(false), |i, _, _, _| seen.push(i));
+        server.join().unwrap();
+        seen.dedup();
+        assert_eq!(seen, [0, 1, 2]);
+        assert_eq!(batch.saved, [tmp.path().join("a.txt"), tmp.path().join("c.txt")]);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+        let lines = batch.report(false);
+        assert_eq!(lines[0], "Pobrano 2 z 3. Nie udało się: b.txt.");
+        assert!(lines[1].starts_with("b.txt: "));
+        assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn download_reports_never_hide_failures_or_cancellation() {
+        let batch = |saved: usize, failed: usize, untried, canceled| Batch {
+            saved: vec![PathBuf::from("x"); saved],
+            failed: (1..=failed).map(|i| (format!("N{i}"), "powód".into())).collect(),
+            untried,
+            canceled,
+        };
+        assert_eq!(batch(2, 0, 0, false).report(false), ["Pobieranie ukończone. Liczba plików: 2."]);
+        assert_eq!(batch(0, 1, 0, false).report(false), ["Błąd pobierania: N1: powód"]);
+        assert_eq!(batch(1, 6, 0, false).report(false)[0],
+            "Pobrano 1 z 7. Nie udało się: N1; N2; N3; N4; N5; i jeszcze 1.");
+        assert!(batch(1, 1, 3, false).report(false)[0].ends_with("Nie próbowano pobrać: 3."));
+        assert_eq!(batch(2, 0, 3, true).report(false), ["Anulowano pobieranie. Wcześniej zapisano 2 z 5."]);
+        assert!(batch(2, 0, 3, true).report(true)[0].ends_with("nic nie wysłano."));
     }
 
     #[test]
