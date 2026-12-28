@@ -3428,6 +3428,8 @@ struct ProgressReporter {
     problems: Vec<String>,
     conflict_answers: transfer_merge::SharedAnswers,
     preset_conflict: Option<(PathBuf, ConflictChoice)>,
+    /// Another source that this operation has already saved under the name asked about.
+    saved_from: Option<PathBuf>,
     undo_unavailable: bool,
     replacement_requires_bin: bool,
     connections: remote_connections::RemoteConnections,
@@ -16221,6 +16223,7 @@ impl ProgressReporter {
             problems: Vec::new(),
             conflict_answers: transfer_merge::SharedAnswers::default(),
             preset_conflict: None,
+            saved_from: None,
             undo_unavailable: false,
             replacement_requires_bin: false,
             connections: remote_connections::RemoteConnections::default(),
@@ -16313,15 +16316,21 @@ impl ProgressReporter {
     }
 
     fn request_conflict(
-        &mut self, destination: &Path, can_keep_both: bool, backup: ConflictBackup, details: Vec<String>,
+        &mut self, destination: &Path, can_keep_both: bool, backup: ConflictBackup, mut details: Vec<String>,
     ) -> io::Result<ConflictChoice> {
+        if let Some(source) = &self.saved_from {
+            details.insert(0, format!("Ta operacja zapisała tu już pozycję o tej nazwie: {}", source.display()));
+        }
+        self.conflict_answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).saved_here = self.saved_from.is_some();
         let version = transfer_io::LocalPathState::read(destination).ok();
         let choice = match self.preset_conflict.take_if(|(path, _)| path == destination) {
             Some((_, choice)) => choice,
             None => self.wait_for_conflict_choice(destination, can_keep_both, backup, details)?,
         };
-        self.conflict_answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last =
-            Some(transfer_merge::Answer { destination: destination.to_path_buf(), version, policy: ConflictPolicy { choice, backup } });
+        let mut answers = self.conflict_answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        answers.saved_here = false;
+        answers.last = Some(transfer_merge::Answer { destination: destination.to_path_buf(), version, policy: ConflictPolicy { choice, backup } });
+        drop(answers);
         Ok(choice)
     }
 

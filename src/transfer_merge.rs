@@ -11,6 +11,10 @@ pub(super) type SharedAnswers = Arc<Mutex<ConflictAnswers>>;
 pub(super) struct ConflictAnswers {
     // Answers "for all": one for ordinary conflicts and one for joining folders.
     policies: [Option<ConflictPolicy>; 2],
+    /// The question is about an item saved by this operation. "Replace all" given for
+    /// earlier items does not cover it, until it is chosen for such an item.
+    pub(super) saved_here: bool,
+    replace_saved_here: bool,
     pub(super) last: Option<Answer>,
 }
 
@@ -24,10 +28,12 @@ pub(super) struct Answer {
 impl ConflictAnswers {
     pub(super) fn for_all(&self, can_keep_both: bool, backup: ConflictBackup) -> Option<ConflictChoice> {
         self.policies[usize::from(backup == ConflictBackup::Merge)]
+            .filter(|policy| policy.choice != ConflictChoice::Replace || !self.saved_here || self.replace_saved_here)
             .and_then(|policy| policy.for_conflict(can_keep_both, backup))
     }
 
     pub(super) fn remember_for_all(&mut self, policy: ConflictPolicy) {
+        self.replace_saved_here |= self.saved_here && policy.choice == ConflictChoice::Replace;
         self.policies[usize::from(policy.backup == ConflictBackup::Merge)] = Some(policy);
     }
 
@@ -53,8 +59,16 @@ pub(super) struct MergeState {
     pub(super) units: usize,
     pub(super) emptied: Vec<(PathBuf, PathBuf)>,
     pub(super) problems: HashMap<PathBuf, String>,
-    /// Sources by the target name they were saved under, without the case of letters.
-    saved: HashMap<String, PathBuf>,
+    /// Saved items by their target name without the case of letters.
+    saved: HashMap<String, Saved>,
+}
+
+#[derive(Clone)]
+struct Saved {
+    source: PathBuf,
+    destination: PathBuf,
+    /// The name was taken, so the item got a number.
+    renamed: bool,
 }
 
 impl MergeState {
@@ -93,11 +107,21 @@ impl MergeState {
     /// Names that differ only in case are one name on most disks. True when another source
     /// of this operation has already taken it.
     fn is_saved_by_another(&self, source: &Path, destination: &Path) -> bool {
-        self.saved.get(&Self::saved_name(destination)).is_some_and(|saved| saved != source)
+        self.saved.get(&Self::saved_name(destination))
+            .is_some_and(|saved| saved.source != source && saved.destination != destination)
     }
 
-    fn remember_saved(&mut self, source: &Path, destination: &Path) {
-        self.saved.entry(Self::saved_name(destination)).or_insert_with(|| source.to_path_buf());
+    /// The other source that this operation has saved under exactly this name.
+    fn saved_from(&self, source: &Path, destination: &Path) -> Option<PathBuf> {
+        self.saved.get(&Self::saved_name(destination))
+            .filter(|saved| saved.source != source && saved.destination == destination && !saved.renamed)
+            .map(|saved| saved.source.clone())
+    }
+
+    fn remember_saved(&mut self, source: &Path, destination: &Path, renamed: bool) {
+        self.saved.entry(Self::saved_name(destination)).or_insert_with(|| Saved {
+            source: source.to_path_buf(), destination: destination.to_path_buf(), renamed,
+        });
     }
 }
 
@@ -385,7 +409,10 @@ impl Job<'_> {
         if !approved {
             let can_keep_both = matches!(self.destination, Place::Local);
             progress.local_transfer_source = local.then(|| source.to_path_buf());
-            match progress.ask_merge(destination, can_keep_both, local && self.move_mode)? {
+            progress.saved_from = locked(self.state).saved_from(source, destination);
+            let choice = progress.ask_merge(destination, can_keep_both, local && self.move_mode);
+            progress.saved_from = None;
+            match choice? {
                 ConflictChoice::Merge => { locked(self.state).approved.insert(source.to_path_buf()); }
                 ConflictChoice::KeepBoth if can_keep_both => {
                     progress.preset_conflict = Some((destination.to_path_buf(), ConflictChoice::KeepBoth));
@@ -424,10 +451,13 @@ impl Job<'_> {
             let choice = if matches!(self.destination, Place::Local) { ConflictChoice::KeepBoth } else { ConflictChoice::Skip };
             progress.preset_conflict = Some((destination.to_path_buf(), choice));
         }
+        progress.saved_from = locked(self.state).saved_from(source, destination);
+        let numbered = progress.numbered_copies.len();
         let result = item(source, destination, counts, progress);
         progress.preset_conflict = None;
+        progress.saved_from = None;
         if matches!(result, Ok(OperationResult::Done)) {
-            locked(self.state).remember_saved(source, destination);
+            locked(self.state).remember_saved(source, destination, progress.numbered_copies.len() > numbered);
             progress.connections.listings.forget_target(destination);
         }
         result
@@ -444,7 +474,7 @@ impl Job<'_> {
         let result = self.join_entries(source, destination, progress, item);
         progress.connections.listings = outer;
         if result.is_ok() {
-            locked(self.state).remember_saved(source, destination);
+            locked(self.state).remember_saved(source, destination, false);
         }
         result
     }
@@ -726,6 +756,71 @@ pub(super) mod tests {
             assert!(matches!(result.unwrap(), Outcome::Single(OperationResult::Done)));
         }
         assert_eq!((folders.text("README"), folders.text("readme (2)")), ("1".into(), "2".into()));
+    }
+
+    #[test]
+    fn the_same_name_from_another_folder_is_asked_about() {
+        for answer in [ConflictChoice::Skip, ConflictChoice::KeepBoth] {
+            let folders = Folders::new("merge-same-name");
+            let state = Mutex::default();
+            let job = Job { source: Place::Local, destination: Place::Local, move_mode: false, state: &state };
+            let (mut progress, events) = reporter(&[answer]);
+            let mut results = Vec::new();
+            for folder in ["1", "2"] {
+                let source = folders.from.join(folder).join("Rok.txt");
+                folders.write(source.parent().unwrap(), "Rok.txt", folder);
+                let counts = summarize_path(&source).unwrap();
+                let result = job.run(&source, &folders.to.join("Rok.txt"), counts, &mut progress,
+                    &mut |source, destination, counts, progress| unsafe { move_item(source, destination, counts, progress, None) });
+                results.push(matches!(result.unwrap(), Outcome::Single(OperationResult::Done)));
+            }
+            assert_eq!(results, [true, answer != ConflictChoice::Skip]);
+            assert_eq!(folders.text("Rok.txt"), "1");
+            assert_eq!(folders.to.join("Rok (2).txt").exists(), answer == ConflictChoice::KeepBoth);
+            let asked: Vec<_> = events.try_iter().filter_map(|event| match event {
+                ProgressEvent::Conflict { details, .. } => Some(details.join(" ")),
+                _ => None,
+            }).collect();
+            assert_eq!(asked.len(), 1);
+            assert!(asked[0].contains(&folders.from.join("1").join("Rok.txt").display().to_string()), "{asked:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_of_the_same_name_from_another_folder_can_be_joined() {
+        let folders = Folders::new("merge-same-folder");
+        let state = Mutex::default();
+        let job = Job { source: Place::Local, destination: Place::Local, move_mode: false, state: &state };
+        let (mut progress, events) = reporter(&[ConflictChoice::Merge, ConflictChoice::Skip]);
+        for folder in ["1", "2"] {
+            let source = folders.from.join(folder).join("Rok");
+            folders.write(&source, "wspólny", folder);
+            folders.write(&source, folder, folder);
+            let counts = summarize_path(&source).unwrap();
+            job.run(&source, &folders.to.join("Rok"), counts, &mut progress,
+                &mut |source, destination, counts, progress| unsafe {
+                    copy_item(source, destination, destination.parent().unwrap(), counts, progress).map(|(result, _)| result)
+                }).unwrap();
+        }
+        assert_eq!(events.try_iter().filter(|event| matches!(event, ProgressEvent::Conflict { .. })).count(), 2);
+        assert_eq!(["Rok\\1", "Rok\\2", "Rok\\wspólny"].map(|name| folders.text(name)), ["1", "2", "1"]);
+        assert!(!folders.to.join("Rok (2)").exists());
+    }
+
+    #[test]
+    fn replacing_all_does_not_cover_items_saved_by_the_same_operation() {
+        let policy = |choice| ConflictPolicy { choice, backup: ConflictBackup::Permanent };
+        let mut answers = ConflictAnswers::default();
+        answers.remember_for_all(policy(ConflictChoice::Replace));
+        assert!(answers.for_all(true, ConflictBackup::Permanent) == Some(ConflictChoice::Replace));
+        answers.saved_here = true;
+        assert!(answers.for_all(true, ConflictBackup::Permanent).is_none());
+        for choice in [ConflictChoice::Skip, ConflictChoice::KeepBoth] {
+            answers.remember_for_all(policy(choice));
+            assert!(answers.for_all(true, ConflictBackup::Permanent) == Some(choice));
+        }
+        answers.remember_for_all(policy(ConflictChoice::Replace));
+        assert!(answers.for_all(true, ConflictBackup::Permanent) == Some(ConflictChoice::Replace), "chosen for such an item");
     }
 
     #[test]
