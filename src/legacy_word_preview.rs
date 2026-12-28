@@ -80,7 +80,7 @@ impl Engine {
         if size > OUTPUT_LIMIT {
             return Err(io::Error::other("Plik przekracza limit podglądu dokumentu."));
         }
-        document_preview::from_docx(file, title)
+        document_preview::from_docx(file, title, canceled)
     }
 }
 

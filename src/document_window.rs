@@ -344,6 +344,46 @@ fn pdf_output_help() -> &'static str {
     }
 }
 
+// Escape during recognition shows the pages that are ready.
+unsafe fn read_pdf_text(
+    window: HWND, title: String, file: Arc<WorkingFile>, nvda: &NvdaController,
+) -> io::Result<Option<io::Result<Document>>> {
+    let result = Arc::new(Mutex::new(None));
+    let finished = result.clone();
+    run_progress_dialog(window, "Odczyt tekstu PDF", vec![title.clone()], Some(nvda), ProgressDialogOptions::preparation(),
+        move |hwnd, sender, canceled, _| {
+            let reading = pdf_import::Reading { canceled: &canceled, keep_pages: true, limit: None };
+            let mut shown = 0;
+            let document = pdf_import::extract(&file.path, &reading, |done, total| {
+                if done > shown {
+                    shown = done;
+                    let _ = sender.send(ProgressEvent::Measured(
+                        vec![format!("Odczytane strony: {done} z {total}"), title.clone(),
+                            "Anuluj przerywa odczyt i pokazuje gotowe strony.".into()],
+                        Some((done * 100 / total) as u8),
+                    ));
+                    PostMessageW(hwnd, WM_PROGRESS_EVENT, 0, 0);
+                }
+            }).and_then(|text| {
+                let html = pdf_import::into_html(&title, &text);
+                let mut document = document_preview::from_pdf_text(&title, html, text.total)?;
+                document.has_pdf_outline = text.has_outline();
+                document.has_pdf_page_links = text.has_page_links;
+                Ok(document)
+            });
+            let (outcome, speech) = match &document {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => (WorkerOutcome::Canceled, "Anulowano odczyt."),
+                _ => (WorkerOutcome::Success, ""),
+            };
+            if outcome == WorkerOutcome::Success {
+                *finished.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(document);
+            }
+            let _ = sender.send(ProgressEvent::Finished { lines: vec![speech.into()], speech: speech.into(), outcome });
+            PostMessageW(hwnd, WM_PROGRESS_EVENT, 0, 0);
+        })?;
+    Ok(result.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take())
+}
+
 unsafe fn read_pdf_view(
     window: HWND, title: &str, file: Arc<WorkingFile>, nvda: &NvdaController,
     bindings: &Bindings, convert: Option<&mut dyn FnMut(HWND)>,
@@ -351,14 +391,7 @@ unsafe fn read_pdf_view(
     let previous_focus = GetFocus();
     let preview_title = format!("Tekst PDF — {title}");
     let html_title = title.to_owned();
-    let result = run_read_only_worker(window, "Odczyt tekstu PDF", vec![html_title.clone()], nvda, move |canceled| {
-        let text = pdf_import::extract(&file.path, canceled)?;
-        let html = pdf_import::into_html(&html_title, &text);
-        let mut document = document_preview::from_rendered_html(&html_title, &html)?;
-        document.has_pdf_outline = text.has_outline();
-        document.has_pdf_page_links = text.has_page_links;
-        Ok::<_, io::Error>(document)
-    });
+    let result = read_pdf_text(window, html_title, file, nvda);
     if !previous_focus.is_null() && IsWindow(previous_focus) != 0 {
         SetFocus(previous_focus);
     }
@@ -453,7 +486,7 @@ unsafe fn configure(
     let mut token = 0;
     let initial_navigation = Rc::new(Cell::new(None));
     let starting = Rc::clone(&initial_navigation);
-    let pdf = document.pdf.as_ref().map(|pdf| pdf.url.clone());
+    let file = document.file_url().cloned();
     web.add_NavigationStarting(
         &NavigationStartingEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
@@ -466,8 +499,8 @@ unsafe fn configure(
                 args.IsUserInitiated(&mut user)?;
                 args.IsRedirected(&mut redirect)?;
                 // NavigateToString uses an internal data URL before exposing about:blank.
-                let expected = if let Some(pdf) = &pdf {
-                    uri.split('#').next() == Some(pdf.as_str())
+                let expected = if let Some(file) = &file {
+                    uri.split('#').next() == Some(file.as_str())
                 } else {
                     uri == "about:blank" || uri.starts_with("data:text/html;")
                 };
@@ -477,7 +510,7 @@ unsafe fn configure(
                     starting.set(Some(id));
                     return Ok(());
                 }
-                if uri.starts_with("about:blank#") || (pdf.is_some() && user.as_bool() && expected)
+                if uri.starts_with("about:blank#") || (file.is_some() && user.as_bool() && expected)
                 {
                     return Ok(());
                 }
@@ -570,8 +603,8 @@ unsafe fn configure(
         })),
         &mut token,
     )?;
-    if let Some(pdf) = &document.pdf {
-        web.Navigate(PCWSTR(wide(pdf.url.as_str()).as_ptr()))
+    if let Some(url) = document.file_url() {
+        web.Navigate(PCWSTR(wide(url.as_str()).as_ptr()))
     } else {
         web.NavigateToString(PCWSTR(wide(&document.html).as_ptr()))
     }

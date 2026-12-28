@@ -1,8 +1,8 @@
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
@@ -14,24 +14,32 @@ use super::{AtomicBool, CREATE_NO_WINDOW_FLAG, Ordering, Path, PathBuf, document
 
 const WORKER: &str = "--amigafm-read-pdf";
 const INPUT_LIMIT: u64 = 64 * 1024 * 1024;
-const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+const OUTPUT_LIMIT: usize = 48 * 1024 * 1024;
+// Every page comes once or twice before the whole result.
+const STREAM_LIMIT: u64 = 3 * OUTPUT_LIMIT as u64;
 const WORKER_MEMORY: usize = 512 * 1024 * 1024;
+// Counted from the last finished page.
 const TIMEOUT: Duration = Duration::from_secs(90);
 const SLOW_READ: Duration = Duration::from_secs(1);
 const KEEP_TEXT: Duration = Duration::from_secs(3 * 60);
 const NO_TEXT: &str = "OCR nie rozpoznał tekstu w tym pliku PDF.";
+const NO_PAGE_TEXT: &str = "Brak tekstu na tej stronie.";
+const UNREAD: &str = "Tej strony nie udało się odczytać.";
 const RECOGNIZED: &str = "Tekst rozpoznany automatycznie.";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct PageText {
     pub(super) text: String,
     pub(super) recognized: bool,
+    pub(super) unread: bool,
     pub(super) links: Vec<pdf_links::Link>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct PdfText {
     pages: Vec<PageText>,
+    // Of the document, also when only some of them were read.
+    pub(super) total: usize,
     notice: Option<String>,
     markup: Option<String>,
     bookmarks: Vec<pdf_outline::Bookmark>,
@@ -39,7 +47,26 @@ pub(super) struct PdfText {
     pub(super) has_page_links: bool,
 }
 
+// The worker writes one message in a line.
+#[derive(Deserialize)]
+enum Message {
+    Page { index: usize, total: usize, page: PageText },
+    Done(Result<PdfText, String>),
+}
+
+pub(super) struct Reading<'a> {
+    pub(super) canceled: &'a AtomicBool,
+    // Cancellation gives the pages read so far instead of an error.
+    pub(super) keep_pages: bool,
+    pub(super) limit: Option<Duration>,
+}
+
 impl PdfText {
+    // Set when some of the text is missing.
+    pub(super) fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
     pub(super) fn text_pages(&self) -> impl Iterator<Item = &str> {
         self.pages.iter().map(|page| page.text.as_str())
     }
@@ -77,14 +104,24 @@ pub(super) fn worker_entry() -> Option<i32> {
         Some(path) if args.next().is_none() => read_pages(Path::new(&path)),
         _ => Err("Brak pliku PDF do odczytu.".into()),
     };
-    let reply = serde_json::to_vec(&result).unwrap_or_default();
-    let reply = if reply.len() > OUTPUT_LIMIT {
-        serde_json::to_vec(&Err::<PdfText, _>("Tekst z PDF przekracza rozmiar obsługiwany przez konwersję."))
-            .unwrap_or_default()
-    } else {
-        reply
-    };
-    Some(i32::from(io::stdout().write_all(&reply).is_err()))
+    let mut reply = serde_json::json!({ "Done": result }).to_string();
+    if reply.len() > OUTPUT_LIMIT {
+        let error = "Tekst z PDF przekracza rozmiar obsługiwany przez program.";
+        reply = serde_json::json!({ "Done": { "Err": error } }).to_string();
+    }
+    Some(i32::from(send(&reply).is_err()))
+}
+
+fn send(message: &str) -> io::Result<()> {
+    let mut output = io::stdout().lock();
+    output.write_all(message.as_bytes())?;
+    output.write_all(b"\n")?;
+    output.flush()
+}
+
+fn send_page(index: usize, total: usize, page: &PageText) {
+    // Without a reader the job ends this process, so the result does not matter.
+    let _ = send(&serde_json::json!({ "Page": { "index": index, "total": total, "page": page } }).to_string());
 }
 
 fn read_pages(path: &Path) -> Result<PdfText, String> {
@@ -103,9 +140,9 @@ fn read_pages(path: &Path) -> Result<PdfText, String> {
     if document.is_encrypted() {
         document.decrypt("").map_err(pdf_error)?;
     }
-    let mut pages = pdf_text_layout::read_pages(&document);
+    let mut pages = pdf_text_layout::read_pages(&document, send_page);
     let mut notice = if pages.iter().any(|page| page.text.trim().is_empty()) {
-        pdf_ocr::fill_unreadable_pages(&bytes, &mut pages).err()
+        pdf_ocr::fill_unreadable_pages(&bytes, &mut pages, send_page).err()
     } else {
         None
     };
@@ -123,14 +160,19 @@ fn read_pages(path: &Path) -> Result<PdfText, String> {
         }
         (Some(tagged.markup), tagged.anchors, tagged.has_page_links)
     } else {
-        let page_count = pages.len();
-        for page in &mut pages {
-            page.links.retain(|link| !matches!(link.target, LinkTarget::Page(number) if number as usize > page_count));
-        }
-        let internal = pages.iter().flat_map(|page| &page.links).any(|link| matches!(link.target, LinkTarget::Page(_)));
+        let internal = keep_reachable_links(&mut pages);
         (None, HashSet::new(), internal)
     };
-    Ok(PdfText { pages, notice, markup, bookmarks: order.bookmarks, tagged_anchors, has_page_links })
+    Ok(PdfText { total: pages.len(), pages, notice, markup, bookmarks: order.bookmarks, tagged_anchors, has_page_links })
+}
+
+// Tells whether any link to another page is left.
+fn keep_reachable_links(pages: &mut [PageText]) -> bool {
+    let page_count = pages.len();
+    for page in &mut *pages {
+        page.links.retain(|link| !matches!(link.target, LinkTarget::Page(number) if number as usize > page_count));
+    }
+    pages.iter().flat_map(|page| &page.links).any(|link| matches!(link.target, LinkTarget::Page(_)))
 }
 
 struct Recent {
@@ -163,8 +205,11 @@ fn remember(path: &Path, state: LocalPathState, text: &Arc<PdfText>, time: Durat
     }
 }
 
-pub(super) fn extract(path: &Path, canceled: &AtomicBool) -> io::Result<Arc<PdfText>> {
-    if canceled.load(Ordering::Acquire) {
+// `progress` gets the number of pages read so far and the number of all pages.
+pub(super) fn extract(
+    path: &Path, reading: &Reading<'_>, progress: impl FnMut(usize, usize),
+) -> io::Result<Arc<PdfText>> {
+    if reading.canceled.load(Ordering::Acquire) {
         return Err(io::ErrorKind::Interrupted.into());
     }
     let before = LocalPathState::read(path).ok().filter(LocalPathState::supports_undo);
@@ -172,7 +217,7 @@ pub(super) fn extract(path: &Path, canceled: &AtomicBool) -> io::Result<Arc<PdfT
         return Ok(text);
     }
     let start = Instant::now();
-    let text = Arc::new(extract_in_worker(path, canceled)?);
+    let text = Arc::new(extract_in_worker(path, reading, progress)?);
     if let Some(state) = before
         && text.notice.is_none()
         && start.elapsed() >= SLOW_READ
@@ -183,7 +228,9 @@ pub(super) fn extract(path: &Path, canceled: &AtomicBool) -> io::Result<Arc<PdfT
     Ok(text)
 }
 
-fn extract_in_worker(path: &Path, canceled: &AtomicBool) -> io::Result<PdfText> {
+fn extract_in_worker(
+    path: &Path, reading: &Reading<'_>, progress: impl FnMut(usize, usize),
+) -> io::Result<PdfText> {
     let job = worker_process::limit_job(WORKER_MEMORY)?;
     let mut child = Command::new(std::env::current_exe()?)
         .arg(WORKER).arg(path)
@@ -202,38 +249,95 @@ fn extract_in_worker(path: &Path, canceled: &AtomicBool) -> io::Result<PdfText> 
         return Err(error);
     }
     let output = child.stdout.take().unwrap();
+    let (sender, messages) = mpsc::channel();
     let reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        output.take((OUTPUT_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
-        Ok::<_, io::Error>(bytes)
+        for line in BufReader::new(output.take(STREAM_LIMIT)).lines() {
+            let Some(message) = line.ok().and_then(|line| serde_json::from_str(&line).ok()) else { break; };
+            if sender.send(message).is_err() { break; }
+        }
     });
-    let start = Instant::now();
-    let status = loop {
-        if canceled.load(Ordering::Acquire) {
-            break Err(io::ErrorKind::Interrupted.into());
-        }
-        if start.elapsed() >= TIMEOUT {
-            break Err(io::Error::new(io::ErrorKind::TimedOut, "Odczyt tekstu PDF trwał zbyt długo."));
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => thread::sleep(Duration::from_millis(30)),
-            Err(error) => break Err(error),
-        }
-    };
+    let result = follow(&messages, reading, TIMEOUT, progress);
     drop(job);
     let _ = child.wait();
-    let bytes = reader.join().map_err(|_| io::Error::other("Nie udało się odebrać tekstu z PDF."))??;
-    if !status?.success() || bytes.len() > OUTPUT_LIMIT {
-        return Err(io::Error::other("Nie udało się odczytać PDF. Plik może być uszkodzony lub przekraczać rozmiar obsługiwany przez konwersję."));
+    let _ = reader.join();
+    result
+}
+
+#[derive(Default)]
+struct Received {
+    pages: Vec<Option<PageText>>,
+    done: usize,
+}
+
+impl Received {
+    // A page without text comes again after OCR, only then it is finished.
+    fn add(&mut self, index: usize, total: usize, page: PageText) {
+        if self.pages.len() < total {
+            self.pages.resize_with(total, || None);
+        }
+        let Some(slot) = self.pages.get_mut(index) else { return; };
+        let finished = |page: &PageText| !page.unread;
+        let again = slot.is_some();
+        let before = slot.as_ref().is_some_and(finished);
+        let page = PageText { unread: page.unread || !again && page.text.trim().is_empty(), ..page };
+        self.done = self.done + usize::from(finished(&page)) - usize::from(before);
+        *slot = Some(page);
     }
-    serde_json::from_slice::<Result<PdfText, String>>(&bytes)
-        .map_err(io::Error::other)?.map_err(io::Error::other)
+
+    fn into_partial(self, reason: &str) -> Option<PdfText> {
+        let Self { pages, done } = self;
+        let total = pages.len();
+        let last = pages.iter().rposition(|page| page.as_ref().is_some_and(|page| !page.text.trim().is_empty()))?;
+        let mut notice = format!("{reason} Odczytane strony: {done} z {total}.");
+        if done == total {
+            notice = format!("{reason} Tekst stron jest kompletny, ale bez nagłówków i spisu treści z dokumentu.");
+        }
+        let mut pages = pages.into_iter().take(last + 1).map(|page| page.unwrap_or_else(|| PageText {
+            text: String::new(), recognized: false, unread: true, links: Vec::new(),
+        })).collect::<Vec<_>>();
+        let has_page_links = keep_reachable_links(&mut pages);
+        Some(PdfText {
+            pages, total, notice: Some(notice), markup: None, bookmarks: Vec::new(), tagged_anchors: HashSet::new(), has_page_links,
+        })
+    }
+}
+
+fn follow(
+    messages: &mpsc::Receiver<Message>, reading: &Reading<'_>, patience: Duration, mut progress: impl FnMut(usize, usize),
+) -> io::Result<PdfText> {
+    let start = Instant::now();
+    let mut last = start;
+    let mut received = Received::default();
+    let (reason, error) = loop {
+        if reading.canceled.load(Ordering::Acquire) {
+            if !reading.keep_pages {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            break ("Odczyt przerwano przed końcem.", io::ErrorKind::Interrupted.into());
+        }
+        if last.elapsed() >= patience || reading.limit.is_some_and(|limit| start.elapsed() >= limit) {
+            break ("Odczyt trwał zbyt długo i został przerwany.",
+                io::Error::new(io::ErrorKind::TimedOut, "Odczyt tekstu PDF trwał zbyt długo."));
+        }
+        match messages.recv_timeout(Duration::from_millis(30)) {
+            Ok(Message::Page { index, total, page }) => {
+                last = Instant::now();
+                received.add(index, total, page);
+                progress(received.done, total);
+            }
+            Ok(Message::Done(result)) => return result.map_err(io::Error::other),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break ("Odczyt zakończył się błędem.",
+                io::Error::other("Nie udało się odczytać PDF. Plik może być uszkodzony lub zbyt duży.")),
+        }
+    };
+    received.into_partial(reason).ok_or(error)
 }
 
 pub(super) fn into_text(document: &PdfText) -> String {
     let mut output = String::new();
     if let Some(notice) = &document.notice {
+        output.push_str("Uwaga: ");
         output.push_str(notice);
         output.push_str("\r\n\r\n");
     }
@@ -249,7 +353,7 @@ pub(super) fn into_text(document: &PdfText) -> String {
             output.push_str("\r\n\r\n");
         }
         if page.text.trim().is_empty() {
-            output.push_str("Brak tekstu na tej stronie.");
+            output.push_str(if page.unread { UNREAD } else { NO_PAGE_TEXT });
         } else {
             output.push_str(&page.text.trim().lines().collect::<Vec<_>>().join("\r\n"));
         }
@@ -288,10 +392,10 @@ fn render_html(title: &str, document: &PdfText, navigation: bool) -> String {
         "<!doctype html>\n<html lang=\"pl\"><head><meta charset=\"utf-8\"><title>{title}</title></head>\n\
          <body><main><h1>{title}</h1>\n"
     );
-    output.push_str(&bookmarks);
     if let Some(notice) = &document.notice {
-        output.push_str(&format!("<p>{}</p>\n", escape(notice)));
+        output.push_str(&format!("<p>Uwaga: {}</p>\n", escape(notice)));
     }
+    output.push_str(&bookmarks);
     let mut targets = if navigation { pdf_outline::target_pages(&document.bookmarks) } else { HashSet::new() };
     targets.extend(document.pages.iter().flat_map(|page| &page.links).filter_map(|link| match link.target {
         LinkTarget::Page(number) => Some(number),
@@ -313,7 +417,7 @@ fn render_html(title: &str, document: &PdfText, navigation: bool) -> String {
             output.push_str(&format!("<p>{RECOGNIZED}</p>\n"));
         }
         if page.text.trim().is_empty() {
-            output.push_str("<p>Brak tekstu na tej stronie.</p>\n");
+            let _ = writeln!(output, "<p>{}</p>", if page.unread { UNREAD } else { NO_PAGE_TEXT });
         }
         pdf_links::write_text(&mut output, &page.text, &page.links);
         output.push_str("</section>\n");
@@ -333,13 +437,16 @@ mod tests {
         fs::write(&path, "first").unwrap();
         let state = LocalPathState::read(&path).unwrap();
         let text = Arc::new(PdfText {
-            pages: Vec::new(), notice: None, markup: None, bookmarks: Vec::new(),
+            total: 0, pages: Vec::new(), notice: None, markup: None, bookmarks: Vec::new(),
             tagged_anchors: HashSet::new(), has_page_links: false,
         });
         remember(&path, state, &text, Duration::from_secs(600));
-        let running = AtomicBool::new(false);
-        assert!(Arc::ptr_eq(&extract(&path, &running).unwrap(), &text));
-        assert!(extract(&path, &AtomicBool::new(true)).is_err());
+        let extract = |canceled| {
+            let canceled = AtomicBool::new(canceled);
+            extract(&path, &Reading { canceled: &canceled, keep_pages: true, limit: None }, |_, _| {})
+        };
+        assert!(Arc::ptr_eq(&extract(false).unwrap(), &text));
+        assert!(extract(true).is_err());
         assert!(recall(&folder.path().join("Inny.pdf"), &LocalPathState::read(&path).unwrap()).is_none());
         fs::write(&path, "second version").unwrap();
         assert!(recall(&path, &LocalPathState::read(&path).unwrap()).is_none());
@@ -353,9 +460,83 @@ mod tests {
         assert_eq!(Arc::strong_count(&text), 1);
     }
 
+    fn page(index: usize, total: usize, text: &str) -> Message {
+        // The same shape as the worker writes.
+        let page = PageText { text: text.into(), recognized: false, unread: false, links: Vec::new() };
+        serde_json::from_value(serde_json::json!({ "Page": { "index": index, "total": total, "page": page } })).unwrap()
+    }
+
+    #[test]
+    fn interrupted_reading_keeps_and_describes_the_finished_pages() {
+        let canceled = AtomicBool::new(false);
+        let reading = |keep_pages| Reading { canceled: &canceled, keep_pages, limit: None };
+        // A scan of four pages: first all without text, then two of them recognized.
+        let scan = || {
+            let (sender, messages) = mpsc::channel();
+            for index in 0..4 { sender.send(page(index, 4, "")).unwrap(); }
+            for (index, text) in [(0, "Pierwsza"), (1, ""), (2, "Trzecia")] { sender.send(page(index, 4, text)).unwrap(); }
+            (sender, messages)
+        };
+        let (_sender, messages) = scan();
+        let mut seen = Vec::new();
+        let stalled = follow(&messages, &reading(false), Duration::from_millis(200), |done, total| seen.push((done, total))).unwrap();
+        assert_eq!(seen[3..], [(0, 4), (1, 4), (2, 4), (3, 4)]);
+        assert_eq!(stalled.notice(), Some("Odczyt trwał zbyt długo i został przerwany. Odczytane strony: 3 z 4."));
+        assert_eq!(stalled.text_pages().collect::<Vec<_>>(), ["Pierwsza", "", "Trzecia"]);
+        let html = into_html("Skan", &stalled);
+        assert!(html.contains("<h1>Skan</h1>\n<p>Uwaga: Odczyt trwał") && html.contains(NO_PAGE_TEXT) && !html.contains(UNREAD));
+        assert!(into_text(&stalled).starts_with("Uwaga: Odczyt trwał"));
+
+        let (sender, messages) = scan();
+        drop(sender);
+        assert!(follow(&messages, &reading(false), TIMEOUT, |_, _| {}).unwrap().notice().unwrap().starts_with("Odczyt zakończył się błędem."));
+
+        // Cancellation after three pages, once with and once without the pages.
+        for keep in [true, false] {
+            canceled.store(false, Ordering::Release);
+            let (_sender, messages) = scan();
+            let result = follow(&messages, &reading(keep), TIMEOUT, |done, _| canceled.store(done == 3, Ordering::Release));
+            assert_eq!(result.is_ok(), keep);
+        }
+        canceled.store(false, Ordering::Release);
+
+        let (sender, messages) = mpsc::channel();
+        sender.send(page(0, 2, "")).unwrap();
+        let error = follow(&messages, &reading(true), Duration::from_millis(100), |_, _| {}).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        sender.send(Message::Done(Err(NO_TEXT.into()))).unwrap();
+        assert_eq!(follow(&messages, &reading(true), TIMEOUT, |_, _| {}).err().unwrap().to_string(), NO_TEXT);
+    }
+
+    #[test]
+    fn time_is_counted_from_the_last_page_and_unread_pages_are_marked() {
+        let canceled = AtomicBool::new(false);
+        let (sender, messages) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            for index in 0..6 {
+                thread::sleep(Duration::from_millis(250));
+                sender.send(page(index, 9, if index == 2 { "" } else { "Tekst" })).unwrap();
+            }
+            sender
+        });
+        let reading = Reading { canceled: &canceled, keep_pages: false, limit: None };
+        // The whole takes longer than the patience for a single page.
+        let text = follow(&messages, &reading, Duration::from_secs(1), |_, _| {}).unwrap();
+        drop(worker.join());
+        assert_eq!(text.pages.len(), 6);
+        assert!(text.notice().unwrap().ends_with("Odczytane strony: 5 z 9."));
+        assert!(into_html("T", &text).contains("<h2>Strona 3</h2>\n<p>Tej strony nie udało się odczytać.</p>"));
+
+        let (sender, messages) = mpsc::channel();
+        for index in 0..2 { sender.send(page(index, 2, "Tekst")).unwrap(); }
+        let reading = Reading { limit: Some(Duration::from_millis(100)), ..reading };
+        assert!(follow(&messages, &reading, TIMEOUT, |_, _| {}).unwrap().notice().unwrap().contains("Tekst stron jest kompletny"));
+    }
+
     #[test]
     fn markdown_keeps_pdf_page_links_and_their_anchors_when_reopened() {
         let document = PdfText {
+            total: 0,
             pages: Vec::new(),
             notice: None,
             markup: Some(r##"<p><a href="#pdf-strona-2">Zobacz rozdział</a></p><h2><span id="pdf-strona-2" tabindex="-1"></span>Rozdział</h2>"##.into()),
@@ -365,17 +546,18 @@ mod tests {
         };
         let markdown = into_markdown("Przewodnik", &document).unwrap();
         assert!(markdown.contains("[Zobacz rozdział](#pdf-strona-2)"), "{markdown}");
-        let reopened = document_preview::from_text(document_preview::Format::Markdown, "Przewodnik", markdown, false).unwrap();
+        let reopened = document_preview::from_text(document_preview::Format::Markdown, "Przewodnik",
+            super::super::text_decoding::decode(markdown.as_bytes(), false, false), false).unwrap();
         assert!(reopened.html.contains("href=\"#pdf-strona-2\""));
         assert!(reopened.html.contains("id=\"pdf-strona-2\""));
     }
 
     #[test]
     fn pdf_text_keeps_page_order_and_html_escapes_extracted_content() {
-        let document = PdfText { pages: vec![
-            PageText { text: "Łódź <tekst>\nDrugi wiersz.".into(), recognized: false, links: Vec::new() },
-            PageText { text: String::new(), recognized: false, links: Vec::new() },
-            PageText { text: "Ostatnia".into(), recognized: true, links: Vec::new() },
+        let document = PdfText { total: 2, pages: vec![
+            PageText { text: "Łódź <tekst>\nDrugi wiersz.".into(), recognized: false, unread: false, links: Vec::new() },
+            PageText { text: String::new(), recognized: false, unread: false, links: Vec::new() },
+            PageText { text: "Ostatnia".into(), recognized: true, unread: false, links: Vec::new() },
         ], notice: None, markup: None, bookmarks: Vec::new(), tagged_anchors: HashSet::new(), has_page_links: false };
         let text = into_text(&document);
         assert_eq!(text, "Strona 1\r\n\r\nŁódź <tekst>\r\nDrugi wiersz.\r\n\r\nStrona 2\r\n\r\nBrak tekstu na tej stronie.\r\n\r\nStrona 3\r\n\r\nTekst rozpoznany automatycznie.\r\n\r\nOstatnia");

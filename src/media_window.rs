@@ -2,6 +2,7 @@ use super::*;
 use super::audio_clip::{self, Command as ClipCommand, Point as ClipPoint};
 use super::document_preview::{self, Format};
 use super::shortcut_bindings::KeyChord;
+use super::text_decoding::decode;
 use windows_sys::Win32::Graphics::Gdi::DEFAULT_GUI_FONT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     IsWindowEnabled, VK_END, VK_ESCAPE, VK_F1, VK_F3, VK_HOME, VK_LEFT, VK_OEM_COMMA, VK_OEM_PERIOD, VK_RETURN, VK_RIGHT,
@@ -203,6 +204,7 @@ pub(super) struct Snapshot {
     pub can_seek: bool,
     pub rate: Option<u16>,
     pub control_feedback: Option<ControlFeedback>,
+    failure: Option<String>,
 }
 
 impl Snapshot {
@@ -216,6 +218,18 @@ impl Snapshot {
             can_seek: false,
             rate: None,
             control_feedback: None,
+            failure: None,
+        }
+    }
+
+    pub fn failed(reason: &str) -> Self {
+        Self { failure: Some(error_text::for_display(reason)), ..Self::new(PlaybackStatus::Failed) }
+    }
+
+    fn status_text(&self) -> String {
+        match &self.failure {
+            Some(reason) => format!("{}. {reason}", self.status.label()),
+            None => self.status.label().to_owned(),
         }
     }
 
@@ -253,7 +267,7 @@ impl Snapshot {
     }
 
     fn text(&self) -> String {
-        let mut parts = vec![self.status.label().to_owned()];
+        let mut parts = vec![self.status_text()];
         parts.extend(self.time_label());
         parts.extend(self.bitrate.map(|n| format!("{n} kb/s")));
         parts.extend(self.rate.map(rate_label));
@@ -264,7 +278,7 @@ impl Snapshot {
         let mut parts = Vec::new();
         parts.extend(self.bitrate.filter(|n| *n > 0).map(|n| format!("{n} kbps")));
         parts.extend(self.time_label());
-        parts.push(self.status.label().to_owned());
+        parts.push(self.status_text());
         parts.extend(self.rate.map(rate_label));
         parts.join(", ")
     }
@@ -677,39 +691,21 @@ pub(super) fn read_prefix(reader: impl Read, limit: usize) -> io::Result<Vec<u8>
     Ok(buffer)
 }
 
-fn format_text_preview(mut buffer: Vec<u8>) -> String {
+fn format_text_preview(mut buffer: Vec<u8>, markup: bool) -> String {
     let shortened = buffer.len() > TEXT_LIMIT;
     if shortened {
         buffer.truncate(TEXT_LIMIT);
     }
-    let mut result = decode_text(&buffer);
+    let decoded = decode(&buffer, markup, shortened);
+    let mut result = decoded.warning.map(|warning| format!("Uwaga: {warning}\n\n")).unwrap_or_default();
+    if shortened {
+        result.push_str("Uwaga: plik jest za długi na podgląd. Pokazano pierwsze 256 KB. Całość otwiera Enter w panelu.\n\n");
+    }
+    result.push_str(&decoded.text);
     if shortened {
         result.push_str("\n\nPokazano początek pliku.");
     }
     result.replace("\r\n", "\n").replace('\n', "\r\n")
-}
-
-pub(super) fn decode_text(buffer: &[u8]) -> String {
-    if let Some(bytes) = buffer.strip_prefix(&[0xff, 0xfe]) {
-        return String::from_utf16_lossy(
-            &bytes
-                .chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]))
-                .collect::<Vec<_>>(),
-        )
-        .replace('\0', "\u{fffd}");
-    }
-    if let Some(bytes) = buffer.strip_prefix(&[0xfe, 0xff]) {
-        return String::from_utf16_lossy(
-            &bytes
-                .chunks_exact(2)
-                .map(|p| u16::from_be_bytes([p[0], p[1]]))
-                .collect::<Vec<_>>(),
-        )
-        .replace('\0', "\u{fffd}");
-    }
-    let bytes = buffer.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(buffer);
-    String::from_utf8_lossy(bytes).replace('\0', "\u{fffd}")
 }
 
 enum Contents {
@@ -852,6 +848,7 @@ impl AppState {
                 conversion_path = Some(path.clone());
             }
             let size = entry.size_bytes;
+            let markup = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("xml"));
             let result = run_read_only_worker(
                 self.hwnd,
                 "Wczytywanie tekstu do podglądu",
@@ -861,7 +858,7 @@ impl AppState {
                     match archive_path {
                         Some(archive) => read_7z_item_prefix(&archive, &path, size, TEXT_LIMIT, canceled),
                         None => read_file_prefix(&path, remote.as_ref(), canceled, TEXT_LIMIT),
-                    }.map(format_text_preview)
+                    }.map(|bytes| format_text_preview(bytes, markup))
                 },
             );
             match result {
@@ -1036,8 +1033,8 @@ impl AppState {
                     }
                     let packaged = matches!(format, Format::Word | Format::Epub);
                     let parse = |file: fs::File| match format {
-                        Format::Epub => document_preview::from_epub(file, &title),
-                        _ => document_preview::from_docx(file, &title),
+                        Format::Epub => document_preview::from_epub(file, &title, canceled),
+                        _ => document_preview::from_docx(file, &title, canceled),
                     };
                     if packaged && archive.is_none() && remote.is_none() {
                         if canceled.load(Ordering::Relaxed) {
@@ -1066,13 +1063,13 @@ impl AppState {
                         engine.preview(&bytes, &title, reader, canceled)
                     } else if packaged {
                         if format == Format::Epub {
-                            document_preview::from_epub(io::Cursor::new(bytes), &title)
+                            document_preview::from_epub(io::Cursor::new(bytes), &title, canceled)
                         } else {
-                            document_preview::from_docx(io::Cursor::new(bytes), &title)
+                            document_preview::from_docx(io::Cursor::new(bytes), &title, canceled)
                         }
                     } else {
                         bytes.truncate(limit);
-                        document_preview::from_text(format, &title, decode_text(&bytes), shortened)
+                        document_preview::from_text(format, &title, decode(&bytes, format == Format::Html, shortened), shortened)
                     }
                 },
             )
@@ -1182,6 +1179,12 @@ unsafe fn show(
     }
     if matches!(view.contents, Contents::Text(_)) {
         nvda.speak_non_interrupting(&format!("{TEXT_FIELD_NAME}, tylko do odczytu."));
+        // A remembered place skips the notes at the top.
+        if *caret > 0 && let Contents::Text(text) = &view.contents {
+            for note in text.lines().step_by(2).take_while(|line| line.starts_with("Uwaga: ")) {
+                nvda.speak_non_interrupting(note);
+            }
+        }
     }
     let mut message: MSG = std::mem::zeroed();
     while !view.ended {
@@ -1829,7 +1832,7 @@ unsafe fn update_audio(view: &mut View<'_>) {
         SetFocus(next);
     }
     if announce && (view.announce_audio || state.status == PlaybackStatus::Failed) {
-        view.nvda.speak(state.status.label());
+        view.nvda.speak(&state.status_text());
     }
 }
 
@@ -1925,18 +1928,11 @@ mod tests {
     }
 
     #[test]
-    fn text_preview_accepts_utf8_and_utf16_boms() {
-        let text = "Zażółć";
-        assert_eq!(
-            decode_text([&[0xef, 0xbb, 0xbf], text.as_bytes()].concat().as_slice()),
-            text
-        );
-        let data = [
-            vec![0xff, 0xfe],
-            text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
-        ]
-        .concat();
-        assert_eq!(decode_text(&data), text);
+    fn text_preview_says_first_that_the_encoding_was_guessed() {
+        let preview = format_text_preview(b"\x8cwi\xeato\ndrugi".to_vec(), false);
+        assert!(preview.starts_with("Uwaga: ") && preview.ends_with("\r\n\r\nŚwięto\r\ndrugi"), "{preview}");
+        let xml = b"<?xml version=\"1.0\" encoding=\"iso-8859-2\"?>\xb6".to_vec();
+        assert_eq!(format_text_preview(xml, true), "<?xml version=\"1.0\" encoding=\"iso-8859-2\"?>ś");
     }
 
     #[test]
@@ -1951,8 +1947,9 @@ mod tests {
         writer.write_all(&vec![b'a'; TEXT_LIMIT]).unwrap();
         assert_eq!(writer.write(b"bc").unwrap(), 1);
         assert!(writer.write(b"c").is_err());
-        let preview = format_text_preview(buffer.lock().unwrap().clone());
-        assert!(preview[TEXT_LIMIT..].starts_with("\r\n\r\nPokazano początek pliku."));
+        let preview = format_text_preview(buffer.lock().unwrap().clone(), false);
+        assert!(preview.starts_with("Uwaga: plik jest za długi na podgląd."));
+        assert!(preview.ends_with("a\r\n\r\nPokazano początek pliku."));
         canceled.store(true, Ordering::Relaxed);
         assert!(writer.write(b"x").is_err());
     }
@@ -1967,6 +1964,43 @@ mod tests {
         assert_eq!(state.time_report(Transport::TimeRemaining, false).as_deref(), Some("1:30"));
         assert_eq!(state.time_report(Transport::TimeTotal, false).as_deref(), Some("2:30"));
         assert!(!state.text().contains("kb/s"));
+    }
+
+    #[test]
+    fn failed_playback_gives_a_short_reason_in_f3_and_without_a_window_in_the_list() {
+        let bass = format!("BASS nie otworzył pliku: {}", bass_error_message(41));
+        let reason = playback_failure(Some(&bass), "nie udało się uruchomić ffplay");
+        assert_eq!(reason, "Podgląd nie obsługuje formatu tego pliku.");
+        assert_eq!(playback_failure(None, "Brak ffplay."), "Brak ffplay.");
+        let state = Snapshot::failed(&reason);
+        assert_eq!(state.bar_text(), "Nie udało się odtworzyć pliku. Podgląd nie obsługuje formatu tego pliku.");
+        assert_eq!(state.text(), state.bar_text());
+
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.media_preview = Some(MediaPreviewController::start(null_mut()));
+        let preview = app.media_preview.as_mut().unwrap();
+        preview.enabled = true;
+        preview.follow_selection = true;
+        preview.current_id = Some(77);
+        preview.event_sender.send(MediaPreviewEvent::Error { id: 77, message: reason }).unwrap();
+        // An error window would block this call.
+        app.process_media_preview_messages();
+        assert_eq!(app.status_line, "Nie można odtworzyć. Podgląd nie obsługuje formatu tego pliku.");
+        assert!(app.media_preview.as_ref().unwrap().enabled);
+    }
+
+    #[test]
+    fn a_finished_background_track_no_longer_counts_as_playing() {
+        let mut preview = MediaPreviewController::start(null_mut());
+        for follows in [false, true] {
+            preview.enabled = true;
+            preview.follow_selection = follows;
+            preview.current_id = Some(5);
+            preview.mark_finished(4);
+            assert!(preview.enabled);
+            preview.mark_finished(5);
+            assert_eq!(preview.enabled, follows);
+        }
     }
 
     #[test]

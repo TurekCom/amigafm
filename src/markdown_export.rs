@@ -12,7 +12,7 @@ use url::Url;
 use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 
 use super::{CREATE_NO_WINDOW_FLAG, document_preview::{self, ConversionTarget, Document, preview_working_file},
-    media_window, worker_process};
+    media_window, text_decoding::{Decoded, decode}, worker_process};
 
 pub(super) const ENGINE_REQUIRED: &str = "Konwersja do Worda i EPUB wymaga lokalnego programu Pandoc.";
 pub(super) const PREVIEW_ENGINE_REQUIRED: &str = "Podgląd ODT i RTF wymaga lokalnego programu Pandoc.";
@@ -41,18 +41,19 @@ impl Engine {
 
     pub(super) fn export(
         &self, source: &Path, staged: &Path, target: ConversionTarget, canceled: &AtomicBool,
-    ) -> io::Result<()> {
-        let bytes = media_window::read_prefix(fs::File::open(source)?, media_window::TEXT_LIMIT)?;
-        if bytes.len() > media_window::TEXT_LIMIT {
-            return Err(io::Error::other("Dokument Markdown przekracza rozmiar obsługiwany przez konwersję."));
+    ) -> io::Result<Option<String>> {
+        let bytes = media_window::read_prefix(fs::File::open(source)?, document_preview::CONVERSION_LIMIT)?;
+        if bytes.len() > document_preview::CONVERSION_LIMIT {
+            return Err(io::Error::other(document_preview::CONVERSION_TOO_LONG));
         }
-        let text = media_window::decode_text(&bytes);
+        let Decoded { text, warning } = decode(&bytes, false, false);
         let source_folder = source.parent().and_then(|directory| directory.canonicalize().ok());
         let safe_text = prepare_markdown(&text, source_folder.as_deref(), canceled)?;
         let title = source.file_stem().and_then(|name| name.to_str()).unwrap_or("Dokument");
         self.write_document(
             &safe_text, title, "commonmark_x-raw_html-yaml_metadata_block", staged, target, canceled,
-        )
+        )?;
+        Ok(warning)
     }
 
     pub(super) fn export_html(
@@ -71,12 +72,12 @@ impl Engine {
             .stdin(Stdio::from(fs::File::open(&input.path)?))
             .stdout(Stdio::from(fs::OpenOptions::new().write(true).open(&output.path)?));
         run(&mut command, canceled)?;
-        let rendered = media_window::read_prefix(fs::File::open(&output.path)?, document_preview::HTML_LIMIT)?;
-        if rendered.len() > document_preview::HTML_LIMIT {
-            return Err(io::Error::other("Dokument przekracza rozmiar obsługiwany przez podgląd."));
+        let rendered = media_window::read_prefix(fs::File::open(&output.path)?, document_preview::CONVERSION_LIMIT)?;
+        if rendered.len() > document_preview::CONVERSION_LIMIT {
+            return Err(io::Error::other("Dokument ma ponad 64 MB tekstu. Otwórz go klawiszem Enter w panelu."));
         }
         let html = String::from_utf8(rendered).map_err(io::Error::other)?;
-        document_preview::from_rendered_html(title, &html)
+        document_preview::from_rendered_html(title, html)
     }
 
     fn sandboxed_command(&self, work: &Path) -> Command {

@@ -13,7 +13,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::audio_conversion::{self, AudioFormat, AudioInfo, Engine};
 use super::document_preview::{self, ConversionTarget, Format};
 use super::image_conversion::{self, ImageFormat};
-use super::media_window::{TEXT_LIMIT, decode_text, read_prefix};
+use super::media_window::read_prefix;
+use super::text_decoding::{Decoded, decode};
 use super::{transfer_io::WorkingFile, *};
 
 const CLASS: &str = "AmigaFmDocumentConversion";
@@ -384,21 +385,19 @@ impl AppState {
             ProgressDialogOptions::file_transfer(),
             move |hwnd, sender, canceled, _| {
                 let count = files.len();
-                let mut problems = Vec::new();
-                let mut failed = 0;
-                let mut stopped = false;
+                let mut report = Report::default();
                 let mut pdf = None;
                 let mut finished_seconds = 0.0;
                 let total_seconds = audio.as_ref().and_then(PreparedAudio::total_seconds);
                 for (index, source) in files.iter().enumerate() {
                     if canceled.load(Ordering::Acquire) {
-                        stopped = true;
+                        report.stopped = true;
                         break;
                     }
                     let name = display_name(&source.path);
                     let mut last_percent = None;
                     let seconds_before = finished_seconds;
-                    let mut report = |elapsed: f64, duration: Option<f64>| {
+                    let mut progress = |elapsed: f64, duration: Option<f64>| {
                         let within = duration.map_or(0.0, |length| elapsed.clamp(0.0, length));
                         let fraction = total_seconds.map_or_else(
                             || (index as f64 + duration.map_or(0.0, |length| within / length)) / count as f64,
@@ -415,7 +414,7 @@ impl AppState {
                             PostMessageW(hwnd, WM_PROGRESS_EVENT, 0, 0);
                         }
                     };
-                    report(0.0, None);
+                    progress(0.0, None);
                     let outcome = (|| {
                         let output = output_path(&source.path, destination.as_deref(), settings.target)?;
                         let prepared = origin.materialize(source, &canceled)?;
@@ -429,51 +428,44 @@ impl AppState {
                             };
                             let result = transfer_io::stage_converted_file(&output, settings.keep_both, &canceled, |staged| {
                                 audio.engine.convert(&prepared.path, staged, to, info, &canceled, None,
-                                    |elapsed| report(elapsed, info.duration))
+                                    |elapsed| progress(elapsed, info.duration))
                             });
                             finished_seconds += info.duration.unwrap_or_default();
-                            result
+                            result.map(|path| (path, None))
                         } else if let ConversionTarget::Image(to) = settings.target {
                             transfer_io::stage_converted_file(&output, settings.keep_both, &canceled,
-                                |staged| image_conversion::convert(&prepared.path, staged, to))
+                                |staged| image_conversion::convert(&prepared.path, staged, to)).map(|path| (path, None))
                         } else {
-                            convert_one(&prepared.path, &name, &output, settings, &canceled, &mut pdf)
+                            convert_one(&prepared.path, &name, &output, settings, &canceled, &mut pdf, &mut progress)
                         }
                     })();
                     match outcome {
-                        Ok(path) => progress_results.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(path),
+                        Ok((path, warning)) => {
+                            report.saved(&path, warning);
+                            progress_results.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(path);
+                        }
                         Err(error) if canceled.load(Ordering::Acquire) && is_canceled_io_error(&error) => {
-                            stopped = true;
+                            report.stopped = true;
                             break;
                         }
-                        Err(error) => {
-                            failed += 1;
-                            if problems.len() < 20 {
-                                problems.push(format!("{name}: {error}"));
-                            }
-                        }
+                        Err(error) => report.failed(&name, &error),
                     }
                 }
-                let saved = progress_results.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
-                let (outcome, speech) = if stopped {
-                    (WorkerOutcome::Canceled, format!("Anulowano konwersję. Liczba zapisanych plików: {saved}."))
-                } else if failed != 0 {
-                    let summary = format!("Liczba zapisanych plików: {saved}. Liczba plików bez wyniku: {failed}.");
-                    (WorkerOutcome::Error(summary.clone()), summary)
-                } else {
-                    (WorkerOutcome::Success, String::new())
-                };
-                let mut lines = vec![speech.clone()];
-                lines.extend(problems);
+                let (outcome, lines) = report.finish();
+                let speech = lines[0].clone();
                 let _ = sender.send(ProgressEvent::Finished { lines, speech, outcome });
                 PostMessageW(hwnd, WM_PROGRESS_EVENT, 0, 0);
             },
         );
         let outputs = written.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The cursor lands on the result only when the list itself has asked for it.
+        let (mut shown, mut reloaded) = (false, false);
         for index in 0..self.panels.len() {
             let Some(folder) = self.panels[index].current_dir() else { continue; };
             if let Some(output) = outputs.iter().find(|output| output.parent() == Some(folder)) {
                 let preferred = (select_output && index == panel_index).then(|| output.clone());
+                reloaded |= owner == self.hwnd && index == self.active_panel;
+                shown |= preferred.is_some() && owner == self.hwnd && !self.panels[index].filter.active();
                 if let Err(error) = self.refresh_panel_after_mutation(index, preferred) {
                     self.report_error_for(owner, error);
                 }
@@ -486,11 +478,71 @@ impl AppState {
                 } else {
                     format!("Liczba przekonwertowanych plików: {}", outputs.len())
                 };
-                self.notify_extra_action(message);
+                if shown {
+                    self.notify_extra_action(message);
+                } else if reloaded {
+                    self.notify_result(message);
+                } else {
+                    self.notify_non_interrupting(message);
+                }
             }
             Err(error) => self.report_error_for(owner, error),
             _ => {}
         }
+    }
+}
+
+#[derive(Default)]
+struct Report {
+    saved: usize,
+    warned: usize,
+    failed: usize,
+    stopped: bool,
+    details: Vec<String>,
+}
+
+impl Report {
+    fn detail(&mut self, text: String) {
+        if self.details.len() < 20 {
+            self.details.push(text);
+        }
+    }
+
+    fn saved(&mut self, path: &Path, warning: Option<String>) {
+        self.saved += 1;
+        if let Some(warning) = warning {
+            self.warned += 1;
+            self.detail(format!("Zapisano {}. Uwaga: {warning}", display_name(path)));
+        }
+    }
+
+    fn failed(&mut self, name: &str, error: &io::Error) {
+        self.failed += 1;
+        self.detail(format!("{name}: {error}"));
+    }
+
+    // Anything short of a clean result keeps the window open with the details.
+    fn finish(self) -> (WorkerOutcome, Vec<String>) {
+        let Self { saved, warned, failed, stopped, mut details } = self;
+        if !stopped && warned + failed == 0 {
+            return (WorkerOutcome::Success, vec![String::new()]);
+        }
+        let mut summary = if stopped { "Anulowano konwersję. " } else { "" }.to_owned();
+        summary.push_str(&format!("Liczba zapisanych plików: {saved}."));
+        if failed != 0 {
+            summary.push_str(&format!(" Liczba plików bez wyniku: {failed}."));
+        }
+        if warned != 0 {
+            summary.push_str(&format!(" Liczba zapisanych plików z uwagami: {warned}."));
+        }
+        if stopped {
+            details.insert(0, summary);
+            return (WorkerOutcome::Canceled, details);
+        }
+        if saved + failed > 1 {
+            details.insert(0, summary);
+        }
+        (WorkerOutcome::Error(details[0].clone()), details)
     }
 }
 
@@ -512,24 +564,32 @@ fn convert_one(
     settings: Conversion,
     canceled: &AtomicBool,
     pdf: &mut Option<pdf_export::Renderer>,
-) -> io::Result<PathBuf> {
+    progress: &mut dyn FnMut(f64, Option<f64>),
+) -> io::Result<(PathBuf, Option<String>)> {
     let format = Format::convertible(source).ok_or_else(|| io::Error::other(SUPPORTED))?;
     let pandoc = markdown_export::OUTPUTS.contains(&settings.target)
         .then(|| markdown_export::Engine::discover().ok_or_else(|| io::Error::other(markdown_export::ENGINE_REQUIRED)))
         .transpose()?;
     if format == Format::Markdown && let Some(engine) = &pandoc {
-        return transfer_io::stage_converted_file(output, settings.keep_both, canceled, |staged| {
-            engine.export(source, staged, settings.target, canceled)
-        });
+        let mut warning = None;
+        let path = transfer_io::stage_converted_file(output, settings.keep_both, canceled, |staged| {
+            warning = engine.export(source, staged, settings.target, canceled)?;
+            Ok(())
+        })?;
+        return Ok((path, warning));
     }
     let file = fs::File::open(source)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("Źródło nie jest plikiem."));
     }
+    let check_canceled = || if canceled.load(Ordering::Acquire) { Err(io::Error::from(io::ErrorKind::Interrupted)) } else { Ok(()) };
+    let mut warning = None;
     let contents = match format {
         Format::Pdf => {
             drop(file);
-            let pages = pdf_import::extract(source, canceled)?;
+            let reading = pdf_import::Reading { canceled, keep_pages: false, limit: None };
+            let pages = pdf_import::extract(source, &reading, |done, total| progress(done as f64, Some(total as f64)))?;
+            warning = pages.notice().map(|notice| format!("Tekst jest niepełny. {notice}"));
             match settings.target {
                 ConversionTarget::PlainText => pdf_import::into_text(&pages),
                 ConversionTarget::Html | ConversionTarget::Word | ConversionTarget::Epub => pdf_import::into_html(title, &pages),
@@ -538,38 +598,40 @@ fn convert_one(
             }
         }
         Format::Word | Format::Epub => {
-            let document = if format == Format::Word {
-                document_preview::from_docx(file, title)
+            let (html, remarks) = if format == Format::Word {
+                document_preview::whole_docx(file, title, canceled)?
             } else {
-                document_preview::from_epub(file, title)
-            }?;
-            if !document.complete {
-                return Err(io::Error::other("Dokument przekracza rozmiar obsługiwany przez konwersję."));
-            }
+                document_preview::whole_epub(file, title, canceled)?
+            };
+            warning = remarks;
+            check_canceled()?;
             match settings.target {
-                ConversionTarget::Markdown => document_preview::html_to_markdown(&document.html)?,
-                ConversionTarget::PlainText => document_preview::html_to_text(&document.html),
-                _ => document.html,
+                ConversionTarget::Markdown => document_preview::html_to_markdown(&html)?,
+                ConversionTarget::PlainText => document_preview::html_to_text(&html),
+                _ => html,
             }
         }
         _ => {
-            let bytes = read_prefix(file, TEXT_LIMIT)?;
-            if bytes.len() > TEXT_LIMIT {
-                return Err(io::Error::other("Dokument przekracza rozmiar obsługiwany przez konwersję."));
+            let bytes = read_prefix(file, document_preview::CONVERSION_LIMIT)?;
+            if bytes.len() > document_preview::CONVERSION_LIMIT {
+                return Err(io::Error::other(document_preview::CONVERSION_TOO_LONG));
             }
-            let source = decode_text(&bytes);
+            let Decoded { text: source, warning: decoding } = decode(&bytes, format == Format::Html, false);
+            warning = decoding;
+            check_canceled()?;
             if settings.target == ConversionTarget::Pdf || pandoc.is_some() {
-                document_preview::from_text(format, title, source, false)?.html
+                document_preview::text_document(format, title, &source)?
             } else {
                 document_preview::convert_text(format, settings.target, title, source)?
             }
         }
     };
+    check_canceled()?;
     if let Some(engine) = pandoc {
         let contents = if format == Format::Pdf { contents } else { document_preview::html_for_offline_conversion(&contents) };
         return transfer_io::stage_converted_file(output, settings.keep_both, canceled, |staged| {
             engine.export_html(&contents, title, staged, settings.target, canceled)
-        });
+        }).map(|path| (path, warning));
     }
     let contents = if settings.target == ConversionTarget::Pdf {
         if pdf.is_none() {
@@ -585,7 +647,7 @@ fn convert_one(
     } else {
         contents.into_bytes()
     };
-    transfer_io::write_converted_file(output, &contents, settings.keep_both, canceled)
+    transfer_io::write_converted_file(output, &contents, settings.keep_both, canceled).map(|path| (path, warning))
 }
 
 fn output_path(source: &Path, folder: Option<&Path>, target: ConversionTarget) -> io::Result<PathBuf> {
@@ -835,6 +897,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_polish_encodings_are_converted_with_letters_and_a_warning() {
+        let folder = tempfile::tempdir().unwrap();
+        let convert = |name: &str, bytes: &[u8], target| {
+            let source = folder.path().join(name);
+            fs::write(&source, bytes).unwrap();
+            let output = output_path(&source, None, target).unwrap();
+            let settings = Conversion { target, folder: 0, keep_both: true };
+            let (path, warning) = convert_one(&source, name, &output, settings, &AtomicBool::new(false), &mut None, &mut |_, _| {}).unwrap();
+            (fs::read_to_string(path).unwrap(), warning)
+        };
+        let (text, warning) = convert("stary.txt", b"\x8cwi\xeato \xb9", ConversionTarget::Html);
+        assert!(text.contains("Święto ą") && !text.contains("Uwaga"));
+        assert!(warning.unwrap().contains("windows-1250"));
+        let (text, warning) = convert("strona.html", b"<meta charset=iso-8859-2><p>\xb6nieg", ConversionTarget::PlainText);
+        assert_eq!((text.as_str(), warning), ("śnieg", None));
+        assert_eq!(convert("nowy.md", "śnieg".as_bytes(), ConversionTarget::PlainText).1, None);
+        // The preview limit does not apply here.
+        let long = "wiersz tekstu\n".repeat(100_000);
+        let (text, warning) = convert("długi.txt", long.as_bytes(), ConversionTarget::Html);
+        assert!(text.len() > long.len() && warning.is_none());
+    }
+
+    #[test]
+    fn reports_name_the_reason_and_never_hide_warnings() {
+        let report = |saved: usize, warnings: usize, failed: usize, stopped| {
+            let mut report = Report { stopped, ..Report::default() };
+            for index in 0..saved {
+                report.saved(Path::new("C:/a/wynik.md"), (index < warnings).then(|| "Litery.".to_owned()));
+            }
+            for _ in 0..failed {
+                report.failed("umowa.docx", &io::Error::other("Plik docelowy już istnieje."));
+            }
+            report.finish()
+        };
+        assert!(report(2, 0, 0, false).0 == WorkerOutcome::Success);
+        let (outcome, lines) = report(1, 1, 0, false);
+        assert_eq!(lines, ["Zapisano wynik.md. Uwaga: Litery."]);
+        assert!(outcome == WorkerOutcome::Error(lines[0].clone()));
+        assert_eq!(report(0, 0, 1, false).1, ["umowa.docx: Plik docelowy już istnieje."]);
+        let lines = report(2, 1, 1, false).1;
+        assert_eq!(lines[0], "Liczba zapisanych plików: 2. Liczba plików bez wyniku: 1. Liczba zapisanych plików z uwagami: 1.");
+        assert_eq!(lines.len(), 3);
+        let (outcome, lines) = report(1, 0, 0, true);
+        assert!(outcome == WorkerOutcome::Canceled);
+        assert_eq!(lines, ["Anulowano konwersję. Liczba zapisanych plików: 1."]);
+    }
+
+    #[test]
     fn offers_only_the_shared_targets_for_all_selected_documents() {
         use ConversionTarget::{Html, Markdown, Pdf, PlainText};
         assert_eq!(common_document_targets([Path::new("one.md"), Path::new("two.md")], false, false), Ok(vec![Html, PlainText]));
@@ -950,7 +1060,7 @@ mod tests {
             ("test.epub", "epub.txt", PlainText),
         ] {
             let settings = Conversion { target, folder: 0, keep_both: false };
-            let result = convert_one(&root.join(input), input, &root.join(output), settings, &canceled, &mut None).unwrap();
+            let (result, _) = convert_one(&root.join(input), input, &root.join(output), settings, &canceled, &mut None, &mut |_, _| {}).unwrap();
             if target == PlainText {
                 assert!(fs::read_to_string(result).unwrap().contains(text));
             }
@@ -975,15 +1085,15 @@ mod tests {
         fs::write(&target, previous).unwrap();
         let mut settings = Conversion { target: ConversionTarget::Html, folder: 1, keep_both: false };
         let canceled = AtomicBool::new(false);
-        assert!(convert_one(&source, "Notatka.md", &target, settings, &canceled, &mut None).is_err());
+        assert!(convert_one(&source, "Notatka.md", &target, settings, &canceled, &mut None, &mut |_, _| {}).is_err());
         settings.keep_both = true;
-        let result = convert_one(&source, "Notatka.md", &target, settings, &canceled, &mut None).unwrap();
+        let (result, _) = convert_one(&source, "Notatka.md", &target, settings, &canceled, &mut None, &mut |_, _| {}).unwrap();
         assert_eq!(result, right.join("Notatka (2).html"));
         assert!(fs::read_to_string(&result).unwrap().contains("<h1>Oryginał</h1>"));
         assert_eq!(fs::read(&target).unwrap(), previous);
         assert_eq!(fs::read_to_string(&source).unwrap(), "# Oryginał");
         canceled.store(true, Ordering::Release);
-        let error = convert_one(&source, "Notatka.md", &target, settings, &canceled, &mut None).unwrap_err();
+        let error = convert_one(&source, "Notatka.md", &target, settings, &canceled, &mut None, &mut |_, _| {}).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert_eq!(fs::read_dir(&right).unwrap().count(), 2);
         fs::remove_file(source).unwrap();

@@ -88,6 +88,7 @@ mod sftp_sudo_transfer;
 mod shortcut_bindings;
 mod smb_login;
 mod temp_cleanup;
+mod text_decoding;
 mod transfer_destinations;
 mod transfer_io;
 mod transfer_merge;
@@ -95,6 +96,7 @@ mod transfer_preparation;
 mod windows_actions;
 mod worker_process;
 mod wide_search;
+mod word_numbering;
 use clipboard_files::{AppClipboardState, ClipboardEntry, ClipboardOperation, RemoteClipboardStaging};
 use panel_sort::{EntryDate, PanelSort, SortBy};
 
@@ -3678,6 +3680,8 @@ impl MediaPreviewController {
             self.current_signature = None;
             self.current_feedback = None;
             self.active = false;
+            // Previewing along the list stays on, a finished background track does not.
+            self.enabled &= self.follow_selection;
         }
     }
 }
@@ -4126,6 +4130,16 @@ fn bass_error_message(code: i32) -> String {
     format!("{description} ({code})")
 }
 
+fn playback_failure(bass: Option<&str>, fallback: &str) -> String {
+    match bass {
+        Some(error) if error.ends_with("(41)") || error.ends_with("(44)") => {
+            "Podgląd nie obsługuje formatu tego pliku.".to_owned()
+        }
+        Some(error) => error.to_owned(),
+        None => fallback.to_owned(),
+    }
+}
+
 struct CancelableFileWriter {
     file: fs::File,
     cancel_flag: Arc<AtomicBool>,
@@ -4233,7 +4247,7 @@ fn media_preview_worker(
                         Err(error) => {
                             current_id = None;
                             if !cancel_flag.load(Ordering::Acquire) {
-                                set_feedback(window.as_ref(), Snapshot::new(PlaybackStatus::Failed));
+                                set_feedback(window.as_ref(), Snapshot::failed(&error.to_string()));
                                 send_event(MediaPreviewEvent::Error { id, message: error.to_string() });
                             }
                         }
@@ -4294,11 +4308,9 @@ fn media_preview_worker(
                                 continue;
                             }
                             if matches!(source, MediaPreviewSource::Archive { .. }) {
-                                send_event(MediaPreviewEvent::Error {
-                                    id,
-                                    message: "Nie można odtworzyć tego nagrania z archiwum w podglądzie.".to_owned(),
-                                });
-                                set_feedback(window.as_ref(), Snapshot::new(PlaybackStatus::Failed));
+                                let message = playback_failure(bass_error.as_deref(), "Podgląd nie odtwarza tego nagrania z archiwum.");
+                                set_feedback(window.as_ref(), Snapshot::failed(&message));
+                                send_event(MediaPreviewEvent::Error { id, message });
                                 current_id = None;
                                 continue;
                             }
@@ -4322,14 +4334,9 @@ fn media_preview_worker(
                                     });
                                 }
                                 Err(error) => {
-                                    let message = match bass_error {
-                                        Some(bass_error) => {
-                                            format!("{bass_error}; fallback ffplay/mpv: {error}")
-                                        }
-                                        None => error.to_string(),
-                                    };
+                                    let message = playback_failure(bass_error.as_deref(), &error.to_string());
+                                    set_feedback(window.as_ref(), Snapshot::failed(&message));
                                     send_event(MediaPreviewEvent::Error { id, message });
-                                    set_feedback(window.as_ref(), Snapshot::new(PlaybackStatus::Failed));
                                     current_id = None;
                                 }
                             }
@@ -4341,11 +4348,11 @@ fn media_preview_worker(
                         current_id = None;
                     }
                     Err(error) => {
+                        set_feedback(window.as_ref(), Snapshot::failed(&error.to_string()));
                         send_event(MediaPreviewEvent::Error {
                             id,
                             message: error.to_string(),
                         });
-                        set_feedback(window.as_ref(), Snapshot::new(PlaybackStatus::Failed));
                         current_id = None;
                     }
                 }
@@ -6440,7 +6447,7 @@ impl AppState {
                     }
                     MediaPreviewEvent::Error { id, message } if preview.accepts_event(id) => {
                         preview.mark_finished(id);
-                        notifications.push(Err(format!("podgląd multimediów: {message}")));
+                        notifications.push(Err(format!("Nie można odtworzyć. {message}")));
                     }
                     MediaPreviewEvent::FileInspected(request, details) => {
                         file_details.push((request, details));
@@ -6460,7 +6467,8 @@ impl AppState {
             match notification {
                 Ok(message) if self.view_options.audio_announcements => self.notify_non_interrupting(message),
                 Ok(_) => {},
-                Err(message) => self.report_error(message),
+                // A window here would stop the user on every such file in the list.
+                Err(message) => self.notify_non_interrupting(message),
             }
         }
         for (request, details) in file_details {
