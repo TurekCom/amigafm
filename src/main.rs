@@ -20669,7 +20669,11 @@ fn verify_sha256_file(checksum_file: &Path, cancel: &AtomicBool) -> io::Result<C
     if !failed.is_empty() || !missing.is_empty() || !unreadable.is_empty() {
         let mut parts = Vec::new();
         if !failed.is_empty() {
-            parts.push("Suma kontrolna jest niezgodna".to_string());
+            let mut names = failed.iter().take(5).map(String::as_str).collect::<Vec<_>>().join(", ");
+            if failed.len() > 5 {
+                names.push_str(&format!(" i jeszcze {}", failed.len() - 5));
+            }
+            parts.push(format!("Suma kontrolna jest niezgodna: {names}"));
         }
         if !missing.is_empty() {
             parts.push(format!("Nie znaleziono plików: {}", missing.join(", ")));
@@ -24584,6 +24588,21 @@ mod tests {
         verify_sha256_file(&current, &cancel).unwrap();
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 3);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn checksum_verification_names_the_first_changed_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let files: Vec<_> = (1..=7).map(|index| directory.path().join(format!("{index}.txt"))).collect();
+        for file in &files { fs::write(file, b"sample").unwrap(); }
+        let sums = directory.path().join("checksums.sha256");
+        let cancel = AtomicBool::new(false);
+        create_sha256_file(&files, &sums, None, &cancel).unwrap();
+        fs::write(&files[1], b"changed").unwrap();
+        let message = || verify_sha256_file(&sums, &cancel).err().unwrap().to_string();
+        assert_eq!(message(), "Suma kontrolna jest niezgodna: 2.txt");
+        for file in &files { fs::write(file, b"changed").unwrap(); }
+        assert_eq!(message(), "Suma kontrolna jest niezgodna: 1.txt, 2.txt, 3.txt, 4.txt, 5.txt i jeszcze 2");
     }
 
     #[test]
