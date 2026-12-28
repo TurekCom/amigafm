@@ -84,6 +84,7 @@ pub(super) fn save_copy(
     let response = http
         .request_builder(Method::PUT, staged_url.clone())
         .header(IF_NONE_MATCH, "*")
+        .timeout(super::upload_limit(expected.size))
         .body(reqwest::blocking::Body::sized(file, expected.size))
         .send()
         .map_err(|error| staging_error(reqwest_error_to_io(error), &temporary))?;

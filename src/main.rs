@@ -8738,16 +8738,15 @@ impl AppState {
                 return None;
             }
         };
-        if let Some(copy) = self.remote_edits.local_copy(&key) {
-            if !transfer_io::LocalPathState::regular_file(copy).is_ok_and(|state| state.is_some()) {
-                self.notify("Kopia robocza dokumentu WebDAV jest niedostępna");
-                return None;
-            }
+        // The user can delete a working copy. Then the document is downloaded again.
+        if let Some(copy) = self.remote_edits.local_copy(&key)
+            && transfer_io::LocalPathState::regular_file(copy).is_ok_and(|state| state.is_some())
+        {
             return self.settle_webdav_copy(&key, &resource, &display_name(&path)).map(|copy| launch(&copy));
         }
 
         // An existing copy is only read here. The comparison with the server comes later.
-        let saved = remote_edit::is_saved(&key);
+        let saved = remote_edit::is_saved(&key, &path);
         let name = display_name(&path);
         let result = Arc::new(Mutex::new(None));
         let worker_result = result.clone();
@@ -24368,7 +24367,7 @@ fn exit_question(unsent: &[String]) -> Vec<String> {
     let mut lines = vec!["Czy zamknąć program?".to_string()];
     if !unsent.is_empty() {
         lines.push(format!("Serwer WebDAV nie potwierdził zapisu zmian w plikach: {}.", unsent.join(", ")));
-        lines.push("Po zamknięciu programu zmiany zostaną w kopiach roboczych na tym komputerze. Aby do nich wrócić, otwórz te pliki ponownie z serwera.".to_string());
+        lines.push("Po zamknięciu programu zmiany zostaną w kopiach roboczych na tym komputerze. Znajdziesz je w menu Plik, „Kopie robocze WebDAV”. Aby wznowić wysyłanie, otwórz te pliki ponownie z serwera.".to_string());
     }
     lines
 }
