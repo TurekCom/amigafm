@@ -489,7 +489,7 @@ impl AppState {
             .len();
         let hidden = panel.marked.len().saturating_sub(visible_marked);
         let status = if let Some(label) = &panel.filter.preset_label {
-            label.clone()
+            if displayed == 0 { format!("{label}. Brak wyników") } else { label.clone() }
         } else if displayed == 0 {
             "Brak wyników".to_string()
         } else {
@@ -682,6 +682,10 @@ mod tests {
         assert_eq!(panel.folder_count_announcement(ViewOptions::default()), None);
         assert_eq!(panel.folder_count_announcement(enable_count).as_deref(), Some("2 elementy"));
         assert_eq!(app.panel_filter_status(0), "Dokumenty");
+        app.panels[0].filter.set_query("flac".into());
+        app.panels[0].filter.preset_label = Some("Audio".into());
+        app.panels[0].filter.rebuild(&app.panels[0].entries);
+        assert_eq!(app.panel_filter_status(0), "Audio. Brak wyników");
         unsafe {
             DeleteObject(app.font as _);
             DeleteObject(app.background_brush as _);
