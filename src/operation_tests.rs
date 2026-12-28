@@ -731,6 +731,45 @@ fn opening_a_remote_file_does_not_list_it_as_a_folder() {
     assert_eq!(server.count("LIST"), 1);
 }
 
+// Answers each request with the given status and body, then returns the request lines.
+pub(super) fn webdav_replies(replies: Vec<(&'static str, String)>) -> (NetworkResource, thread::JoinHandle<Vec<String>>) {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = format!("http://{}", server.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        replies.into_iter().map(|(status, body)| {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let (mut line, mut size) = (String::new(), 0);
+            while reader.read_line(&mut line).unwrap() > 2 {
+                if let Some((name, value)) = line.split_once(':') && name.eq_ignore_ascii_case("content-length") {
+                    size = value.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            reader.read_exact(&mut vec![0; size]).unwrap();
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            request.trim_end().trim_end_matches(" HTTP/1.1").to_owned()
+        }).collect()
+    });
+    (NetworkResource { host, protocol: NetworkProtocol::WebDav, ..Default::default() }, fixture)
+}
+
+pub(super) fn webdav_listing(href: &str) -> (&'static str, String) {
+    ("207 Multi-Status", format!(
+        "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>{href}</D:href><D:propstat><D:prop><D:getcontentlength>5</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"
+    ))
+}
+
+#[test]
+fn webdav_file_is_not_a_folder_even_when_its_listing_succeeds() {
+    let (resource, server) = webdav_replies(vec![webdav_listing("/plik.txt")]);
+    let remote = resource.as_remote_location().unwrap();
+    assert!(!remote_path_is_directory(&remote, Path::new("/plik.txt")).unwrap());
+    assert_eq!(server.join().unwrap(), ["PROPFIND /plik.txt"]);
+}
+
 #[test]
 fn http_listing_rejects_a_recording_before_reading_its_body() {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();

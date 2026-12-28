@@ -16828,8 +16828,10 @@ fn local_path_is_directory(path: &Path) -> bool {
 fn remote_client_path_is_directory(client: &mut RemoteClient, path: &Path) -> io::Result<bool> {
     match client.stat(path) {
         Ok(entry) if entry.is_dir() => return Ok(true),
-        // FTP already named the type, and many servers answer LIST for a file as well.
-        Ok(entry) if entry.is_file() && matches!(client, RemoteClient::Ftp(_)) => return Ok(false),
+        // FTP and WebDAV already named the type, and many servers list a file as well.
+        Ok(entry) if entry.is_file() && matches!(client, RemoteClient::Ftp(_) | RemoteClient::WebDav(..)) => {
+            return Ok(false);
+        }
         Ok(_) => {}
         Err(error) if is_not_found_error(&error) => return Ok(false),
         Err(error) => return Err(error),
