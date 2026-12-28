@@ -2954,6 +2954,8 @@ impl SearchDialogState {
 
 struct NetworkDialogState {
     owner: HWND,
+    accept_label: &'static str,
+    taken: Vec<String>,
     dropdown_selection: Option<(HWND, usize)>,
     initial: NetworkResource,
     result: Option<NetworkResource>,
@@ -8235,6 +8237,13 @@ impl AppState {
         }
     }
 
+    fn network_keys_except(&self, edited: Option<&str>) -> Vec<String> {
+        self.settings.network_resources.iter()
+            .map(NetworkResource::stable_key)
+            .filter(|key| Some(key.as_str()) != edited)
+            .collect()
+    }
+
     unsafe fn edit_selected_network_resource(&mut self, panel_index: usize) {
         let Some(existing) = self.selected_network_resource(panel_index) else {
             self.notify("wybierz zapisane połączenie sieciowe");
@@ -8243,7 +8252,8 @@ impl AppState {
         let old_key = existing.stable_key();
         self.set_status(EDIT_NETWORK_CONNECTION_LABEL);
         let Some(updated) =
-            show_network_connection_dialog(self.hwnd, EDIT_NETWORK_CONNECTION_LABEL, Some(existing.clone()))
+            show_network_connection_dialog(self.hwnd, EDIT_NETWORK_CONNECTION_LABEL, "Zapisz",
+                Some(existing.clone()), self.network_keys_except(Some(&old_key)))
         else {
             self.notify("anulowano");
             return;
@@ -8314,7 +8324,8 @@ impl AppState {
 
     unsafe fn show_network_resource_dialog(&mut self, initial: Option<NetworkResource>) {
         self.set_status(ADD_NETWORK_CONNECTION_LABEL);
-        if let Some(resource) = show_network_connection_dialog(self.hwnd, ADD_NETWORK_CONNECTION_LABEL, initial)
+        if let Some(resource) = show_network_connection_dialog(self.hwnd, ADD_NETWORK_CONNECTION_LABEL, "Dodaj",
+            initial, self.network_keys_except(None))
         {
             self.add_network_resource(resource);
         } else {
@@ -12070,7 +12081,7 @@ unsafe extern "system" fn network_dialog_proc(
             let ok_hwnd = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
-                wide("Dodaj").as_ptr(),
+                wide(state.accept_label).as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
                 350,
                 row,
@@ -12239,6 +12250,17 @@ unsafe extern "system" fn network_dialog_proc(
                                 .to_string(),
                             anonymous: is_button_checked(state.anonymous_hwnd),
                         };
+                        if state.taken.contains(&resource.stable_key()) {
+                            const TAKEN: &str = "Połączenie z tym adresem i katalogiem jest już na liście. Zmień adres, typ zasobu lub domyślny katalog.";
+                            let mut lines = state.prompt_lines.clone();
+                            lines[0] = TAKEN.to_owned();
+                            populate_listbox_lines(state.info_hwnd, &lines);
+                            SetFocus(state.host_hwnd);
+                            if let Some(app) = app_state_mut(state.owner) {
+                                app.nvda.speak(TAKEN);
+                            }
+                            return 0;
+                        }
                         state.result = Some(resource);
                         state.accepted = true;
                     }
@@ -14537,11 +14559,15 @@ unsafe fn show_search_dialog(
 unsafe fn show_network_connection_dialog(
     owner: HWND,
     title: &str,
+    accept_label: &'static str,
     initial: Option<NetworkResource>,
+    taken: Vec<String>,
 ) -> Option<NetworkResource> {
     let initial = initial.unwrap_or_default();
     let mut state = Box::new(NetworkDialogState {
         owner,
+        accept_label,
+        taken,
         dropdown_selection: None,
         initial,
         result: None,
