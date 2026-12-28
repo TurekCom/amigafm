@@ -199,6 +199,7 @@ impl RecycleBin {
     }
 
     fn move_to_bin(&self, path: &Path) -> io::Result<IShellItem> {
+        let _released = super::panel_watch::release_below(path);
         let parent = local_parent(path)
             .ok_or_else(|| io::Error::other("Kosz Windows jest niedostępny dla tej ścieżki"))?;
         let parent = shell_item(parent)?;

@@ -240,7 +240,12 @@ impl AppState {
 
     pub(super) unsafe fn convert_panel_documents(&mut self, panel_index: usize) {
         match self.panel_conversion_sources(panel_index) {
-            Ok((origin, files)) => self.convert_sources(self.hwnd, panel_index, origin, files, true),
+            Ok((origin, files)) => {
+                let paths: Vec<_> = files.iter().map(|file| file.path.clone()).collect();
+                if self.unlock_panel_items(panel_index, &paths) {
+                    self.convert_sources(self.hwnd, panel_index, origin, files, true);
+                }
+            }
             Err(message) => self.notify(message),
         }
     }

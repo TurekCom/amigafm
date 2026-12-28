@@ -823,6 +823,9 @@ impl AppState {
     unsafe fn show_preview_for_entry(
         &mut self, panel_index: usize, location: &PanelLocation, entry: &PanelEntry, select_output: bool,
     ) {
+        if matches!(location, PanelLocation::Archive(_)) && !self.unlock_panel_items(panel_index, entry.path.as_slice()) {
+            return;
+        }
         let path = entry.link_target.as_deref().or(entry.path.as_deref());
         if let Some((path, format)) = path.and_then(|path| Format::for_path(path).map(|format| (path, format)))
             && format != Format::PlainText

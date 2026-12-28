@@ -83,7 +83,7 @@ pub(super) fn create_archive_folder(archive: &ArchiveLocation, name: &str, cance
     Ok(undo)
 }
 
-fn rename_archive_member(
+pub(super) fn rename_archive_member(
     archive: &ArchiveLocation, source: &Path, name: &str, cancel: &AtomicBool,
 ) -> io::Result<ArchiveRewind> {
     file_apps::validate_filename(name).map_err(io::Error::other)?;
@@ -109,7 +109,7 @@ fn rename_archive_member(
     Ok(undo)
 }
 
-fn delete_archive_members(archive: &ArchiveLocation, members: &[PathBuf], cancel: &AtomicBool) -> io::Result<ArchiveRewind> {
+pub(super) fn delete_archive_members(archive: &ArchiveLocation, members: &[PathBuf], cancel: &AtomicBool) -> io::Result<ArchiveRewind> {
     let destination = editable_path(archive)?;
     let members: Vec<_> = members.iter().map(|path| normalize_archive_inner_path(path)).collect();
     let first = members.first().ok_or_else(|| io::Error::other("Brak pozycji do usunięcia"))?.clone();
@@ -261,6 +261,12 @@ impl AppState {
             Ok(targets) => targets,
             Err(message) => return self.notify(message),
         };
+        // Removing files from a solid block means packing the others again.
+        if archive.archive_path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("7z"))
+            && !self.unlock_panel_items(panel, &[])
+        {
+            return;
+        }
         let info = vec![
             format!("Usuń z archiwum {}", confirmation_items(&targets)),
             format!("Archiwum {}{}", archive.archive_path.display(), archive_internal_display_path(&archive.inside_path)),

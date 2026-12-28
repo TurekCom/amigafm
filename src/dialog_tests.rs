@@ -71,6 +71,17 @@ impl Form {
     }
 }
 
+// The next dialog opened by the same thread after this one has closed.
+fn next_dialog(earlier: &Form, first_focus: i32) -> Form {
+    let mut form = Form { window: null_mut(), thread: earlier.thread };
+    wait_for("another dialog", || unsafe {
+        EnumThreadWindows(form.thread, Some(first_window), (&mut form.window as *mut HWND) as LPARAM);
+        let first = form.control(first_focus);
+        form.window != earlier.window && !first.is_null() && focus_of(form.thread) == first
+    });
+    form
+}
+
 // Runs a dialog in its own thread and drives it with the keys its message loop receives.
 fn drive<T: Send + 'static>(first_focus: i32, open: impl FnOnce() -> T + Send + 'static, steps: impl FnOnce(&Form)) -> T {
     let (ready, launched) = mpsc::channel();
@@ -292,4 +303,68 @@ fn search_form_shows_the_reason_first_and_confirms_from_its_instructions() {
         form.press(VK_RETURN);
     });
     assert!(matches!(result, Some(SearchDialogResult::Search { pattern, recursive: true }) if pattern == "*.txt"));
+}
+
+#[test]
+#[ignore = "wymaga 7-Zip"]
+fn protected_archive_asks_until_the_password_fits_and_escape_returns_to_its_folder() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::write(folder.path().join("tajne.txt"), b"tajne").unwrap();
+    let archive = folder.path().join("Sejf.7z");
+    let output = Command::new(seven_zip_executable().unwrap()).current_dir(folder.path())
+        .args(["a", "-pdobre", "-mhe=on", "Sejf.7z", "tajne.txt"]).creation_flags(CREATE_NO_WINDOW_FLAG).output().unwrap();
+    assert!(output.status.success());
+    let open = |archive: PathBuf, before: Option<PathBuf>| move || unsafe {
+        let _ = register_class(INPUT_DIALOG_CLASS, Some(input_dialog_proc));
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        let parent = CreateWindowExW(0, wide("STATIC").as_ptr(), null(), 0, 0, 0, 800, 600,
+            null_mut(), null_mut(), GetModuleHandleW(null()), null());
+        app.hwnd = parent;
+        app.create_controls().unwrap();
+        for location in before.map(PanelLocation::Filesystem).into_iter()
+            .chain([PanelLocation::Archive(ArchiveLocation::root(archive.clone()))])
+        {
+            app.panels[0].location = location;
+            app.start_panel_load(0, None);
+            while app.panels[0].loading {
+                app.process_panel_load_messages();
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let known = archive_password::is_known(&archive);
+        let names: Vec<_> = app.panels[0].entries.iter().map(|entry| entry.name.clone()).collect();
+        let selected = app.panels[0].selected_entry().unwrap().name.clone();
+        let inside = matches!(app.panels[0].location, PanelLocation::Archive(_));
+        // Leaving the archive forgets its password.
+        app.panels[0].location = PanelLocation::Drives;
+        app.start_panel_load(0, None);
+        let forgotten = !archive_password::is_known(&archive);
+        DestroyWindow(parent);
+        DeleteObject(app.font as _);
+        DeleteObject(app.background_brush as _);
+        (inside, known, forgotten, names, selected)
+    };
+    let (inside, known, forgotten, names, _) = drive(ID_DIALOG_EDIT, open(archive.clone(), None), |form| {
+        form.type_into(ID_DIALOG_EDIT, "złe");
+        form.press(VK_RETURN);
+        let again = next_dialog(form, ID_DIALOG_EDIT);
+        again.wait_line("Hasło jest nieprawidłowe");
+        assert_eq!(unsafe { read_window_text(again.control(ID_DIALOG_EDIT)) }, "");
+        again.type_into(ID_DIALOG_EDIT, "dobre");
+        again.press(VK_RETURN);
+    });
+    assert!(inside && known && forgotten);
+    assert!(names.contains(&"tajne.txt".to_owned()));
+
+    let (inside, known, _, _, selected) = drive(ID_DIALOG_EDIT, open(archive.clone(), None), |form| form.press(VK_ESCAPE));
+    assert!(!inside && !known);
+    assert_eq!(selected, "Sejf.7z");
+
+    // Opened from another place, for example from favorites, it returns there.
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::write(elsewhere.path().join("inny.txt"), b"").unwrap();
+    let before = Some(elsewhere.path().to_path_buf());
+    let (inside, known, _, names, _) = drive(ID_DIALOG_EDIT, open(archive, before), |form| form.press(VK_ESCAPE));
+    assert!(!inside && !known);
+    assert!(names.contains(&"inny.txt".to_owned()) && !names.contains(&"Sejf.7z".to_owned()), "{names:?}");
 }

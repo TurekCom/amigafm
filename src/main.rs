@@ -14,6 +14,8 @@ mod archive_edit;
 mod archive_incoming;
 mod archive_listing;
 mod archive_move;
+mod archive_omitted;
+mod archive_password;
 mod cloud_folders;
 mod changed_files;
 mod clipboard_files;
@@ -35,6 +37,7 @@ mod file_results;
 mod failed_items;
 mod file_undo;
 mod legacy_word_preview;
+mod lost_place;
 mod media_window;
 mod markdown_export;
 mod name_jump;
@@ -3276,6 +3279,7 @@ struct PanelLoadMessage {
     stale: bool,
     sort: PanelSort,
     error: Option<io::Error>,
+    lost_place: Option<lost_place::LostPlace>,
 }
 
 #[derive(Clone)]
@@ -3447,6 +3451,8 @@ enum ConflictBackup {
     Server,
     /// Without the Recycle Bin: other volumes, shares, downloads and administrator rights.
     Permanent,
+    /// An entry of an archive. The other entries stay.
+    Archive,
     Cloud,
     Recycled,
     Undoable,
@@ -3459,6 +3465,7 @@ impl ConflictBackup {
             Self::Folder => Some("Tego folderu nie można zastąpić, bo zniknęłaby jego zawartość."),
             Self::Server => Some("Po wybraniu Zastąp poprzednia wersja zostanie trwale usunięta z serwera. Nie będzie można jej przywrócić."),
             Self::Permanent => Some("Po wybraniu Zastąp poprzednia wersja zostanie trwale usunięta, bez Kosza Windows. Ctrl+Z jej nie przywróci."),
+            Self::Archive => Some("Po wybraniu Zastąp nowa wersja zajmie w archiwum miejsce poprzedniej."),
             Self::Cloud => Some("Po zastąpieniu pliku Amiga spróbuje przenieść poprzednią wersję do Kosza. Jeśli się nie uda, zachowa ją obok pod inną nazwą."),
             Self::Recycled => Some("Po wybraniu Zastąp poprzednia wersja trafi do Kosza Windows."),
             Self::Undoable => Some("Po wybraniu Zastąp poprzednia wersja trafi do Kosza Windows. Ctrl+Z może ją przywrócić."),
@@ -5181,6 +5188,7 @@ impl AppState {
                 std::mem::take(&mut panel.entries)
             }
         });
+        let left_archive = panel.archive_listing.shown_archive();
         let archive_listing = panel.archive_listing.for_load(&location);
         panel.loading = true;
         panel.partition_status = None;
@@ -5199,6 +5207,10 @@ impl AppState {
             self.update_media_preview_for_focus();
         }
 
+        if let Some(archive) = left_archive.filter(|archive| !self.shows_archive_file(archive)) {
+            archive_password::forget(&archive);
+        }
+
         let favorites = match &location {
             PanelLocation::FavoriteDirectories => self.settings.favorites.directories.clone(),
             PanelLocation::FavoriteFiles => self.settings.favorites.files.clone(),
@@ -5213,11 +5225,12 @@ impl AppState {
             let cancel = load_token.flag();
             let sortable = location.can_sort();
             // Subscribe before reading so changes during the initial scan are not lost.
-            let watch = match &location {
+            let subscribe = || match &location {
                 PanelLocation::Filesystem(path) if auto_refresh_local && search.is_none() =>
                     panel_watch::Watch::open(path),
                 _ => None,
             };
+            let mut watch = subscribe();
             let mut partition_status = None;
             let mut search_report = None;
             let result = if let Some(mut rows) = cached {
@@ -5250,10 +5263,23 @@ impl AppState {
                         rows
                     }),
                     PanelLocation::Remote(remote) => read_remote_entries(remote),
-                    PanelLocation::Filesystem(path) => {
-                        read_filesystem_entries(path, show_hidden, cancel)
-                    }
+                    PanelLocation::Filesystem(path) => lost_place::read_with_retry(
+                        || {
+                            if watch.is_none() {
+                                watch = subscribe();
+                            }
+                            read_filesystem_entries(path, show_hidden, cancel)
+                        },
+                        || load_token.pause(lost_place::RETRY_DELAY),
+                    ),
                 }
+            };
+            let mut lost_place = match (&result, &location) {
+                (Err(error), PanelLocation::Filesystem(path)) if !cancel.load(Ordering::Relaxed) =>
+                    lost_place::LostPlace::find(path, error, lost_place::can_be_read),
+                (Err(_), PanelLocation::Archive(archive)) if !cancel.load(Ordering::Relaxed) =>
+                    lost_place::LostPlace::find_archive(&archive.archive_path, lost_place::can_be_read),
+                _ => None,
             };
             let mut send = |entries, first_chunk, last_chunk, error, automatic, sort| {
                 !cancel.load(Ordering::Relaxed)
@@ -5270,6 +5296,7 @@ impl AppState {
                             stale,
                             sort,
                             error,
+                            lost_place: lost_place.take(),
                         })
                         .is_ok()
                     && unsafe { PostMessageW(hwnd as HWND, WM_PANEL_LOAD_EVENT, 0, 0) != 0 }
@@ -5319,6 +5346,11 @@ impl AppState {
                 return;
             }
 
+            if let Some(problem) = message.error.as_ref().and_then(archive_password::problem) {
+                self.unlock_loading_panel(message.panel_index, problem);
+                return;
+            }
+
             if let Some(cause) = message.error {
                 let error = cause.to_string();
                 let favorite = self.panels[message.panel_index].pending_location_name.take();
@@ -5364,6 +5396,10 @@ impl AppState {
                             "poprzednia lokalizacja panelu jest niedostępna, pokazuję dyski",
                         );
                     }
+                    return;
+                }
+                if let Some(lost) = message.lost_place {
+                    self.leave_lost_place(message.panel_index, lost, favorite);
                     return;
                 }
                 let panel = &mut self.panels[message.panel_index];
@@ -6239,6 +6275,11 @@ impl AppState {
                 return;
             }
         };
+        if matches!(source, MediaPreviewSource::Archive { .. })
+            && !self.unlock_panel_items(panel_index, entry.path.as_slice())
+        {
+            return;
+        }
         if let Some(preview) = &mut self.media_preview {
             preview.play(source);
         } else {
@@ -7253,6 +7294,13 @@ impl AppState {
         } else {
             destination_dir.display().to_string()
         };
+        if let Some(reason) = transfer_destinations::same_folder(
+            &targets, source_remote.as_ref(), &destination_dir, destination_remote.as_ref(),
+            source_panel_index.is_some_and(|index| Some(1 - index) == destination_panel_index),
+        ) {
+            self.notify(reason);
+            return HashSet::new();
+        }
 
         let Some(transfer_preparation::TransferSources {
             counts,
@@ -9036,6 +9084,10 @@ impl AppState {
             self.notify(message);
             return None;
         }
+        // Only the archive in the active panel can be the source.
+        if !self.unlock_panel_items(self.active_panel, &[item.to_path_buf()]) {
+            return None;
+        }
         let (target, temporary_dir) = match destination {
             Some(target) => (target, None),
             None => match unique_temp_file_path("AmigaFmNativeArchive", "open") {
@@ -9109,19 +9161,35 @@ impl AppState {
             destinations.sort();
             destinations.dedup();
         }
-        let destination_label = match destinations.as_slice() {
-            [single] => single.display().to_string(),
-            _ => "obok każdego archiwum".to_string(),
-        };
+        let destination_label = extraction_target_label(&jobs, matches!(mode, ExtractMode::NamedFolder), &destinations);
         let mut counts = ItemCounts::default();
         let mut job_summaries = Vec::new();
+        let _passwords = archive_password::ForgetLater(jobs.iter().map(|job| job.archive_path.clone())
+            .filter(|archive| !self.shows_archive_file(archive)).collect());
         for job in &jobs {
-            let listing = match self.panels[panel_index].archive_listing.current(&job.archive_path) {
-                Some(listing) => Ok(listing),
-                None => parse_archive_list(&job.archive_path).map(Arc::new),
+            let listing = loop {
+                let listing = match self.panels[panel_index].archive_listing.current(&job.archive_path) {
+                    Some(listing) => Ok(listing),
+                    None => parse_archive_list(&job.archive_path).map(Arc::new),
+                };
+                match listing {
+                    Err(error) if let Some(problem) = archive_password::problem(&error) => {
+                        if !self.ask_archive_password(&job.archive_path, problem) {
+                            self.notify("anulowano");
+                            return;
+                        }
+                    }
+                    listing => break listing,
+                }
             };
-            match listing.map(|listing| archive_extract_counts(&listing, &job.items)) {
-                Ok(summary) => {
+            match listing {
+                Ok(listing) => {
+                    let encrypted = listing.iter()
+                        .any(|item| item.encrypted && archive_item_matches_selection(&item.path, &job.items));
+                    if !self.unlock_archive(&job.archive_path, encrypted) {
+                        return;
+                    }
+                    let summary = archive_extract_counts(&listing, &job.items);
                     counts.add(summary);
                     job_summaries.push((job.clone(), summary));
                 }
@@ -9132,7 +9200,10 @@ impl AppState {
             }
         }
         let lines = vec![
-            format!("Archiwa: {}", pluralized_elements(jobs.len())),
+            match jobs.as_slice() {
+                [job] => format!("Archiwum: {}", display_name(&job.archive_path)),
+                _ => format!("Archiwa: {}", pluralized_elements(jobs.len())),
+            },
             format!("Cel: {destination_label}"),
             format!("Obiekty: {}", counts_description(counts)),
             format!("Rozmiar: {}", format_bytes(counts.bytes)),
@@ -9158,7 +9229,7 @@ impl AppState {
             "wypakowywanie",
             "Przygotowanie operacji.",
             None,
-            destinations.first().map(PathBuf::as_path),
+            jobs.first().map(|job| job.destination.as_path()),
             ItemCounts::default(),
             counts,
             Duration::default(),
@@ -9404,6 +9475,8 @@ impl AppState {
         let worker_targets = targets.clone();
         let worker_options = options.clone();
         let worker_output = output_path.clone();
+        let omitted = Arc::new(Mutex::new(archive_omitted::Omitted::default()));
+        let worker_omitted = omitted.clone();
         let initial_lines = build_progress_lines(
             "tworzenie archiwum",
             "Przygotowanie operacji.",
@@ -9443,15 +9516,21 @@ impl AppState {
                     source_counts,
                     &mut progress,
                 ) {
-                    Ok(()) => {
+                    Ok(omitted) => {
+                        let status = if omitted.is_empty() {
+                            "Tworzenie archiwum ukończone.".to_owned()
+                        } else {
+                            format!("{}.", omitted.summary())
+                        };
+                        *worker_omitted.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = omitted;
                         progress.set_processed(
                             progress_total,
-                            "Tworzenie archiwum ukończone.",
+                            &status,
                             None,
                             Some(&worker_output),
                         );
                         progress.finish(
-                            "Tworzenie archiwum ukończone.",
+                            &status,
                             String::new(),
                             WorkerOutcome::Success,
                         );
@@ -9488,7 +9567,13 @@ impl AppState {
                         }
                     }
                 }
-                self.notify_result("tworzenie archiwum ukończone");
+                let omitted = std::mem::take(&mut *omitted.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                if omitted.is_empty() {
+                    self.notify_result("tworzenie archiwum ukończone");
+                } else {
+                    self.set_status(omitted.summary());
+                    show_info_prompt(self.hwnd, "Wynik tworzenia archiwum", omitted.lines(&output_path, &base_dir), Some(&self.nvda));
+                }
             }
             WorkerOutcome::Canceled => self.notify("anulowano"),
             WorkerOutcome::Error(message) => self.set_status(message),
@@ -10362,7 +10447,10 @@ impl AppState {
         let passive = 1 - panel_index;
         let same_folder = match (&self.panels[panel_index].location, &self.panels[passive].location) {
             (PanelLocation::Filesystem(left), PanelLocation::Filesystem(right)) =>
-                left == right || deleted.iter().any(|path| self.panels[passive].includes_local_path(path)),
+                left == right || deleted.iter().any(|path| self.panels[passive].includes_local_path(path)
+                    || self.panels[passive].is_within(path)),
+            (PanelLocation::Filesystem(_), PanelLocation::Archive(_)) =>
+                deleted.iter().any(|path| self.panels[passive].is_within(path)),
             (PanelLocation::Remote(left), PanelLocation::Remote(right)) => {
                 left.path == right.path && left.resource.stable_key() == right.resource.stable_key()
             }
@@ -10864,6 +10952,9 @@ impl AppState {
             self.notify("źródłem musi być lokalny katalog");
             return;
         };
+        if !self.unlock_panel_items(archive_panel_index, &[]) {
+            return;
+        }
         let destination = format!(
             "{}{}",
             archive.archive_path.display(),
@@ -10893,8 +10984,12 @@ impl AppState {
             move |window, sender, canceled, conflicts| {
                 let mut progress = ProgressReporter::new(sender, window, canceled, "dodawanie do archiwum",
                     ItemCounts::default(), conflicts);
-                match archive_incoming::add_to_existing(&archive, &targets, &base_dir, move_mode, &progress.cancel_flag) {
+                let canceled = progress.cancel_flag.clone();
+                let added = archive_incoming::add_to_existing(&archive, &targets, &base_dir, move_mode, &canceled,
+                    &mut |taken, details| progress.request_conflict(taken, true, ConflictBackup::Archive, details));
+                match added {
                     Ok(result) => {
+                        result.renamed.iter().for_each(|path| progress.record_numbered_copy(path));
                         *worker_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = result;
                         progress.finish("Archiwum zapisano", String::new(), WorkerOutcome::Success);
                     }
@@ -10910,8 +11005,10 @@ impl AppState {
         );
         match outcome {
             Ok(WorkerOutcome::Success) => {
-                let result = std::mem::take(&mut *report.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-                if let Err(error) = self.refresh_panel_after_mutation(archive_panel_index, None) {
+                let mut result = std::mem::take(&mut *report.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                if result.added > 0
+                    && let Err(error) = self.refresh_panel_after_mutation(archive_panel_index, None)
+                {
                     self.report_error(error);
                 }
                 if !result.moved.is_empty() {
@@ -10922,11 +11019,21 @@ impl AppState {
                         self.report_error(error);
                     }
                 }
+                if result.kept.is_empty() {
+                    if result.added == 1 && result.skipped == 0 {
+                        self.notify_extra_result(if move_mode { "Przeniesiono do archiwum" } else { "Dodano do archiwum" });
+                    } else {
+                        self.notify_result(result.summary(move_mode));
+                    }
+                }
                 let count = result.history.len();
                 let kind = if count > 1 { file_undo::Kind::MoveIntoArchive } else { file_undo::Kind::CopyIntoArchive };
-                self.file_undo.record(kind, result.history, count);
+                self.file_undo.record(kind, std::mem::take(&mut result.history), count);
                 if !result.kept.is_empty() {
                     let mut lines = vec!["Archiwum zapisano. Zachowano poniższe źródła.".to_string()];
+                    if result.skipped > 0 {
+                        lines.insert(0, format!("{}.", result.summary(move_mode)));
+                    }
                     lines.extend(result.kept);
                     show_info_prompt(self.hwnd, "Wynik przenoszenia do archiwum", lines, Some(&self.nvda));
                 }
@@ -15924,7 +16031,7 @@ mod conflict_policy_tests {
     #[test]
     fn the_default_button_never_replaces_or_joins() {
         use ConflictBackup::*;
-        for backup in [Merge, Folder, Server, Permanent, Cloud, Recycled, Undoable] {
+        for backup in [Merge, Folder, Server, Permanent, Archive, Cloud, Recycled, Undoable] {
             for (can_keep_both, applying_to_all) in [(true, false), (false, false), (true, true), (false, true)] {
                 let buttons = conflict_buttons(can_keep_both, backup, applying_to_all);
                 let defaults: Vec<_> = buttons.iter().filter(|button| button.is_default).map(|button| button.id).collect();
@@ -20022,6 +20129,8 @@ struct ArchiveListItem {
     created_label: Option<String>,
     modified_label: Option<String>,
     checksum: Option<String>,
+    encrypted: bool,
+    solid_block: Option<u32>,
     safe_local_member: bool,
     has_relative_name: bool,
 }
@@ -20094,7 +20203,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    seven_zip_command()?.args(args).output()
+    run_cancelable_7z(seven_zip_command()?.args(args), &AtomicBool::new(false), None, |_| {})
 }
 
 fn run_7z_checked<I, S>(args: I) -> io::Result<String>
@@ -20117,6 +20226,9 @@ fn check_7z_status(output: &Output) -> io::Result<()> {
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(error) = archive_password::explain(&stderr, &stdout) {
+            return Err(error);
+        }
         Err(io::Error::other(if !stderr.trim().is_empty() {
             stderr.trim().to_string()
         } else if !stdout.trim().is_empty() {
@@ -20236,6 +20348,25 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_7z_with_progress(args, progress, status, current, destination, base_counts, phase_counts, check_7z_status)
+}
+
+// The last argument decides which results of 7-Zip are errors.
+#[allow(clippy::too_many_arguments)]
+fn run_7z_with_progress<I, S, T>(
+    args: I,
+    progress: &mut ProgressReporter,
+    status: &str,
+    current: Option<&Path>,
+    destination: Option<&Path>,
+    base_counts: ItemCounts,
+    phase_counts: ItemCounts,
+    accept: impl FnOnce(&Output) -> io::Result<T>,
+) -> io::Result<T>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let mut progress_tail = String::new();
     progress.set_processed(base_counts, status, current, destination);
     progress.force_update();
@@ -20256,10 +20387,10 @@ where
             progress.send_update_if_due(false);
         }
     })?;
-    check_7z_status(&output)?;
+    let accepted = accept(&output)?;
     progress.set_processed(base_counts.added(phase_counts), status, current, destination);
     progress.force_update();
-    Ok(())
+    Ok(accepted)
 }
 
 fn run_cancelable_7z(
@@ -20271,7 +20402,12 @@ fn run_cancelable_7z(
     if cancel.load(Ordering::Relaxed) {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    let mut child = command.stdin(Stdio::null()).spawn()?;
+    let input = archive_password::input_for(command);
+    let mut child = command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).spawn()?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        // 7-Zip can end without asking.
+        let _ = stdin.write_all(input.as_bytes());
+    }
 
     let stdout = child.stdout.take();
     let stderr = child
@@ -20613,6 +20749,17 @@ fn extract_archive_items_to_dir_progress(
     }
 }
 
+// Unpacking into named folders creates one folder per archive under the given place.
+fn extraction_target_label(jobs: &[ArchiveExtractJob], named_folders: bool, folders: &[PathBuf]) -> String {
+    match (jobs, folders) {
+        ([job], _) => job.destination.display().to_string(),
+        (_, [folder]) if named_folders => format!("osobne foldery w {}", folder.display()),
+        (_, [folder]) => folder.display().to_string(),
+        _ if named_folders => "osobne foldery obok archiwów".to_string(),
+        _ => "obok każdego archiwum".to_string(),
+    }
+}
+
 fn archive_extraction_summary(status: &str, tally: transfer_io::ExtractionTally) -> String {
     let mut result = status.to_owned();
     if tally.saved > 0 {
@@ -20663,6 +20810,7 @@ fn stage_archive_update(
             return Err(io::ErrorKind::Interrupted.into());
         }
         let output = payload.with_extension(extension);
+        let _password = original.and_then(|original| archive_password::share(original, &output));
         write(original, &output)?;
         transfer_io::rename_new(&output, payload)?;
         if cancel.load(Ordering::Relaxed) {
@@ -20697,6 +20845,13 @@ fn archive_add_command(
     command.current_dir(base_dir);
     command.arg("a").arg("-sse").args(options);
     if let Some(original) = original {
+        // New files in a protected archive have to be protected too.
+        if archive_password::is_known(original) {
+            command.arg("-p");
+            if original.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("zip")) {
+                command.arg("-mem=AES256");
+            }
+        }
         // Write the updated archive to a separate file without modifying the base archive.
         let mut output_spec = std::ffi::OsString::from("-u!");
         output_spec.push(output.as_os_str());
@@ -20778,16 +20933,66 @@ fn archive_password_error(encrypted: bool, has_password: bool) -> Option<&'stati
 
 // 7-Zip would update an archive that already has this name.
 fn archive_name_error(output: &Path, split: bool) -> Option<String> {
-    let mut first_part = output.as_os_str().to_owned();
-    first_part.push(".001");
-    for path in [Some(output), split.then_some(Path::new(&first_part))].into_iter().flatten() {
-        match transfer_io::path_exists(path) {
-            Ok(false) => {}
-            Ok(true) => return Some(format!("Nazwa {} jest zajęta. Wpisz inną nazwę.", display_name(path))),
-            Err(error) => return Some(format!("Nie można użyć tej nazwy. {error}")),
+    let taken = match transfer_io::path_exists(output) {
+        Ok(true) => Ok(Some(output.to_path_buf())),
+        Ok(false) if split => archive_volumes(output).map(|volumes| volumes.into_iter().min()),
+        Ok(false) => Ok(None),
+        Err(error) => Err(error),
+    };
+    match taken {
+        Ok(None) => None,
+        Ok(Some(path)) => Some(format!("Nazwa {} jest zajęta. Wpisz inną nazwę.", display_name(&path))),
+        Err(error) => Some(format!("Nie można użyć tej nazwy. {error}")),
+    }
+}
+
+// The parts of a split archive: its name followed by .001, .002 and so on.
+// 7-Zip adds .tmp to the parts it has not finished.
+fn archive_volumes(output: &Path) -> io::Result<Vec<PathBuf>> {
+    let (Some(parent), Some(name)) = (output.parent(), output.file_name()) else { return Ok(Vec::new()); };
+    let entries = match fs::read_dir(parent) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut volumes = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        let part = if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("tmp")) {
+            path.with_extension("")
+        } else {
+            path.clone()
+        };
+        if split_part_number(&part).is_some() && part.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case(name)) {
+            volumes.push(path);
         }
     }
-    None
+    Ok(volumes)
+}
+
+// The name was free when packing started, so these files are the unfinished result.
+fn discard_unfinished_archive(output: &Path, split: bool, error: io::Error) -> io::Error {
+    let mut left = Vec::new();
+    match archive_volumes(output) {
+        Ok(volumes) if split => left = volumes,
+        Err(_) if split => left.push(output.with_added_extension("001")),
+        _ => {}
+    }
+    left.push(output.to_path_buf());
+    // An antivirus scanner can hold a new file for a moment.
+    for attempt in 0..10 {
+        left.retain(|path| !matches!(fs::remove_file(path).map_err(|error| error.kind()),
+            Ok(()) | Err(io::ErrorKind::NotFound)));
+        if left.is_empty() {
+            return error;
+        }
+        if attempt < 9 {
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+    let reason = if is_canceled_io_error(&error) { "Anulowano tworzenie archiwum".to_string() } else { error.to_string() };
+    io::Error::other(format!(
+        "{}. Nie udało się usunąć niepełnego pliku {}", reason.trim_end_matches('.'), display_name(&left[0]),
+    ))
 }
 
 fn create_archive_with_7z_progress(
@@ -20796,7 +21001,7 @@ fn create_archive_with_7z_progress(
     options: &ArchiveCreateOptions,
     source_counts: ItemCounts,
     progress: &mut ProgressReporter,
-) -> io::Result<()> {
+) -> io::Result<archive_omitted::Omitted> {
     if targets.is_empty() {
         return Err(io::Error::other("brak elementów do archiwizacji"));
     }
@@ -20806,30 +21011,33 @@ fn create_archive_with_7z_progress(
     {
         return Err(io::Error::other(reason));
     }
-    if let Some(reason) = archive_name_error(output_path, !options.volume_size.trim().is_empty()) {
+    let split = !options.volume_size.trim().is_empty();
+    if let Some(reason) = archive_name_error(output_path, split) {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, reason));
     }
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    if options.format.compressed_tar_codec().is_some() {
-        return create_compressed_tar_archive_progress(
+    let result = if options.format.compressed_tar_codec().is_some() {
+        create_compressed_tar_archive_progress(
             output_path,
             targets,
             options,
             source_counts,
             progress,
-        );
-    }
-    create_direct_7z_archive_progress(
-        output_path,
-        targets,
-        options,
-        ItemCounts::default(),
-        source_counts,
-        progress,
-        "Trwa tworzenie archiwum.",
-    )
+        )
+    } else {
+        create_direct_7z_archive_progress(
+            output_path,
+            targets,
+            options,
+            ItemCounts::default(),
+            source_counts,
+            progress,
+            "Trwa tworzenie archiwum.",
+        )
+    };
+    result.map_err(|error| discard_unfinished_archive(output_path, split, error))
 }
 
 fn archive_create_progress_total(source_counts: ItemCounts, format: ArchiveFormat) -> ItemCounts {
@@ -20851,15 +21059,17 @@ fn create_direct_7z_archive_progress(
     phase_counts: ItemCounts,
     progress: &mut ProgressReporter,
     status: &str,
-) -> io::Result<()> {
+) -> io::Result<archive_omitted::Omitted> {
     let mut args = vec![
         OsStringLike::from("a"),
         OsStringLike::from("-bsp1"),
         OsStringLike::from(format!("-t{}", options.format.seven_zip_type())),
         OsStringLike::from(format!("-mx={}", options.compression_level)),
     ];
+    let _password = options.encrypted.then(|| archive_password::lend(output_path, &options.password));
     if options.encrypted {
-        args.push(OsStringLike::from(format!("-p{}", options.password)));
+        // Without a value 7-Zip asks for the password and reads it from its input.
+        args.push(OsStringLike::from("-p"));
         if options.format == ArchiveFormat::SevenZip {
             args.push(OsStringLike::from("-mhe=on"));
         }
@@ -20878,7 +21088,7 @@ fn create_direct_7z_archive_progress(
     for target in targets {
         args.push(OsStringLike::from_path(target));
     }
-    run_7z_checked_with_progress(
+    run_7z_with_progress(
         args.iter().map(|arg| arg.as_os_str()),
         progress,
         status,
@@ -20886,6 +21096,7 @@ fn create_direct_7z_archive_progress(
         Some(output_path),
         base_counts,
         phase_counts,
+        archive_omitted::Omitted::read,
     )
 }
 
@@ -20895,7 +21106,7 @@ fn create_compressed_tar_archive_progress(
     options: &ArchiveCreateOptions,
     source_counts: ItemCounts,
     progress: &mut ProgressReporter,
-) -> io::Result<()> {
+) -> io::Result<archive_omitted::Omitted> {
     let codec = options
         .format
         .compressed_tar_codec()
@@ -20914,7 +21125,7 @@ fn create_compressed_tar_archive_progress(
             password: String::new(),
             volume_size: String::new(),
         };
-        create_direct_7z_archive_progress(
+        let omitted = create_direct_7z_archive_progress(
             &temp_tar,
             targets,
             &tar_options,
@@ -20951,7 +21162,8 @@ fn create_compressed_tar_archive_progress(
                 directories: 0,
                 bytes: source_counts.bytes,
             },
-        )
+        )?;
+        Ok(omitted)
     })();
     let _ = fs::remove_dir_all(&temp_root);
     result
@@ -21296,6 +21508,8 @@ fn list_archive(archive: &Path, cancel: Option<&AtomicBool>) -> io::Result<(Vec<
                 .cloned(),
             modified_label,
             checksum,
+            encrypted: record.get("Encrypted").is_some_and(|value| value.trim() == "+"),
+            solid_block: record.get("Block").and_then(|value| value.trim().parse().ok()),
             safe_local_member,
             has_relative_name,
         });
@@ -21325,6 +21539,8 @@ fn list_archive(archive: &Path, cancel: Option<&AtomicBool>) -> io::Result<(Vec<
             size,
             modified_label: None,
             checksum: None,
+            encrypted: false,
+            solid_block: None,
             safe_local_member: true,
             has_relative_name: true,
             created_label: None,
@@ -21418,6 +21634,8 @@ fn read_archive_entries(
                     created_label: None,
                     modified_label: None,
                     checksum: None,
+                    encrypted: false,
+                    solid_block: None,
                     safe_local_member: true,
                     has_relative_name: true,
                 });
@@ -23597,6 +23815,13 @@ unsafe fn run_elevated_local_operation(operation: ElevatedLocalOperation) -> io:
 }
 
 unsafe fn run_elevated_local_request(operation: ElevatedLocalOperation) -> io::Result<Option<ElevatedLocalRequestFile>> {
+    // The folders of this window would stop the administrator process as well.
+    let _released: Vec<_> = match &operation {
+        ElevatedLocalOperation::Rename { source, .. } => std::slice::from_ref(source),
+        ElevatedLocalOperation::DeleteTargets { targets } => targets.as_slice(),
+        ElevatedLocalOperation::CopyMove { sources, move_mode: true, .. } => sources.as_slice(),
+        _ => &[],
+    }.iter().map(|path| panel_watch::release_below(path)).collect();
     let request_path = unique_temp_file_path("AmigaFmNativeElevated", "request.json")?;
     let request = ElevatedLocalRequestFile {
         operation,
@@ -24579,6 +24804,7 @@ fn delete_local_path(
     if progress.as_ref().is_some_and(|reporter| reporter.is_canceled()) {
         return Ok(OperationResult::Canceled);
     }
+    let _released = panel_watch::release_below(path);
     deleted.failed = None;
     delete_local_entry(path, &fs::symlink_metadata(path)?, progress, deleted)
 }
@@ -25160,6 +25386,22 @@ mod tests {
     }
 
     #[test]
+    fn unpacking_question_names_the_real_target() {
+        let job = |name: &str, folder: &str| ArchiveExtractJob {
+            archive_path: name.into(), items: Vec::new(), destination: folder.into(),
+        };
+        let folder = |path: &str| vec![PathBuf::from(path)];
+        let one = [job(r"D:\a\Duza.zip", r"D:\a\Duza")];
+        assert_eq!(extraction_target_label(&one, true, &folder(r"D:\a")), r"D:\a\Duza");
+        let two = [job(r"D:\a\x.zip", r"D:\a\x"), job(r"D:\a\y.zip", r"D:\a\y")];
+        assert_eq!(extraction_target_label(&two, true, &folder(r"D:\a")), r"osobne foldery w D:\a");
+        assert_eq!(extraction_target_label(&two, false, &folder(r"D:\a")), r"D:\a");
+        let places = [PathBuf::from(r"D:\a"), PathBuf::from(r"D:\b")];
+        assert_eq!(extraction_target_label(&two, false, &places), "obok każdego archiwum");
+        assert_eq!(extraction_target_label(&two, true, &places), "osobne foldery obok archiwów");
+    }
+
+    #[test]
     fn creating_an_archive_refuses_taken_names_and_unclear_passwords() {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("Projekt.7z");
@@ -25167,10 +25409,67 @@ mod tests {
         fs::write(dir.path().join("Projekt.7z.001"), b"").unwrap();
         assert_eq!(archive_name_error(&output, false), None);
         assert!(archive_name_error(&output, true).unwrap().contains("Projekt.7z.001"));
+        fs::rename(dir.path().join("Projekt.7z.001"), dir.path().join("Projekt.7z.003")).unwrap();
+        assert!(archive_name_error(&output, true).unwrap().contains("Projekt.7z.003"));
         fs::write(&output, b"").unwrap();
         assert!(archive_name_error(&output, false).unwrap().contains("Projekt.7z jest zajęta"));
         assert!(archive_password_error(true, false).is_some() && archive_password_error(false, true).is_some());
         assert!(archive_password_error(true, true).is_none() && archive_password_error(false, false).is_none());
+    }
+
+    #[test]
+    #[ignore = "wymaga 7-Zip"]
+    fn canceled_packing_leaves_no_archive_and_the_name_can_be_used_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Losowe.bin");
+        // Random data does not compress, so 7-Zip is still writing when it is stopped.
+        let mut data = Vec::new();
+        let mut random = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..8_000_000 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            data.extend_from_slice(&random.to_le_bytes());
+        }
+        fs::write(&source, &data).unwrap();
+        let counts = ItemCounts { files: 1, directories: 0, bytes: data.len() as u64 };
+        for (format, volume_size) in [(ArchiveFormat::SevenZip, ""), (ArchiveFormat::Zip, ""),
+            (ArchiveFormat::Zip, "100k"), (ArchiveFormat::TarGz, ""), (ArchiveFormat::TarGz, "100k")]
+        {
+            let split = !volume_size.is_empty();
+            let options = ArchiveCreateOptions {
+                format, name: String::new(), compression_level: 1, encrypted: false, encryption: String::new(),
+                password: String::new(), volume_size: volume_size.into(),
+            };
+            let output = dir.path().join(format!("Losowe{volume_size}.{}", format.extension()));
+            let foreign = [output.with_added_extension("txt"), output.with_added_extension("tmp")];
+            foreign.iter().for_each(|path| fs::write(path, b"keep").unwrap());
+            let written = if split { output.with_added_extension("002") } else { output.clone() };
+            let run = |cancel: &Arc<AtomicBool>| {
+                let (events, _) = mpsc::channel();
+                let (_, conflicts) = mpsc::channel();
+                let mut progress = ProgressReporter::new(events, null_mut(), cancel.clone(), "próba", counts, conflicts);
+                create_archive_with_7z_progress(&output, std::slice::from_ref(&source), &options, counts, &mut progress)
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (stop, seen) = (cancel.clone(), written.clone());
+            let watcher = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let started = || seen.exists() || seen.with_added_extension("tmp").exists();
+                while !started() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                stop.store(true, Ordering::Relaxed);
+                Instant::now() < deadline
+            });
+            let error = run(&cancel).unwrap_err();
+            assert!(watcher.join().unwrap(), "{format:?} {volume_size}");
+            assert!(is_canceled_io_error(&error), "{error}");
+            assert!(!output.exists() && archive_volumes(&output).unwrap().is_empty(), "{volume_size}");
+            assert!(foreign.iter().all(|path| fs::read(path).unwrap() == b"keep"));
+            run(&Arc::new(AtomicBool::new(false))).unwrap();
+            assert!(written.exists());
+        }
     }
 
     #[test]

@@ -42,6 +42,28 @@ impl SavedTransferFolder {
     }
 }
 
+/// Why items cannot be transferred into the folder they are already in. Asking for
+/// confirmation or counting their contents first would only waste the user's time.
+pub(super) fn same_folder(
+    targets: &[PathBuf], source: Option<&RemoteLocation>, folder: &Path, destination: Option<&RemoteLocation>,
+    between_panels: bool,
+) -> Option<&'static str> {
+    let taken = |target: &PathBuf| target.parent().is_some_and(|parent| match (source, destination) {
+        (None, None) => same_path(parent, folder),
+        (Some(source), Some(destination)) => {
+            source.resource.stable_key() == destination.resource.stable_key() && parent == folder
+        }
+        _ => false,
+    });
+    if !targets.iter().any(taken) {
+        None
+    } else if between_panels && targets.iter().all(taken) {
+        Some("W obu panelach jest ten sam folder. Otwórz w drugim panelu folder docelowy.")
+    } else {
+        Some("Źródło i cel są takie same")
+    }
+}
+
 pub(super) fn same_path(left: &Path, right: &Path) -> bool {
     left == right
         || left
@@ -469,6 +491,16 @@ mod tests {
         }
         assert_eq!(history.len(), HISTORY_LIMIT);
         assert_eq!(history[0].folder, local(&format!(r"D:\Cel{HISTORY_LIMIT}")));
+    }
+
+    #[test]
+    fn transfers_into_the_same_folder_are_refused_before_any_question() {
+        let files = [PathBuf::from(r"D:\Dokumenty\plan.docx"), PathBuf::from(r"D:\Dokumenty\Rok\raport.docx")];
+        let refusal = |files: &[PathBuf], folder: &str, panels| same_folder(files, None, Path::new(folder), None, panels);
+        assert!(refusal(&files[..1], r"d:\dokumenty", true).unwrap().starts_with("W obu panelach"));
+        assert_eq!(refusal(&files, r"D:\Dokumenty", true), Some("Źródło i cel są takie same"));
+        assert_eq!(refusal(&files[..1], r"D:\Dokumenty", false), Some("Źródło i cel są takie same"));
+        assert_eq!(refusal(&files, r"D:\Kopie", true), None);
     }
 
     #[test]

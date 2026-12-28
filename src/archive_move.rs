@@ -43,6 +43,9 @@ impl AppState {
             Ok(members) => members,
             Err(reason) => return self.notify(reason),
         };
+        if !self.unlock_panel_items(panel, &members) {
+            return;
+        }
         let source_archive = archive.archive_path.clone();
         let lines = vec![
             format!("Archiwum {}{}", source_archive.display(), archive_internal_display_path(&archive.inside_path)),
@@ -554,6 +557,7 @@ pub(super) fn update_archive_with_backup(
     let mut archive_handles = Vec::new();
     let backup = transfer_io::stage_undoable_archive(archive, &before.state, |payload| {
         let output = payload.with_extension(extension);
+        let _password = archive_password::share(archive, &output);
         let source_file = &source_handles[0];
         let streams = ntfs_streams::Snapshot::capture(source_file)?;
         write(&output)?;

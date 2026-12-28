@@ -1,8 +1,8 @@
 use super::transfer_io::LocalPathState;
-use super::{ArchiveListItem, ArchiveLocation, PanelLocation, list_archive};
+use super::{ArchiveListItem, ArchiveLocation, PanelLocation, archive_item_matches_selection, list_archive};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const MAX_ITEMS: usize = 100_000;
@@ -16,12 +16,16 @@ struct Listing {
 /// The last archive listing of a panel, kept only while the panel moves between
 /// the folders of that archive. Changing or verifying archives never uses it.
 #[derive(Clone, Default)]
-pub(super) struct Cache(Arc<Mutex<Option<Listing>>>);
+pub(super) struct Cache {
+    listing: Arc<Mutex<Option<Listing>>>,
+    // Also known for archives too large or too complex to remember.
+    encrypted: Arc<AtomicBool>,
+}
 
 impl Cache {
     fn current(&self, archive: &Path) -> Option<Arc<Vec<ArchiveListItem>>> {
         let state = LocalPathState::read(archive).ok()?;
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
+        self.listing.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
             .filter(|listing| listing.archive == archive && listing.state == state)
             .map(|listing| listing.items.clone())
     }
@@ -32,6 +36,7 @@ impl Cache {
         }
         let before = LocalPathState::read(path).ok().filter(LocalPathState::supports_undo);
         let (mut items, single_file) = list_archive(path, Some(cancel))?;
+        self.encrypted.store(items.iter().any(|item| item.encrypted), Ordering::Relaxed);
         let keep = before.filter(|before| {
             single_file && items.len() <= MAX_ITEMS && LocalPathState::read(path).is_ok_and(|after| &after == before)
         });
@@ -40,7 +45,7 @@ impl Cache {
             items.shrink_to_fit();
         }
         let items = Arc::new(items);
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = keep.map(|state| Listing {
+        *self.listing.lock().unwrap_or_else(PoisonError::into_inner) = keep.map(|state| Listing {
             archive: path.to_path_buf(),
             state,
             items: items.clone(),
@@ -73,9 +78,20 @@ impl PanelListing {
         self.cache.clone()
     }
 
+    pub(super) fn shown_archive(&self) -> Option<PathBuf> {
+        self.shown.as_ref().map(|archive| archive.archive_path.clone())
+    }
+
     /// The remembered listing of an unchanged archive, without starting 7-Zip.
     pub(super) fn current(&self, archive: &Path) -> Option<Arc<Vec<ArchiveListItem>>> {
         self.cache.current(archive)
+    }
+
+    /// Whether these items, or any without a choice, need a password to be read.
+    pub(super) fn is_encrypted(&self, archive: &Path, items: &[PathBuf]) -> bool {
+        self.cache.encrypted.load(Ordering::Relaxed) && self.current(archive).is_none_or(|listing| {
+            listing.iter().any(|item| item.encrypted && archive_item_matches_selection(&item.path, items))
+        })
     }
 }
 
@@ -108,7 +124,7 @@ mod tests {
     #[test]
     fn listing_is_shared_between_folders_but_not_with_a_refresh_or_another_place() {
         let mut panel = PanelListing::default();
-        let same = |a: &Cache, b: &Cache| Arc::ptr_eq(&a.0, &b.0);
+        let same = |a: &Cache, b: &Cache| Arc::ptr_eq(&a.listing, &b.listing);
         let root = panel.for_load(&location("a.zip", ""));
         let folder = panel.for_load(&location("a.zip", "Album"));
         assert!(same(&root, &folder));
@@ -117,7 +133,7 @@ mod tests {
         let other = panel.for_load(&location("b.zip", ""));
         assert!(!same(&refreshed, &other));
         panel.for_load(&PanelLocation::Drives);
-        assert_eq!(Arc::strong_count(&other.0), 1);
+        assert_eq!(Arc::strong_count(&other.listing), 1);
         assert!(!same(&other, &panel.for_load(&location("b.zip", "Album"))));
     }
 
