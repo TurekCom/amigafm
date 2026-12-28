@@ -83,6 +83,13 @@ pub(super) fn create_archive_folder(archive: &ArchiveLocation, name: &str, cance
     Ok(undo)
 }
 
+fn accepted_name(name: Option<String>, reason: &str) -> Result<Option<String>, Rejected> {
+    match name {
+        Some(name) if file_apps::validate_filename(name.trim()).is_err() => Err(Rejected::new(name, reason)),
+        name => Ok(name.map(|name| name.trim().to_owned())),
+    }
+}
+
 fn rename_archive_member(
     archive: &ArchiveLocation, source: &Path, name: &str, cancel: &AtomicBool,
 ) -> io::Result<ArchiveRewind> {
@@ -196,14 +203,12 @@ impl AppState {
 
     pub(super) unsafe fn create_folder_in_archive(&mut self, panel: usize, archive: ArchiveLocation) {
         let previous = self.panels[panel].selected_entry().and_then(|entry| entry.path.clone());
-        let Some(name) = show_input_dialog_with_labels(self.hwnd, NEW_FOLDER_DIALOG, "", Some(&self.nvda)) else {
+        let Some(name) = self.ask_until_accepted("", |app, typed, reason| {
+            let name = show_input_dialog_again(app.hwnd, NEW_FOLDER_DIALOG, typed, Some(&app.nvda), reason);
+            accepted_name(name, "Podaj samą nazwę folderu zgodną z zasadami Windows.")
+        }) else {
             return self.notify("anulowano");
         };
-        let name = name.trim().to_owned();
-        if file_apps::validate_filename(&name).is_err() {
-            self.report_error("Podaj samą nazwę folderu zgodną z zasadami Windows");
-            return;
-        }
         let info = vec![format!("Nowy folder {name}"), archive.archive_path.display().to_string()];
         let worker_name = name.clone();
         let Some(mut undo) = self.apply_archive_edit("Tworzenie folderu w archiwum", info,
@@ -226,14 +231,12 @@ impl AppState {
         let Some(source) = entry.path.clone() else { return; };
         let old_name = entry.name.clone();
         let kind = entry.kind;
-        let Some(name) = show_rename_dialog(self.hwnd, &old_name, Some(&self.nvda)) else {
+        let Some(name) = self.ask_until_accepted(&old_name, |app, typed, reason| {
+            let name = show_rename_dialog_again(app.hwnd, typed, Some(&app.nvda), reason);
+            accepted_name(name, "Podaj samą nazwę zgodną z zasadami Windows.")
+        }) else {
             return self.notify("anulowano");
         };
-        let name = name.trim().to_owned();
-        if let Err(message) = file_apps::validate_filename(&name) {
-            self.report_error(message);
-            return;
-        }
         if name == old_name {
             self.notify("Nazwa pozostała bez zmian");
             return;

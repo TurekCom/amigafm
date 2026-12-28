@@ -5881,7 +5881,6 @@ impl AppState {
                     return;
                 }
             }
-        }
             // The shortcut itself also keeps the arguments, the working folder and the administrator flag.
             match admin_launch::open(self.hwnd, &path) {
                 Ok(()) => {
@@ -5895,6 +5894,7 @@ impl AppState {
                 Err(error) => self.report_error(format!("Nie można otworzyć skrótu {}. {error}", display_name(&path))),
             }
             return;
+        }
 
         if let Some(target) = entry.link_target {
             if local_path_is_directory(&target) {
@@ -6708,9 +6708,15 @@ impl AppState {
     }
 
     unsafe fn mark_by_name_pattern(&mut self, panel_index: usize) {
+        self.notify("zaznaczanie po nazwie, pole edycji");
+        self.ask_until_accepted("", |app, typed, reason| app.ask_and_mark_by_name(panel_index, typed, reason));
+    }
+
+    unsafe fn ask_and_mark_by_name(
+        &mut self, panel_index: usize, typed: &str, reason: Option<&str>,
+    ) -> Result<Option<()>, Rejected> {
         let Some(pattern) = ({
-            self.notify("zaznaczanie po nazwie, pole edycji");
-            show_input_dialog_with_labels(
+            show_input_dialog_again(
                 self.hwnd,
                 InputDialogLabels {
                     title: "Zaznacz po nazwie",
@@ -6719,24 +6725,20 @@ impl AppState {
                     accept: "&Zaznacz",
                     cancel: "&Anuluj",
                 },
-                "",
+                typed,
                 Some(&self.nvda),
+                reason,
             )
         }) else {
             self.notify("anulowano");
-            return;
+            return Ok(None);
         };
-        let pattern = pattern.trim();
-        if pattern.is_empty() {
-            self.notify("nazwa nie może być pusta");
-            return;
+        if pattern.trim().is_empty() {
+            return Err(Rejected::new(pattern, "Wpisz wzorzec nazwy."));
         }
-        let query = match search_pattern::Pattern::filename(pattern) {
+        let query = match search_pattern::Pattern::filename(pattern.trim()) {
             Ok(query) => query,
-            Err(error) => {
-                self.report_error(error);
-                return;
-            }
+            Err(error) => return Err(Rejected::new(pattern, error)),
         };
         let panel = &mut self.panels[panel_index];
         let mut matched = 0usize;
@@ -6756,6 +6758,7 @@ impl AppState {
         self.rebuild_panel(panel_index);
         self.focus_panel(panel_index, false);
         self.announce_mark_change(format!("Zaznaczono {}", pluralized_elements(matched)));
+        Ok(None)
     }
 
     // Operation targets in list order. Checks that only need to look at them
@@ -9800,31 +9803,49 @@ impl AppState {
         true
     }
 
+    // Repeat a dialog with the typed text and the reason why it was not accepted.
+    unsafe fn ask_until_accepted<T>(
+        &mut self, name: &str, mut attempt: impl FnMut(&mut Self, &str, Option<&str>) -> Result<Option<T>, Rejected>,
+    ) -> Option<T> {
+        let mut rejected = Rejected { typed: name.to_owned(), reason: String::new() };
+        loop {
+            let reason = (!rejected.reason.is_empty()).then_some(rejected.reason.as_str());
+            match attempt(self, &rejected.typed, reason) {
+                Ok(result) => return result,
+                Err(again) => rejected = again,
+            }
+        }
+    }
+
     unsafe fn rename_path_with_dialog(
         &mut self, target: &Path, name: &str, expected: Option<&transfer_io::LocalPathState>,
     ) -> Option<PathBuf> {
-        let Some(new_name) = show_rename_dialog(self.hwnd, name, Some(&self.nvda)) else {
+        self.ask_until_accepted(name, |app, typed, reason| app.ask_and_rename_path(target, typed, reason, expected))
+    }
+
+    unsafe fn ask_and_rename_path(
+        &mut self, target: &Path, name: &str, reason: Option<&str>, expected: Option<&transfer_io::LocalPathState>,
+    ) -> Result<Option<PathBuf>, Rejected> {
+        let Some(new_name) = show_rename_dialog_again(self.hwnd, name, Some(&self.nvda), reason) else {
             self.notify("anulowano");
-            return None;
+            return Ok(None);
         };
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
-            self.notify("nazwa nie może być pusta");
-            return None;
+            return Err(Rejected::new(new_name, "Wpisz nazwę."));
         }
         if let Err(message) = file_apps::validate_filename(trimmed) {
-            self.report_error(message);
-            return None;
+            return Err(Rejected::new(new_name, message));
         }
 
         let Some(parent) = target.parent() else {
             self.notify("nie można zmienić nazwy");
-            return None;
+            return Ok(None);
         };
         let destination = parent.join(trimmed);
         if target == destination {
             self.notify("Nazwa pozostała bez zmian");
-            return None;
+            return Ok(None);
         }
         let verify = |app: &mut Self| {
             if expected.is_some_and(|expected| transfer_io::LocalPathState::read(target).as_ref().ok() != Some(expected)) {
@@ -9834,7 +9855,7 @@ impl AppState {
             true
         };
         if !verify(self) {
-            return None;
+            return Ok(None);
         }
         let undo_origin = file_undo::Origin::capture(target, ItemCounts::default());
         let result = match transfer_io::rename_new(target, &destination) {
@@ -9847,10 +9868,10 @@ impl AppState {
                     ],
                 ) {
                     self.notify("anulowano");
-                    return None;
+                    return Ok(None);
                 }
                 if !verify(self) {
-                    return None;
+                    return Ok(None);
                 }
                 run_elevated_local_operation(ElevatedLocalOperation::Rename {
                     source: target.to_path_buf(),
@@ -9868,17 +9889,19 @@ impl AppState {
                 changes.record_move(target, &destination);
                 self.retarget_local_panels(&changes);
                 self.update_local_file_references(&[(target.to_owned(), destination.clone())], undoable);
-                Some(destination)
+                Ok(Some(destination))
             }
             Err(error) => {
                 if is_uac_canceled_error(&error) {
                     self.notify("anulowano");
                 } else if error.kind() == io::ErrorKind::AlreadyExists {
-                    self.report_error(NAME_TAKEN);
-                } else {
+                    return Err(Rejected::new(new_name, NAME_TAKEN));
+                } else if error.kind() == io::ErrorKind::NotFound {
                     self.report_error(error);
+                } else {
+                    return Err(Rejected::new(new_name, error));
                 }
-                None
+                Ok(None)
             }
         }
     }
@@ -9897,38 +9920,44 @@ impl AppState {
             return;
         };
 
-        let Some(new_name) = show_rename_dialog(self.hwnd, &entry.name, Some(&self.nvda)) else {
+        self.ask_until_accepted(&entry.name, |app, typed, reason| {
+            app.ask_and_rename_remote(panel_index, remote, entry.kind, &target, typed, reason)
+        });
+    }
+
+    unsafe fn ask_and_rename_remote(
+        &mut self, panel_index: usize, remote: &RemoteLocation, kind: EntryKind, target: &Path, name: &str, reason: Option<&str>,
+    ) -> Result<Option<()>, Rejected> {
+        let Some(new_name) = show_rename_dialog_again(self.hwnd, name, Some(&self.nvda), reason) else {
             self.notify("anulowano");
-            return;
+            return Ok(None);
         };
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
-            self.notify("nazwa nie może być pusta");
-            return;
+            return Err(Rejected::new(new_name, "Wpisz nazwę."));
         }
         if matches!(trimmed, "." | "..") || trimmed.contains(['/', '\\', '\0']) {
-            self.notify("podaj nazwę pozycji bez ścieżki");
-            return;
+            return Err(Rejected::new(new_name, "Podaj nazwę pozycji bez ścieżki."));
         }
         let Some(parent) = target.parent() else {
             self.notify("nie można zmienić nazwy");
-            return;
+            return Ok(None);
         };
         let destination = parent.join(trimmed);
         if target == destination {
             self.notify("Nazwa pozostała bez zmian");
-            return;
+            return Ok(None);
         }
-        if remote.resource.protocol == NetworkProtocol::WebDav && entry.kind == EntryKind::File {
-            self.rename_webdav_file(panel_index, &remote.resource, &target, &destination);
-            return;
+        if remote.resource.protocol == NetworkProtocol::WebDav && kind == EntryKind::File {
+            self.rename_webdav_file(panel_index, &remote.resource, target, &destination);
+            return Ok(None);
         }
         let mut remote = Some(remote.clone());
         let result = loop {
             let current = remote.clone().expect("remote location available");
-            let (server, from, to) = (current.clone(), target.clone(), destination.clone());
+            let (server, from, to) = (current.clone(), target.to_path_buf(), destination.clone());
             match run_server_worker(
-                self.hwnd, "Zmiana nazwy na serwerze", vec![display_name(&target)], &self.nvda,
+                self.hwnd, "Zmiana nazwy na serwerze", vec![display_name(target)], &self.nvda,
                 move |cancel| remote_rename(&server, &from, &to, cancel),
             ) {
                 Ok(()) => break Ok(()),
@@ -9947,10 +9976,10 @@ impl AppState {
         match result {
             Ok(()) => {
                 self.file_undo.record(file_undo::Kind::Rename, Vec::new(), 1);
-                if self.panels[panel_index].marked.remove(&target) {
+                if self.panels[panel_index].marked.remove(target) {
                     self.panels[panel_index].marked.insert(destination.clone());
                 }
-                let cleared = self.clear_filter_hiding(panel_index, trimmed, entry.kind);
+                let cleared = self.clear_filter_hiding(panel_index, trimmed, kind);
                 if let Err(error) = self.refresh_and_keep(panel_index, Some(destination.as_path()))
                 {
                     self.report_error(error);
@@ -9959,8 +9988,9 @@ impl AppState {
                 }
             }
             Err(error) if is_canceled_io_error(&error) => self.notify("anulowano"),
-            Err(error) => self.report_error(error),
+            Err(error) => return Err(Rejected::new(new_name, error)),
         }
+        Ok(None)
     }
 
     unsafe fn rename_webdav_file(&mut self, panel_index: usize, server: &NetworkResource, source: &Path, destination: &Path) {
@@ -10001,16 +10031,21 @@ impl AppState {
             return;
         };
 
-        let Some(name) = show_input_dialog_with_labels(
-            self.hwnd, NEW_FOLDER_DIALOG, "", Some(&self.nvda),
+        self.ask_until_accepted("", |app, typed, reason| app.ask_and_create_folder(panel_index, &base_dir, typed, reason));
+    }
+
+    unsafe fn ask_and_create_folder(
+        &mut self, panel_index: usize, base_dir: &Path, typed: &str, reason: Option<&str>,
+    ) -> Result<Option<()>, Rejected> {
+        let Some(name) = show_input_dialog_again(
+            self.hwnd, NEW_FOLDER_DIALOG, typed, Some(&self.nvda), reason,
         ) else {
             self.notify("anulowano");
-            return;
+            return Ok(None);
         };
         let trimmed = name.trim();
         if trimmed.is_empty() {
-            self.notify("nazwa katalogu nie może być pusta");
-            return;
+            return Err(Rejected::new(name, "Wpisz nazwę."));
         }
 
         let path = base_dir.join(trimmed);
@@ -10027,18 +10062,21 @@ impl AppState {
                     vec![format!("Katalog: {}", display_name(&path))],
                 ) {
                     self.notify("anulowano");
-                    return;
+                    return Ok(None);
                 }
                 match run_elevated_local_operation(ElevatedLocalOperation::CreateDir {
                     path: path.clone(),
                 }) {
                     Ok(()) => None,
-                    Err(error) if is_uac_canceled_error(&error) => return self.notify("anulowano"),
-                    Err(error) => return self.report_error(error),
+                    Err(error) if is_uac_canceled_error(&error) => {
+                        self.notify("anulowano");
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(Rejected::new(name, error)),
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return self.report_error(NAME_TAKEN),
-            Err(error) => return self.report_error(error),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(Rejected::new(name, NAME_TAKEN)),
+            Err(error) => return Err(Rejected::new(name, error)),
         };
         self.file_undo.record(file_undo::Kind::CreateFolder, undo.into_iter().collect(), 1);
         let cleared = self.clear_filter_hiding(panel_index, &display_name(&path), EntryKind::Directory);
@@ -10047,6 +10085,7 @@ impl AppState {
         } else {
             self.notify_named_item(format!("utworzono katalog {}", display_name(&path)), cleared);
         }
+        Ok(None)
     }
 
     unsafe fn create_folder_remote(&mut self, panel_index: usize, remote: &RemoteLocation) {
@@ -10055,16 +10094,23 @@ impl AppState {
             return;
         };
 
-        let Some(name) = show_input_dialog_with_labels(
-            self.hwnd, NEW_FOLDER_DIALOG, "", Some(&self.nvda),
+        self.ask_until_accepted("", |app, typed, reason| {
+            app.ask_and_create_remote_folder(panel_index, remote, &base_dir, typed, reason)
+        });
+    }
+
+    unsafe fn ask_and_create_remote_folder(
+        &mut self, panel_index: usize, remote: &RemoteLocation, base_dir: &Path, typed: &str, reason: Option<&str>,
+    ) -> Result<Option<()>, Rejected> {
+        let Some(name) = show_input_dialog_again(
+            self.hwnd, NEW_FOLDER_DIALOG, typed, Some(&self.nvda), reason,
         ) else {
             self.notify("anulowano");
-            return;
+            return Ok(None);
         };
         let trimmed = name.trim();
         if trimmed.is_empty() {
-            self.notify("nazwa katalogu nie może być pusta");
-            return;
+            return Err(Rejected::new(name, "Wpisz nazwę."));
         }
 
         let path = base_dir.join(trimmed);
@@ -10099,8 +10145,9 @@ impl AppState {
                 }
             }
             Err(error) if is_canceled_io_error(&error) => self.notify("anulowano"),
-            Err(error) => self.report_error(error),
+            Err(error) => return Err(Rejected::new(name, error)),
         }
+        Ok(None)
     }
 
     fn recycle_selection_available(&self, panel_index: usize) -> bool {
@@ -14403,6 +14450,18 @@ struct InputDialogLabels<'a> {
     cancel: &'static str,
 }
 
+/// Text that a dialog did not accept, and why.
+struct Rejected {
+    typed: String,
+    reason: String,
+}
+
+impl Rejected {
+    fn new(typed: String, reason: impl ToString) -> Self {
+        Self { typed, reason: reason.to_string() }
+    }
+}
+
 const NAME_TAKEN: &str = "Plik lub folder o tej nazwie już istnieje. Podaj inną nazwę.";
 
 const RENAME_DIALOG: InputDialogLabels<'static> = InputDialogLabels {
@@ -14457,7 +14516,16 @@ unsafe fn show_rename_dialog(
     name: &str,
     nvda: Option<&NvdaController>,
 ) -> Option<String> {
-    run_input_dialog(owner, RENAME_DIALOG, name, nvda, true, false, None)
+    show_rename_dialog_again(owner, name, nvda, None)
+}
+
+unsafe fn show_rename_dialog_again(
+    owner: HWND,
+    name: &str,
+    nvda: Option<&NvdaController>,
+    reason: Option<&str>,
+) -> Option<String> {
+    run_input_dialog(owner, RENAME_DIALOG, name, nvda, true, false, reason)
 }
 
 unsafe fn run_input_dialog(
@@ -14473,7 +14541,7 @@ unsafe fn run_input_dialog(
         Some(text) => dialog_lines(text),
         None => vec![format!("Uzupełnij pole {}.", labels.field.trim().trim_end_matches(':'))],
     };
-    prompt_lines.splice(..0, reason.map(str::to_owned));
+    prompt_lines.splice(..0, reason.into_iter().flat_map(dialog_lines));
     let mut state = Box::new(InputDialogState {
         owner,
         password,
@@ -16840,6 +16908,11 @@ fn resolve_windows_shortcut(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+// Other errors, such as no access, do not prove that the target is gone.
+fn shortcut_target_missing(target: &Path) -> bool {
+    target.is_absolute() && target.symlink_metadata().is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
 fn local_path_is_directory(path: &Path) -> bool {
     unsafe {
         let attrs = GetFileAttributesW(path_wide(path).as_ptr());
@@ -16909,11 +16982,6 @@ fn resolve_remote_link_target(
             let entry = client.stat(&target)?;
             if entry.metadata().is_symlink() {
                 if let Some(next_target) = &entry.metadata().symlink {
-// Other errors, such as no access, do not prove that the target is gone.
-fn shortcut_target_missing(target: &Path) -> bool {
-    target.is_absolute() && target.symlink_metadata().is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-}
-
                     target = resolve_remote_symlink_path(&target, next_target);
                     continue;
                 }
@@ -25411,6 +25479,60 @@ mod tests {
         assert_eq!(Window::open(&path).settings.favorites.files, [PathBuf::from("C:\\Plik.txt")]);
     }
 
+    fn private_window_station() -> bool {
+        use windows_sys::Win32::System::StationsAndDesktops::{GetProcessWindowStation, GetUserObjectInformationW, UOI_NAME};
+        let mut name = [0u16; 64];
+        unsafe {
+            GetUserObjectInformationW(GetProcessWindowStation() as _, UOI_NAME, name.as_mut_ptr().cast(), 126, null_mut());
+        }
+        !String::from_utf16_lossy(&name).starts_with("WinSta0")
+    }
+
+    #[test]
+    fn shortcut_keeps_its_arguments_and_folder_and_a_broken_one_is_recognized() {
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink as NewLink};
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER as INPROC, CoCreateInstance as create, IPersistFile};
+        use windows::core::{HSTRING, Interface};
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+        let _com = unsafe { ComApartment::new().unwrap() };
+        let shortcut = |name: &str, target: &Path, arguments: &str| unsafe {
+            let link: IShellLinkW = create(&NewLink, None, INPROC).unwrap();
+            link.SetPath(&HSTRING::from(target)).unwrap();
+            link.SetArguments(&HSTRING::from(arguments)).unwrap();
+            link.SetWorkingDirectory(&HSTRING::from(root.as_path())).unwrap();
+            link.SetShowCmd(windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE).unwrap();
+            let path = root.join(name);
+            link.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(path.as_path()), true).unwrap();
+            path
+        };
+        let shell = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+        let program = shortcut("program.lnk", &shell, "/c echo argument>wynik.txt");
+        assert_eq!(resolve_windows_shortcut(&program).unwrap().file_name().unwrap().to_ascii_lowercase(), "cmd.exe");
+        // A console program cannot start on the private window station of some test runs.
+        if private_window_station() {
+            eprintln!("The shortcut was not started: no interactive window station.");
+        } else {
+            admin_launch::open(null_mut(), &program).unwrap();
+            let result = root.join("wynik.txt");
+            let started = Instant::now();
+            while !fs::read_to_string(&result).is_ok_and(|text| text.contains("argument")) {
+                assert!(started.elapsed() < Duration::from_secs(20), "the shortcut did not run");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        let folder = root.join("Folder");
+        fs::create_dir(&folder).unwrap();
+        let to_folder = shortcut("folder.lnk", &folder, "");
+        assert!(local_path_is_directory(&resolve_windows_shortcut(&to_folder).unwrap()));
+        let moved = root.join("Przeniesiony");
+        let missing = shortcut("brak.lnk", &moved.join("plik.txt"), "");
+        assert!(shortcut_target_missing(&resolve_windows_shortcut(&missing).unwrap()));
+        assert!(!shortcut_target_missing(&shell));
+    }
+
     #[test]
     fn http_session_builds_encoded_file_url() {
         let resource = NetworkResource {
@@ -25480,60 +25602,6 @@ mod tests {
 #[test]
 #[ignore = "Tworzy i zamyka okna wyłącznie na oddzielnym pulpicie testowym"]
 fn rename_edit_keeps_name_on_type_tab_escape_and_reopen() {
-    fn private_window_station() -> bool {
-        use windows_sys::Win32::System::StationsAndDesktops::{GetProcessWindowStation, GetUserObjectInformationW, UOI_NAME};
-        let mut name = [0u16; 64];
-        unsafe {
-            GetUserObjectInformationW(GetProcessWindowStation() as _, UOI_NAME, name.as_mut_ptr().cast(), 126, null_mut());
-        }
-        !String::from_utf16_lossy(&name).starts_with("WinSta0")
-    }
-
-    #[test]
-    fn shortcut_keeps_its_arguments_and_folder_and_a_broken_one_is_recognized() {
-        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink as NewLink};
-        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER as INPROC, CoCreateInstance as create, IPersistFile};
-        use windows::core::{HSTRING, Interface};
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
-        let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
-        let _com = unsafe { ComApartment::new().unwrap() };
-        let shortcut = |name: &str, target: &Path, arguments: &str| unsafe {
-            let link: IShellLinkW = create(&NewLink, None, INPROC).unwrap();
-            link.SetPath(&HSTRING::from(target)).unwrap();
-            link.SetArguments(&HSTRING::from(arguments)).unwrap();
-            link.SetWorkingDirectory(&HSTRING::from(root.as_path())).unwrap();
-            link.SetShowCmd(windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE).unwrap();
-            let path = root.join(name);
-            link.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(path.as_path()), true).unwrap();
-            path
-        };
-        let shell = PathBuf::from(std::env::var_os("ComSpec").unwrap());
-        let program = shortcut("program.lnk", &shell, "/c echo argument>wynik.txt");
-        assert_eq!(resolve_windows_shortcut(&program).unwrap().file_name().unwrap().to_ascii_lowercase(), "cmd.exe");
-        // A console program cannot start on the private window station of some test runs.
-        if private_window_station() {
-            eprintln!("The shortcut was not started: no interactive window station.");
-        } else {
-            admin_launch::open(null_mut(), &program).unwrap();
-            let result = root.join("wynik.txt");
-            let started = Instant::now();
-            while !fs::read_to_string(&result).is_ok_and(|text| text.contains("argument")) {
-                assert!(started.elapsed() < Duration::from_secs(20), "the shortcut did not run");
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
-
-        let folder = root.join("Folder");
-        fs::create_dir(&folder).unwrap();
-        let to_folder = shortcut("folder.lnk", &folder, "");
-        assert!(local_path_is_directory(&resolve_windows_shortcut(&to_folder).unwrap()));
-        let moved = root.join("Przeniesiony");
-        let missing = shortcut("brak.lnk", &moved.join("plik.txt"), "");
-        assert!(shortcut_target_missing(&resolve_windows_shortcut(&missing).unwrap()));
-        assert!(!shortcut_target_missing(&shell));
-    }
-
     use std::{thread, time::Duration};
     use windows_sys::Win32::System::StationsAndDesktops::{
         CloseDesktop, CreateDesktopW, SetThreadDesktop, DESKTOP_CREATEMENU,
