@@ -2372,6 +2372,21 @@ mod tests {
     }
 
     #[test]
+    fn view_options_announce_their_new_state() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.nvda = NvdaController::silent();
+        for panel in &mut app.panels { panel.location = PanelLocation::Drives; }
+        for (shown, message) in [(true, "Pokaż typ elementu: włączone"), (false, "Pokaż typ elementu: wyłączone")] {
+            unsafe { app.refresh_toggled_view("Pokaż typ elementu", shown) };
+            assert_eq!(app.status_line, message);
+        }
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
     fn ctrl_enter_uses_the_result_folder_only_in_search_results() {
         let mut app = AppState::with_settings(AppSettings::default()).unwrap();
         let action = PanelAction::ShowResultFolder;

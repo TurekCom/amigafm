@@ -6573,6 +6573,13 @@ impl AppState {
         Ok(())
     }
 
+    unsafe fn refresh_toggled_view(&mut self, name: &str, shown: bool) {
+        match self.refresh_view_options(false) {
+            Ok(()) => self.notify(format!("{name}: {}", if shown { "włączone" } else { "wyłączone" })),
+            Err(error) => self.report_error(error),
+        }
+    }
+
     unsafe fn refresh_panel_after_mutation(
         &mut self,
         panel_index: usize,
@@ -10732,30 +10739,22 @@ impl AppState {
             IDM_VIEW_SIZE => {
                 self.view_options.show_size = !self.view_options.show_size;
                 self.save_settings_or_report();
-                if let Err(error) = self.refresh_view_options(false) {
-                    self.report_error(error);
-                }
+                self.refresh_toggled_view("Pokaż rozmiar elementu", self.view_options.show_size);
             }
             IDM_VIEW_TYPE => {
                 self.view_options.show_type = !self.view_options.show_type;
                 self.save_settings_or_report();
-                if let Err(error) = self.refresh_view_options(false) {
-                    self.report_error(error);
-                }
+                self.refresh_toggled_view("Pokaż typ elementu", self.view_options.show_type);
             }
             IDM_VIEW_CREATED => {
                 self.view_options.show_created = !self.view_options.show_created;
                 self.save_settings_or_report();
-                if let Err(error) = self.refresh_view_options(false) {
-                    self.report_error(error);
-                }
+                self.refresh_toggled_view("Pokaż datę utworzenia", self.view_options.show_created);
             }
             IDM_VIEW_MODIFIED => {
                 self.view_options.show_modified = !self.view_options.show_modified;
                 self.save_settings_or_report();
-                if let Err(error) = self.refresh_view_options(false) {
-                    self.report_error(error);
-                }
+                self.refresh_toggled_view("Pokaż datę modyfikacji", self.view_options.show_modified);
             }
             IDM_QUIT => {
                 if confirm_exit(self.hwnd) {
