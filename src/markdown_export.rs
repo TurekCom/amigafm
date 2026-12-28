@@ -42,9 +42,9 @@ impl Engine {
     pub(super) fn export(
         &self, source: &Path, staged: &Path, target: ConversionTarget, canceled: &AtomicBool,
     ) -> io::Result<Option<String>> {
-        let bytes = media_window::read_prefix(fs::File::open(source)?, media_window::TEXT_LIMIT)?;
-        if bytes.len() > media_window::TEXT_LIMIT {
-            return Err(io::Error::other("Dokument Markdown przekracza rozmiar obsługiwany przez konwersję."));
+        let bytes = media_window::read_prefix(fs::File::open(source)?, document_preview::CONVERSION_LIMIT)?;
+        if bytes.len() > document_preview::CONVERSION_LIMIT {
+            return Err(io::Error::other(document_preview::CONVERSION_TOO_LONG));
         }
         let Decoded { text, warning } = decode(&bytes, false, false);
         let source_folder = source.parent().and_then(|directory| directory.canonicalize().ok());
@@ -72,12 +72,12 @@ impl Engine {
             .stdin(Stdio::from(fs::File::open(&input.path)?))
             .stdout(Stdio::from(fs::OpenOptions::new().write(true).open(&output.path)?));
         run(&mut command, canceled)?;
-        let rendered = media_window::read_prefix(fs::File::open(&output.path)?, document_preview::HTML_LIMIT)?;
-        if rendered.len() > document_preview::HTML_LIMIT {
-            return Err(io::Error::other("Dokument przekracza rozmiar obsługiwany przez podgląd."));
+        let rendered = media_window::read_prefix(fs::File::open(&output.path)?, document_preview::CONVERSION_LIMIT)?;
+        if rendered.len() > document_preview::CONVERSION_LIMIT {
+            return Err(io::Error::other("Dokument ma ponad 64 MB tekstu. Otwórz go klawiszem Enter w panelu."));
         }
         let html = String::from_utf8(rendered).map_err(io::Error::other)?;
-        document_preview::from_rendered_html(title, &html)
+        document_preview::from_rendered_html(title, html)
     }
 
     fn sandboxed_command(&self, work: &Path) -> Command {

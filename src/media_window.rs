@@ -698,6 +698,9 @@ fn format_text_preview(mut buffer: Vec<u8>, markup: bool) -> String {
     }
     let decoded = decode(&buffer, markup, shortened);
     let mut result = decoded.warning.map(|warning| format!("Uwaga: {warning}\n\n")).unwrap_or_default();
+    if shortened {
+        result.push_str("Uwaga: plik jest za długi na podgląd. Pokazano pierwsze 256 KB. Całość otwiera Enter w panelu.\n\n");
+    }
     result.push_str(&decoded.text);
     if shortened {
         result.push_str("\n\nPokazano początek pliku.");
@@ -1173,6 +1176,12 @@ unsafe fn show(
     }
     if matches!(view.contents, Contents::Text(_)) {
         nvda.speak_non_interrupting(&format!("{TEXT_FIELD_NAME}, tylko do odczytu."));
+        // A remembered place skips the notes at the top.
+        if *caret > 0 && let Contents::Text(text) = &view.contents {
+            for note in text.lines().step_by(2).take_while(|line| line.starts_with("Uwaga: ")) {
+                nvda.speak_non_interrupting(note);
+            }
+        }
     }
     let mut message: MSG = std::mem::zeroed();
     while !view.ended {
@@ -1936,7 +1945,8 @@ mod tests {
         assert_eq!(writer.write(b"bc").unwrap(), 1);
         assert!(writer.write(b"c").is_err());
         let preview = format_text_preview(buffer.lock().unwrap().clone(), false);
-        assert!(preview[TEXT_LIMIT..].starts_with("\r\n\r\nPokazano początek pliku."));
+        assert!(preview.starts_with("Uwaga: plik jest za długi na podgląd."));
+        assert!(preview.ends_with("a\r\n\r\nPokazano początek pliku."));
         canceled.store(true, Ordering::Relaxed);
         assert!(writer.write(b"x").is_err());
     }

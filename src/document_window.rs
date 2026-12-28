@@ -354,7 +354,7 @@ unsafe fn read_pdf_view(
     let result = run_read_only_worker(window, "Odczyt tekstu PDF", vec![html_title.clone()], nvda, move |canceled| {
         let text = pdf_import::extract(&file.path, canceled)?;
         let html = pdf_import::into_html(&html_title, &text);
-        let mut document = document_preview::from_rendered_html(&html_title, &html)?;
+        let mut document = document_preview::from_rendered_html(&html_title, html)?;
         document.has_pdf_outline = text.has_outline();
         document.has_pdf_page_links = text.has_page_links;
         Ok::<_, io::Error>(document)
@@ -453,7 +453,7 @@ unsafe fn configure(
     let mut token = 0;
     let initial_navigation = Rc::new(Cell::new(None));
     let starting = Rc::clone(&initial_navigation);
-    let pdf = document.pdf.as_ref().map(|pdf| pdf.url.clone());
+    let file = document.file_url().cloned();
     web.add_NavigationStarting(
         &NavigationStartingEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
@@ -466,8 +466,8 @@ unsafe fn configure(
                 args.IsUserInitiated(&mut user)?;
                 args.IsRedirected(&mut redirect)?;
                 // NavigateToString uses an internal data URL before exposing about:blank.
-                let expected = if let Some(pdf) = &pdf {
-                    uri.split('#').next() == Some(pdf.as_str())
+                let expected = if let Some(file) = &file {
+                    uri.split('#').next() == Some(file.as_str())
                 } else {
                     uri == "about:blank" || uri.starts_with("data:text/html;")
                 };
@@ -477,7 +477,7 @@ unsafe fn configure(
                     starting.set(Some(id));
                     return Ok(());
                 }
-                if uri.starts_with("about:blank#") || (pdf.is_some() && user.as_bool() && expected)
+                if uri.starts_with("about:blank#") || (file.is_some() && user.as_bool() && expected)
                 {
                     return Ok(());
                 }
@@ -570,8 +570,8 @@ unsafe fn configure(
         })),
         &mut token,
     )?;
-    if let Some(pdf) = &document.pdf {
-        web.Navigate(PCWSTR(wide(pdf.url.as_str()).as_ptr()))
+    if let Some(url) = document.file_url() {
+        web.Navigate(PCWSTR(wide(url.as_str()).as_ptr()))
     } else {
         web.NavigateToString(PCWSTR(wide(&document.html).as_ptr()))
     }

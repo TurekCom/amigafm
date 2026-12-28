@@ -13,7 +13,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::audio_conversion::{self, AudioFormat, AudioInfo, Engine};
 use super::document_preview::{self, ConversionTarget, Format};
 use super::image_conversion::{self, ImageFormat};
-use super::media_window::{TEXT_LIMIT, read_prefix};
+use super::media_window::read_prefix;
 use super::text_decoding::{Decoded, decode};
 use super::{transfer_io::WorkingFile, *};
 
@@ -590,7 +590,7 @@ fn convert_one(
         }
         Format::Word | Format::Epub => {
             let html = if format == Format::Word {
-                document_preview::from_docx(file, title)?.html
+                document_preview::whole_docx(file, title)?
             } else {
                 let (html, decoding) = document_preview::whole_epub(file, title)?;
                 warning = decoding;
@@ -603,9 +603,9 @@ fn convert_one(
             }
         }
         _ => {
-            let bytes = read_prefix(file, TEXT_LIMIT)?;
-            if bytes.len() > TEXT_LIMIT {
-                return Err(io::Error::other("Dokument przekracza rozmiar obsługiwany przez konwersję."));
+            let bytes = read_prefix(file, document_preview::CONVERSION_LIMIT)?;
+            if bytes.len() > document_preview::CONVERSION_LIMIT {
+                return Err(io::Error::other(document_preview::CONVERSION_TOO_LONG));
             }
             let Decoded { text: source, warning: decoding } = decode(&bytes, format == Format::Html, false);
             warning = decoding;
@@ -902,6 +902,10 @@ mod tests {
         let (text, warning) = convert("strona.html", b"<meta charset=iso-8859-2><p>\xb6nieg", ConversionTarget::PlainText);
         assert_eq!((text.as_str(), warning), ("śnieg", None));
         assert_eq!(convert("nowy.md", "śnieg".as_bytes(), ConversionTarget::PlainText).1, None);
+        // The preview limit does not apply here.
+        let long = "wiersz tekstu\n".repeat(100_000);
+        let (text, warning) = convert("długi.txt", long.as_bytes(), ConversionTarget::Html);
+        assert!(text.len() > long.len() && warning.is_none());
     }
 
     #[test]

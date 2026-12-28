@@ -85,7 +85,10 @@ impl Renderer {
 
     pub(super) fn render(&self, html: &str, canceled: &AtomicBool) -> io::Result<Vec<u8>> {
         unsafe {
-            self.load_document(html, canceled)?;
+            let html = html.replacen("</head>", PRINT_STYLE, 1);
+            // The file has to outlive the printing.
+            let page = document_preview::page_file(&html)?;
+            self.load_document(&html, page.as_ref().map(|page| page.url.as_str()), canceled)?;
             let result = Rc::new(RefCell::new(None));
             let completed = result.clone();
             let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, json| {
@@ -96,22 +99,24 @@ impl Renderer {
             let parameters = wide(PRINT_SETTINGS);
             self.web.CallDevToolsProtocolMethod(PCWSTR(method.as_ptr()), PCWSTR(parameters.as_ptr()), &handler)
                 .map_err(web_error)?;
-            let response = wait_for_callback(&result, canceled)?.map_err(web_error)?;
+            // Tagging 30 000 paragraphs takes 45 seconds, and the time grows with their square.
+            let response = wait_up_to(Duration::from_secs(600), &result, canceled)?.map_err(web_error)?;
             read_pdf_response(&response)
         }
     }
 
-    unsafe fn load_document(&self, html: &str, canceled: &AtomicBool) -> io::Result<()> {
+    unsafe fn load_document(&self, html: &str, file: Option<&str>, canceled: &AtomicBool) -> io::Result<()> {
         let mut starting_token = 0;
         let nav_id = Rc::new(Cell::new(None));
         let starting_id = nav_id.clone();
+        let address = file.map(str::to_owned);
         self.web.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
                     let mut uri = PWSTR::null();
                     args.Uri(&mut uri)?;
                     let uri = take_pwstr(uri);
-                    if starting_id.get().is_none() && (uri == "about:blank" || uri.starts_with("data:text/html;")) {
+                    if starting_id.get().is_none() && (uri == "about:blank" || uri.starts_with("data:text/html;") || address.as_ref() == Some(&uri)) {
                         let mut id = 0;
                         args.NavigationId(&mut id)?;
                         starting_id.set(Some(id));
@@ -140,8 +145,10 @@ impl Renderer {
         }));
         let loaded = self.web.add_NavigationCompleted(&event, &mut completed_token)
             .map_err(web_error).and_then(|()| {
-                let html = wide(&html.replacen("</head>", PRINT_STYLE, 1));
-                self.web.NavigateToString(PCWSTR(html.as_ptr())).map_err(web_error)
+                match file {
+                    Some(address) => self.web.Navigate(PCWSTR(wide(address).as_ptr())),
+                    None => self.web.NavigateToString(PCWSTR(wide(html).as_ptr())),
+                }.map_err(web_error)
                     .and_then(|()| wait_for_callback(&result, canceled))
                     .and_then(|success| if success { Ok(()) } else {
                         Err(io::Error::other("WebView2 nie wczytał dokumentu do eksportu PDF."))
@@ -160,7 +167,11 @@ fn web_error(error: windows::core::Error) -> io::Error {
 }
 
 unsafe fn wait_for_callback<T>(result: &RefCell<Option<T>>, canceled: &AtomicBool) -> io::Result<T> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    wait_up_to(Duration::from_secs(30), result, canceled)
+}
+
+unsafe fn wait_up_to<T>(limit: Duration, result: &RefCell<Option<T>>, canceled: &AtomicBool) -> io::Result<T> {
+    let deadline = Instant::now() + limit;
     loop {
         if canceled.load(Ordering::Acquire) {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
@@ -221,6 +232,16 @@ fn decode_base64(data: &str) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Wymaga WebView2"]
+    fn long_page_is_loaded_from_a_file_and_printed_whole() {
+        let markup = format!("<p>{}</p>", "Zażółć gęślą jaźń. ".repeat(10)).repeat(10_000);
+        let html = document_preview::text_document(document_preview::Format::Html, "Książka", &markup).unwrap();
+        let canceled = AtomicBool::new(false);
+        let pdf = Renderer::new(&canceled).unwrap().render(&html, &canceled).unwrap();
+        assert!(pdf_extract::Document::load_mem(&pdf).unwrap().get_pages().len() > 500);
+    }
 
     #[test]
     fn export_requests_tags_and_outline_and_rejects_an_untagged_response() {

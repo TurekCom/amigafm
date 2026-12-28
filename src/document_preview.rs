@@ -14,8 +14,14 @@ use super::text_decoding::{Decoded, decode};
 use super::transfer_io::WorkingFile;
 use super::word_numbering::{Item, Numbering, Shape, written};
 
-const XML_LIMIT: u64 = 4 * 1024 * 1024;
-pub(super) const HTML_LIMIT: usize = 900 * 1024;
+// One part of a package after decompression.
+const XML_LIMIT: u64 = 32 * 1024 * 1024;
+// WebView2 takes at most 2 MB directly, in UTF-16. Longer pages go through a file.
+const DIRECT_HTML: usize = 900 * 1024;
+// With a screen reader attached the browser needs about 0.5 GB for a page of 4 MB.
+const PREVIEW_LIMIT: usize = 4 * 1024 * 1024;
+pub(super) const CONVERSION_LIMIT: usize = 64 * 1024 * 1024;
+pub(super) const CONVERSION_TOO_LONG: &str = "Dokument ma ponad 64 MB tekstu. Konwersja obsługuje krótsze dokumenty.";
 pub(super) const REMOTE_DOCX_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,24 +121,48 @@ impl Format {
 pub(super) struct Document {
     pub html: String,
     pub source: Option<String>,
-    pub pdf: Option<PdfSource>,
+    pub pdf: Option<PageFile>,
+    // Holds the page instead of `html` when it is long.
+    pub page: Option<PageFile>,
     pub has_pdf_outline: bool,
     pub has_pdf_page_links: bool,
 }
 
-pub(super) struct PdfSource {
+impl Document {
+    pub(super) fn file_url(&self) -> Option<&url::Url> {
+        self.pdf.as_ref().or(self.page.as_ref()).map(|page| &page.url)
+    }
+}
+
+pub(super) struct PageFile {
     pub file: Arc<WorkingFile>,
     pub url: url::Url,
 }
 
+impl PageFile {
+    fn new(file: WorkingFile) -> io::Result<Self> {
+        let url = url::Url::from_file_path(&file.path)
+            .map_err(|_| io::Error::other("Podgląd potrzebuje pełnej ścieżki pliku."))?;
+        Ok(Self { file: Arc::new(file), url })
+    }
+}
+
+// Gives the file that has to be opened instead of a page too long to pass directly.
+pub(super) fn page_file(html: &str) -> io::Result<Option<PageFile>> {
+    if html.encode_utf16().count() <= DIRECT_HTML {
+        return Ok(None);
+    }
+    preview_working_file("strona.html", |file| io::Write::write_all(file, html.as_bytes()))
+        .and_then(PageFile::new).map(Some)
+}
+
 pub(super) fn from_pdf(path: PathBuf, temporary: bool) -> io::Result<Document> {
     let file = WorkingFile { path, temporary };
-    let url = url::Url::from_file_path(&file.path)
-        .map_err(|_| io::Error::other("Podgląd PDF potrzebuje pełnej ścieżki pliku."))?;
     Ok(Document {
         html: String::new(),
         source: None,
-        pdf: Some(PdfSource { file: Arc::new(file), url }),
+        pdf: Some(PageFile::new(file)?),
+        page: None,
         has_pdf_outline: false,
         has_pdf_page_links: false,
     })
@@ -145,7 +175,8 @@ pub(super) fn from_text(
     shortened: bool,
 ) -> io::Result<Document> {
     let markup = render_text(format, &source.text)?;
-    build_document(title, &markup, Some(source.text), source.warning.as_deref(), shortened)
+    let cut = shortened.then(|| "Pokazano pierwsze 256 KB pliku.".to_owned());
+    build_document(title, markup, Some(source.text), source.warning, cut)
 }
 
 fn render_text(format: Format, source: &str) -> io::Result<String> {
@@ -174,8 +205,8 @@ pub(super) fn preview_working_file(
     result.map(|()| working)
 }
 
-pub(super) fn from_rendered_html(title: &str, html: &str) -> io::Result<Document> {
-    build_document(title, html, None, None, false)
+pub(super) fn from_rendered_html(title: &str, html: String) -> io::Result<Document> {
+    build_document(title, html, None, None, None)
 }
 
 fn markdown_to_html(source: &str) -> String {
@@ -219,7 +250,7 @@ pub(super) fn convert_text(
 }
 
 pub(super) fn text_document(format: Format, title: &str, source: &str) -> io::Result<String> {
-    Ok(build_document(title, &render_text(format, source)?, None, None, false)?.html)
+    Ok(whole_page(title, &render_text(format, source)?, "", ""))
 }
 
 pub(super) fn html_to_markdown(markup: &str) -> io::Result<String> {
@@ -251,44 +282,61 @@ fn markdown_converter() -> htmd::HtmlToMarkdownBuilder {
 
 fn build_document(
     title: &str,
-    markup: &str,
+    mut markup: String,
     source: Option<String>,
-    warning: Option<&str>,
-    shortened: bool,
+    warning: Option<String>,
+    mut cut: Option<String>,
 ) -> io::Result<Document> {
-    if markup.len() > HTML_LIMIT {
-        return Err(io::Error::other(
-            "Dokument przekracza rozmiar obsługiwany przez podgląd.",
-        ));
+    if let Some(end) = shorter_end(&markup, PREVIEW_LIMIT) {
+        let percent = (end as u64 * 100 / markup.len() as u64).max(1);
+        markup.truncate(end);
+        cut.get_or_insert_default().push_str(&format!("Pokazano około {percent} procent treści."));
     }
+    let mut before = warning.map(|text| format!("<p>Uwaga: {}</p>", escape(&text))).unwrap_or_default();
+    let mut after = "";
+    if let Some(cut) = cut {
+        let _ = write!(before, "<p>Uwaga: dokument jest za długi na podgląd i został skrócony. {} \
+            Całość otwiera Enter w panelu.</p>", escape(&cut));
+        after = "<p>Koniec podglądu. Pokazano początek pliku.</p>";
+    }
+    let html = whole_page(title, &markup, &before, after);
+    drop(markup);
+    let page = page_file(&html)?;
+    Ok(Document {
+        html: if page.is_some() { String::new() } else { html },
+        source,
+        pdf: None,
+        page,
+        has_pdf_outline: false,
+        has_pdf_page_links: false,
+    })
+}
+
+// Where to end a text that is over the limit, best after a whole paragraph.
+fn shorter_end(markup: &str, limit: usize) -> Option<usize> {
+    if markup.len() <= limit {
+        return None;
+    }
+    let part = &markup[..markup.floor_char_boundary(limit)];
+    let whole = ["</p>", "</li>", "</tr>", "</div>", "</pre>"].iter()
+        .filter_map(|tag| Some(part.rfind(tag)? + tag.len())).max().filter(|end| *end > part.len() / 2);
+    Some(whole.unwrap_or_else(|| match part.rfind('<') {
+        Some(open) if !part[open..].contains('>') => open,
+        _ => part.rfind(char::is_whitespace).filter(|end| *end > part.len() / 2).unwrap_or(part.len()),
+    }))
+}
+
+fn whole_page(title: &str, markup: &str, before: &str, after: &str) -> String {
     let body = clean_html(markup);
-    let status = if shortened {
-        "<p>Pokazano początek pliku.</p>"
-    } else {
-        ""
-    };
-    let warning = warning.map(|text| format!("<p>Uwaga: {}</p>", escape(text))).unwrap_or_default();
     let title = escape(title);
-    let html = format!(
+    format!(
         "<!doctype html><html lang=\"pl\"><head><meta charset=\"utf-8\">\
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">\
          <meta name=\"referrer\" content=\"no-referrer\"><title>{title}</title>\
          <style>:root{{color-scheme:light dark}}body{{font:1rem/1.6 system-ui;margin:1.75rem auto;padding:0 1.25rem;max-width:76ch}}\
          a{{color:LinkText}}th,td{{border:1px solid GrayText;padding:.2rem .6rem}}table{{border-collapse:collapse}}pre{{white-space:pre-wrap}}</style>\
-         </head><body><main>{warning}{body}{status}</main></body></html>"
-    );
-    if html.encode_utf16().count() > HTML_LIMIT {
-        return Err(io::Error::other(
-            "Dokument przekracza rozmiar obsługiwany przez podgląd.",
-        ));
-    }
-    Ok(Document {
-        html,
-        source,
-        pdf: None,
-        has_pdf_outline: false,
-        has_pdf_page_links: false,
-    })
+         </head><body><main>{before}{body}{after}</main></body></html>"
+    )
 }
 
 pub(super) fn html_for_offline_conversion(markup: &str) -> String {
@@ -442,43 +490,62 @@ fn plain_text(markup: &str, numbered: bool) -> String {
 }
 
 pub(super) fn from_epub(reader: impl Read + Seek, title: &str) -> io::Result<Document> {
-    let book = epub_markup(reader)?;
-    build_document(title, &book.html, None, book.warning.as_deref(), book.shortened)
+    let book = epub_markup(reader, PREVIEW_LIMIT)?;
+    build_document(title, book.html, None, book.warning, book.cut)
 }
 
 // The text and its warning for a conversion, which reports the warning on its own.
 pub(super) fn whole_epub(reader: impl Read + Seek, title: &str) -> io::Result<(String, Option<String>)> {
-    let book = epub_markup(reader)?;
-    if book.shortened {
-        return Err(io::Error::other("Dokument przekracza rozmiar obsługiwany przez konwersję."));
+    let book = epub_markup(reader, CONVERSION_LIMIT)?;
+    if book.cut.is_some() {
+        return Err(io::Error::other(CONVERSION_TOO_LONG));
     }
-    Ok((build_document(title, &book.html, None, None, false)?.html, book.warning))
+    Ok((whole_page(title, &book.html, "", ""), book.warning))
 }
 
 struct Book {
     html: String,
     warning: Option<String>,
-    shortened: bool,
+    cut: Option<String>,
 }
 
-fn epub_markup(reader: impl Read + Seek) -> io::Result<Book> {
+fn epub_markup(reader: impl Read + Seek, limit: usize) -> io::Result<Book> {
     let mut archive = ZipArchive::new(reader).map_err(io::Error::other)?;
     let mut chapters = Vec::new();
     let mut loaded_bytes = 0;
-    let mut shortened = false;
-    let mut warning = None;
-    for (url, path) in epub_spine(&mut archive)? {
+    let mut cut = None;
+    let mut missing = 0;
+    let mut warning: Option<String> = None;
+    let spine = epub_spine(&mut archive)?;
+    let total = spine.len();
+    for (url, path) in spine {
         let Some(chapter) = part_bytes(&mut archive, &path)? else {
+            missing += 1;
             continue;
         };
-        let Decoded { text: chapter, warning: decoding } = decode(&chapter, true, false);
-        warning = warning.or(decoding);
+        let Decoded { text: mut chapter, warning: decoding } = decode(&chapter, true, false);
         loaded_bytes += chapter.len();
-        if loaded_bytes > HTML_LIMIT / 2 {
-            shortened = true;
+        if loaded_bytes > limit {
+            if chapters.is_empty() {
+                chapter.truncate(shorter_end(&chapter, limit).unwrap_or(chapter.len()));
+                cut = Some(format!("Pokazano początek pierwszej z {total} części książki."));
+            } else {
+                cut = Some(format!("Pokazano części książki od 1 do {} z {total}.", chapters.len() + missing));
+                break;
+            }
+        }
+        warning = warning.or(decoding);
+        chapters.push((url, path, chapter));
+        if cut.is_some() {
             break;
         }
-        chapters.push((url, path, chapter));
+    }
+    if missing > 0 {
+        let warning = warning.get_or_insert_default();
+        if !warning.is_empty() {
+            warning.push(' ');
+        }
+        let _ = write!(warning, "W pliku EPUB brakuje {missing} z {total} części wymienionych w spisie.");
     }
     let mut routes = HashMap::new();
     for (index, (_, path, _)) in chapters.iter().enumerate() {
@@ -493,11 +560,15 @@ fn epub_markup(reader: impl Read + Seek) -> io::Result<Book> {
         }
     }
     if markup.is_empty() {
-        return Err(io::Error::other(
-            "EPUB nie zawiera rozdziałów dostępnych do podglądu.",
-        ));
+        return Err(io::Error::other(if total == 0 {
+            "Spis treści tego pliku EPUB nie wymienia żadnych części książki."
+        } else if missing == total {
+            "W pliku EPUB brakuje wszystkich części książki wymienionych w spisie."
+        } else {
+            "Części tej książki EPUB nie zawierają tekstu."
+        }));
     }
-    Ok(Book { html: markup, warning, shortened })
+    Ok(Book { html: markup, warning, cut })
 }
 
 fn append_epub_article(markup: &mut String, index: usize, cleaned: &str) {
@@ -516,7 +587,7 @@ fn epub_articles_survive_final_sanitizing() {
     let mut body = String::new();
     append_epub_article(&mut body, 0, "<p>Tekst</p>");
     append_epub_article(&mut body, 1, "<h3 id=\"abc\">Dalej</h3>");
-    let doc = build_document("Test", &body, None, None, false).unwrap();
+    let doc = build_document("Test", body, None, None, None).unwrap();
     assert_eq!(doc.html.matches("<article>").count(), 2);
     assert!(doc.html.contains("<h2>Rozdział 1</h2>"));
     assert!(!doc.html.contains("Rozdział 2"));
@@ -685,13 +756,21 @@ fn part_bytes<R: Read + Seek>(archive: &mut ZipArchive<R>, path: &str) -> io::Re
     entry.take(XML_LIMIT + 1).read_to_end(&mut buffer)?;
     if buffer.len() as u64 > XML_LIMIT {
         return Err(io::Error::other(
-            "Część dokumentu Word przekracza limit podglądu.",
+            "Część dokumentu ma ponad 32 MB. Otwórz go klawiszem Enter w panelu.",
         ));
     }
     Ok(Some(buffer))
 }
 
 pub(super) fn from_docx(reader: impl Read + Seek, title: &str) -> io::Result<Document> {
+    build_document(title, docx_markup(reader)?, None, None, None)
+}
+
+pub(super) fn whole_docx(reader: impl Read + Seek, title: &str) -> io::Result<String> {
+    Ok(whole_page(title, &docx_markup(reader)?, "", ""))
+}
+
+fn docx_markup(reader: impl Read + Seek) -> io::Result<String> {
     let mut archive = ZipArchive::new(reader).map_err(io::Error::other)?;
     let body = part(&mut archive, "word/document.xml")?
         .ok_or_else(|| io::Error::other("Brak głównej części dokumentu Word."))?;
@@ -715,12 +794,12 @@ pub(super) fn from_docx(reader: impl Read + Seek, title: &str) -> io::Result<Doc
     let mut markup = String::new();
     render.blocks(body, &mut markup, 0)?;
     render.notes(&mut markup)?;
-    build_document(title, &markup, None, None, false)
+    Ok(markup)
 }
 
 fn parse_xml(input: &str) -> io::Result<Xml<'_>> {
     let options = ParsingOptions {
-        nodes_limit: 200_000,
+        nodes_limit: 4_000_000,
         allow_dtd: false,
         ..ParsingOptions::default()
     };
@@ -1000,10 +1079,8 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
                 }
                 _ => {}
             }
-            if out.len() > HTML_LIMIT {
-                return Err(io::Error::other(
-                    "Dokument przekracza rozmiar obsługiwany przez podgląd.",
-                ));
+            if out.len() > CONVERSION_LIMIT {
+                return Err(io::Error::other("Dokument ma ponad 64 MB tekstu. Otwórz go klawiszem Enter w panelu."));
             }
         }
         Self::close_lists(&mut open, 0, out);
@@ -1071,7 +1148,7 @@ mod tests {
             assert_eq!(Format::for_path(path).and_then(Format::pandoc_reader), Some(reader));
             assert!(Format::convertible(path).is_none());
             let view = from_rendered_html(file,
-                "<h1>Nagłówek</h1><ul><li>Punkt</li></ul><a href='https://example.test/'>Link</a><script>alert(1)</script>").unwrap();
+                "<h1>Nagłówek</h1><ul><li>Punkt</li></ul><a href='https://example.test/'>Link</a><script>alert(1)</script>".to_owned()).unwrap();
             assert!(view.source.is_none());
             assert!(view.html.contains("<h1>Nagłówek</h1>"));
             assert!(view.html.contains("<ul><li>Punkt</li></ul>"));
@@ -1357,6 +1434,56 @@ mod tests {
         assert!(html.contains("id=\"odsylacz-1\"") && html.contains("href=\"#przypis-1\"") && html.contains("href=\"https://example.test/a\""), "{html}");
         assert_eq!(html_to_text(&html), "Tekst[1] dalej[i][2]\r\n\r\nPrzypisy dolne\r\n\r\n[1] Pierwszy.\r\n\r\n[2] Drugi.\r\n\r\nPrzypisy końcowe\r\n\r\n[i] Koniec.");
         assert!(html_to_markdown(&html).unwrap().contains("Drugi."));
+    }
+
+    #[test]
+    fn long_epub_says_first_where_it_is_cut_and_converts_whole() {
+        let long = format!("<p>{}</p>", "słowo ".repeat(200));
+        let parts = [long.as_bytes(), long.as_bytes(), b"<p>Koniec</p>"];
+        let cut = epub_markup(book(&parts), long.len() + 10).unwrap();
+        assert_eq!(cut.cut.as_deref(), Some("Pokazano części książki od 1 do 1 z 3."));
+        assert_eq!(cut.html.matches("<article>").count(), 1);
+        let first = epub_markup(book(&parts), 600).unwrap();
+        assert_eq!(first.cut.as_deref(), Some("Pokazano początek pierwszej z 3 części książki."));
+        assert!(first.html.contains("słowo słowo"));
+        assert!(epub_markup(book(&parts), PREVIEW_LIMIT).unwrap().cut.is_none());
+
+        let page = build_document("K", cut.html, None, None, cut.cut).unwrap().html;
+        assert!(page.contains("<main><p>Uwaga: dokument jest za długi na podgląd i został skrócony. Pokazano części książki od 1 do 1 z 3."));
+        assert!(page.contains("<p>Koniec podglądu."));
+        assert!(whole_epub(book(&parts), "K").unwrap().0.contains("Koniec"));
+    }
+
+    #[test]
+    fn epub_without_text_gives_the_real_reason() {
+        let error = |file| from_epub(file, "K").err().unwrap().to_string();
+        assert!(error(book(&[])).contains("nie wymienia"));
+        assert!(error(book(&[b" "])).contains("nie zawierają tekstu"));
+        let opf = b"<package><manifest><item id='a' href='a'/><item id='b' href='b'/></manifest><spine><itemref idref='a'/><itemref idref='b'/></spine></package>";
+        let container = b"<container><rootfile full-path='k.opf'/></container>";
+        let parts: [(&str, &[u8]); 3] = [("META-INF/container.xml", container), ("k.opf", opf), ("b", b"<p>Jest</p>")];
+        assert!(error(package(&parts[..2])).contains("brakuje wszystkich"));
+        let (html, warning) = whole_epub(package(&parts), "K").unwrap();
+        assert!(html.contains("Jest"));
+        assert_eq!(warning.as_deref(), Some("W pliku EPUB brakuje 1 z 2 części wymienionych w spisie."));
+    }
+
+    #[test]
+    fn long_page_uses_a_temporary_file_and_an_overlong_one_is_cut_at_a_paragraph() {
+        let paragraph = "<p>Zażółć gęślą jaźń</p>";
+        let whole = from_rendered_html("K", paragraph.repeat(50_000)).unwrap();
+        let path = whole.page.as_ref().unwrap().file.path.clone();
+        assert!(whole.html.is_empty() && whole.file_url().is_some());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("Uwaga"));
+        drop(whole);
+        assert!(!path.exists());
+
+        let cut = from_rendered_html("K", paragraph.repeat(200_000)).unwrap();
+        let html = std::fs::read_to_string(&cut.page.as_ref().unwrap().file.path).unwrap();
+        assert!(html.contains("skrócony. Pokazano około 63 procent treści."));
+        assert!(html.contains("jaźń</p><p>Koniec podglądu.") && html.len() < PREVIEW_LIMIT + 4096);
+        assert_eq!(shorter_end("krótki", 7), None);
+        assert_eq!(shorter_end("ab <a href='x'>c", 6), Some(3));
     }
 
     #[test]
