@@ -9570,7 +9570,7 @@ impl AppState {
             return;
         }
         match self.current_single_target(panel_index) {
-            Ok(path) => match open_properties_sheet(self.hwnd, &path, Some("Security")) {
+            Ok(path) => match open_properties_sheet(self.hwnd, &path, Some(&security_page_name())) {
                 Ok(()) => self.notify(format!("uprawnienia {}", display_name(&path))),
                 Err(error) => self.report_error(error),
             },
@@ -17102,6 +17102,33 @@ fn sanitize_file_component(value: &str) -> String {
         "remote".to_string()
     } else {
         output
+    }
+}
+
+/// The properties window finds a tab only by its name in the Windows display language.
+fn security_page_name() -> String {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::LoadStringW;
+    const TITLE: u32 = 2;
+    const POLISH: u16 = 0x15;
+
+    unsafe {
+        // This library adds the tab.
+        let library = LoadLibraryExW(wide("rshx32.dll").as_ptr(), null_mut(),
+            LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if !library.is_null() {
+            let mut name = [0u16; 128];
+            let length = LoadStringW(library, TITLE, name.as_mut_ptr(), name.len() as i32);
+            FreeLibrary(library);
+            if length > 0 {
+                return String::from_utf16_lossy(&name[..length as usize]);
+            }
+        }
+        if GetUserDefaultUILanguage() & 0x3ff == POLISH { "Zabezpieczenia" } else { "Security" }.to_owned()
     }
 }
 
@@ -25543,32 +25570,15 @@ mod tests {
     }
 
     #[test]
-    fn http_session_builds_encoded_file_url() {
-        let resource = NetworkResource {
-            protocol: NetworkProtocol::Https,
-            host: "example.com/pliki".to_string(),
-            anonymous: true,
-            ..Default::default()
-        };
-        let session = HttpSession::new(resource).unwrap();
-        let url = session
-            .url_for_path(Path::new("/cos tam.mp3"), false)
-            .unwrap();
-
-        assert_eq!(url.as_str(), "https://example.com/pliki/cos%20tam.mp3");
+    fn security_tab_has_the_name_used_by_windows() {
+        let name = security_page_name();
+        assert!(!name.is_empty() && !name.contains(['&', '%']), "{name}");
+        let language = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3ff;
+        for (expected, id) in [("Zabezpieczenia", 0x15), ("Security", 0x09)] {
+            assert_eq!(name == expected, language == id);
+        }
     }
 
-    #[test]
-    fn http_media_is_downloaded_instead_of_opened_as_system_stream() {
-        let resource = NetworkResource {
-            protocol: NetworkProtocol::Https,
-            host: "example.com/pliki".to_string(),
-            anonymous: true,
-            ..Default::default()
-        };
-
-        assert!(remote_media_stream_target(&resource, Path::new("/cos tam.mp3")).is_none());
-    }
     #[test]
     fn going_up_from_the_network_returns_to_its_row_among_the_drives() {
         let mut app = AppState::with_settings(AppSettings::default()).unwrap();
@@ -25599,6 +25609,33 @@ mod tests {
         assert_eq!(panel.selected, 0);
     }
 
+    #[test]
+    fn http_session_builds_encoded_file_url() {
+        let resource = NetworkResource {
+            protocol: NetworkProtocol::Https,
+            host: "example.com/pliki".to_string(),
+            anonymous: true,
+            ..Default::default()
+        };
+        let session = HttpSession::new(resource).unwrap();
+        let url = session
+            .url_for_path(Path::new("/cos tam.mp3"), false)
+            .unwrap();
+
+        assert_eq!(url.as_str(), "https://example.com/pliki/cos%20tam.mp3");
+    }
+
+    #[test]
+    fn http_media_is_downloaded_instead_of_opened_as_system_stream() {
+        let resource = NetworkResource {
+            protocol: NetworkProtocol::Https,
+            host: "example.com/pliki".to_string(),
+            anonymous: true,
+            ..Default::default()
+        };
+
+        assert!(remote_media_stream_target(&resource, Path::new("/cos tam.mp3")).is_none());
+    }
 
     #[test]
     fn http_media_preview_streams_with_encoded_url() {
