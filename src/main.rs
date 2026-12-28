@@ -23,6 +23,7 @@ mod document_conversion;
 mod deferred_files;
 mod document_preview;
 mod document_window;
+mod error_text;
 mod exe_details;
 mod favorites;
 mod file_apps;
@@ -4941,18 +4942,18 @@ impl AppState {
         if let Some(cancel) = self.file_details_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
-        self.status_line = message.into();
+        self.status_line = error_text::for_display(message);
         self.update_status_control();
     }
 
     fn notify(&mut self, message: impl Into<String>) {
-        let message = message.into();
+        let message = error_text::for_display(message);
         self.set_status(message.clone());
         self.nvda.speak(&message);
     }
 
     fn notify_non_interrupting(&mut self, message: impl Into<String>) {
-        let message = message.into();
+        let message = error_text::for_display(message);
         self.set_status(message.clone());
         self.nvda.speak_non_interrupting(&message);
     }
@@ -4970,11 +4971,12 @@ impl AppState {
     }
 
     fn report_error_for(&mut self, owner: HWND, error: impl std::fmt::Display) {
+        let error = error_text::for_display(error.to_string());
         self.notify(format!("błąd: {error}"));
         unsafe {
             MessageBoxW(
                 owner,
-                wide(&error.to_string()).as_ptr(),
+                wide(&error).as_ptr(),
                 wide("Błąd").as_ptr(),
                 MB_OK | MB_ICONERROR,
             );
@@ -9756,6 +9758,8 @@ impl AppState {
             Err(error) => {
                 if is_uac_canceled_error(&error) {
                     self.notify("anulowano");
+                } else if error.kind() == io::ErrorKind::AlreadyExists {
+                    self.report_error(NAME_TAKEN);
                 } else {
                     self.report_error(error);
                 }
@@ -9916,6 +9920,7 @@ impl AppState {
                     Err(error) => return self.report_error(error),
                 }
             }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return self.report_error(NAME_TAKEN),
             Err(error) => return self.report_error(error),
         };
         self.file_undo.record(file_undo::Kind::CreateFolder, undo.into_iter().collect(), 1);
@@ -13924,7 +13929,8 @@ unsafe extern "system" fn progress_dialog_proc(
                         let should_auto_close = (state.options.auto_close_on_success && outcome == WorkerOutcome::Success)
                             || (state.options.auto_close_on_cancel && outcome == WorkerOutcome::Canceled);
                         let should_auto_close_retryable = state.options.closes_for_sftp_retry(&outcome);
-                        state.lines = lines;
+                        let speech = error_text::for_display(speech);
+                        state.lines = lines.into_iter().map(error_text::for_display).collect();
                         state.running = false;
                         state.current_line =
                             state.current_line.min(state.lines.len().saturating_sub(1));
@@ -14212,6 +14218,8 @@ struct InputDialogLabels<'a> {
     accept: &'static str,
     cancel: &'static str,
 }
+
+const NAME_TAKEN: &str = "Plik lub folder o tej nazwie już istnieje. Podaj inną nazwę.";
 
 const RENAME_DIALOG: InputDialogLabels<'static> = InputDialogLabels {
     title: "Zmiana nazwy",
