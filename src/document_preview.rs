@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pulldown_cmark::{Options, Parser, html};
 use html5ever::tokenizer::{BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer};
@@ -211,7 +212,7 @@ pub(super) fn from_pdf_text(title: &str, html: String, pages: usize) -> io::Resu
         let last = html[..end].rmatch_indices(">Strona ").find_map(|(at, name)| {
             html[at + name.len()..end].split_once("</h2>")?.0.parse::<usize>().ok()
         })?;
-        Some(format!("Pokazano strony od 1 do {last} z {pages}, ostatnia może być niepełna. "))
+        Some(format!("Pokazano strony od 1 do {last} z {pages}."))
     });
     build_document(title, html, None, None, cut)
 }
@@ -264,6 +265,78 @@ pub(super) fn text_document(format: Format, title: &str, source: &str) -> io::Re
     Ok(whole_page(title, &render_text(format, source)?, "", ""))
 }
 
+// Markdown has no letters, Roman numerals or numbers out of order, so these stay as text.
+// It also joins neighbouring lists and needs a blank line before a list starting with another number.
+fn markdown_list(handlers: &dyn htmd::element_handler::Handlers, element: &htmd::element_handler::Element)
+    -> Option<htmd::element_handler::HandlerResult>
+{
+    let attribute = |name: &str| element.node.attr(name).map(|value| value.to_string());
+    let children = element.node.children();
+    let is_item = |tag: Option<&str>| tag == Some("li");
+    let kind = attribute("type").unwrap_or_default();
+    let reversed = attribute("reversed").is_some();
+    let start = attribute("start").and_then(|start| start.parse::<i64>().ok());
+    let inside_item = element.node.parent().is_some_and(|parent| is_item(parent.tag_name()));
+    let frame = |text: &str, apart: bool| {
+        let around = if apart || !inside_item { "\n\n" } else { "\n" };
+        Some(format!("{around}{text}{around}").into())
+    };
+    if matches!(kind.as_str(), "" | "1") && !reversed && start.is_none_or(|start| start > 0)
+        && !children.iter().any(|child| child.attr("value").is_some())
+    {
+        let list = handlers.fallback(element)?.content;
+        let list = list.trim_matches('\n');
+        let siblings = element.node.parent().map(|parent| {
+            let mut previous = None;
+            for child in parent.children().iter() {
+                if child == *element.node { break; }
+                if let Some(tag) = child.tag_name() { previous = Some(tag == "ol"); }
+            }
+            previous == Some(true)
+        });
+        return if siblings == Some(true) {
+            frame(&format!("<!-- -->\n\n{list}"), true)
+        } else {
+            frame(list, start.is_some_and(|start| start != 1))
+        };
+    }
+    let count = children.iter().filter(|child| is_item(child.tag_name())).count() as i64;
+    let mut next = start.unwrap_or(if reversed { count } else { 1 });
+    let mut list = String::new();
+    for child in children.iter() {
+        let Some(result) = handlers.handle(&child, element.context) else { continue; };
+        if !is_item(child.tag_name()) {
+            if !result.content.trim().is_empty() {
+                let _ = write!(list, "\n{}\n", result.content.trim_matches('\n'));
+            }
+            continue;
+        }
+        let number = child.attr("value").and_then(|value| value.to_string().parse().ok()).unwrap_or(next);
+        next = if reversed { number.saturating_sub(1) } else { number.saturating_add(1) };
+        let label = u32::try_from(number).map_or_else(|_| number.to_string(), |number| written(number, list_format(&kind)));
+        // A backslash keeps digits from starting one more list.
+        let escape = if label.ends_with(|c: char| c.is_ascii_digit()) { "\\" } else { "" };
+        let _ = write!(list, "\n-   {label}{escape}.");
+        for (index, line) in result.content.trim_matches('\n').lines().enumerate() {
+            let before = match index { 0 => " ", _ if line.is_empty() => "\n", _ => "\n    " };
+            list.push_str(before);
+            list.push_str(line);
+        }
+    }
+    let list = list.trim_matches('\n');
+    if list.is_empty() { None } else { frame(list, false) }
+}
+
+fn list_format(kind: &str) -> &'static str {
+    match kind {
+        "a" => "lowerLetter",
+        "A" => "upperLetter",
+        "i" => "lowerRoman",
+        "I" => "upperRoman",
+        _ => "decimal",
+    }
+}
+
 pub(super) fn html_to_markdown(markup: &str) -> io::Result<String> {
     markdown_converter().build().convert(clean_html(markup).to_string())
 }
@@ -289,6 +362,7 @@ pub(super) fn pdf_html_to_markdown(markup: &str) -> io::Result<String> {
 fn markdown_converter() -> htmd::HtmlToMarkdownBuilder {
     htmd::HtmlToMarkdown::builder()
         .options(htmd::options::Options { pad_table_cells: false, ..Default::default() })
+        .add_handler(vec!["ol"], markdown_list)
 }
 
 fn build_document(
@@ -301,7 +375,10 @@ fn build_document(
     if let Some(end) = shorter_end(&markup, PREVIEW_LIMIT) {
         let percent = (end as u64 * 100 / markup.len() as u64).max(1);
         markup.truncate(end);
-        cut.get_or_insert_default().push_str(&format!("Pokazano około {percent} procent treści."));
+        cut = Some(match cut {
+            Some(cut) => format!("{cut} Ostatnia część może być niepełna."),
+            None => format!("Pokazano około {percent} procent treści."),
+        });
     }
     let mut before = warning.map(|text| format!("<p>Uwaga: {}</p>", escape(&text))).unwrap_or_default();
     let mut after = "";
@@ -376,7 +453,7 @@ fn html_sanitizer() -> ammonia::Builder<'static> {
             "summary",
         ])
         .add_generic_attributes(["id", "lang", "dir"])
-        .add_tag_attributes("ol", ["type"])
+        .add_tag_attributes("ol", ["type", "reversed"])
         .add_tag_attributes("li", ["value"])
         .add_tag_attributes("nav", ["aria-label"])
         .add_tag_attribute_values("h2", "tabindex", ["-1"])
@@ -392,33 +469,57 @@ struct PlainHtml {
     blank_lines: usize,
     preformatted: bool,
     numbered: bool,
-    // The kind and the next number of every open list, nothing for bullets.
-    lists: Vec<Option<(String, u32)>>,
+    // Every open list, nothing for bullets.
+    lists: Vec<Option<PlainList>>,
     after_number: bool,
+    // The place and the digits of the last number, until its item ends.
+    label: Option<(usize, String)>,
+}
+
+struct PlainList {
+    kind: String,
+    next: u32,
+    reversed: bool,
 }
 
 impl PlainHtml {
     fn list_tag(&mut self, tag: &Tag) {
         let attribute = |name: &str| tag.attrs.iter().find(|attr| &*attr.name.local == name).map(|attr| attr.value.to_string());
         let number = |name| attribute(name).and_then(|value| value.parse::<u32>().ok());
+        self.drop_repeated_number();
         match (tag.name.as_ref(), tag.kind) {
             (_, TagKind::EndTag) => { self.lists.pop(); }
-            ("ol", _) => self.lists.push(Some((attribute("type").unwrap_or_default(), number("start").unwrap_or(1)))),
+            ("ol", _) => {
+                let reversed = attribute("reversed").is_some();
+                // The first number of a reversed list is known only at its end, so it needs the start.
+                let next = number("start").or_else(|| (!reversed).then_some(1));
+                self.lists.push(next.map(|next| PlainList { kind: attribute("type").unwrap_or_default(), next, reversed }));
+            }
             _ => self.lists.push(None),
         }
     }
 
     fn item(&mut self, tag: &Tag) {
         let value = tag.attrs.iter().find(|attr| &*attr.name.local == "value").and_then(|attr| attr.value.parse().ok());
-        if let Some(Some((kind, next))) = self.lists.last_mut() {
-            let number = value.unwrap_or(*next);
-            *next = number.saturating_add(1);
-            let format = match kind.as_str() {
-                "a" => "lowerLetter", "A" => "upperLetter", "i" => "lowerRoman", "I" => "upperRoman", _ => "decimal",
-            };
-            let label = format!("{}. ", written(number, format));
-            self.write(&label);
+        if let Some(Some(list)) = self.lists.last_mut() {
+            let number = value.unwrap_or(list.next);
+            list.next = if list.reversed { number.saturating_sub(1) } else { number.saturating_add(1) };
+            let label = written(number, list_format(&list.kind));
+            self.write(&format!("{label}. "));
+            self.label = Some((self.text.len() - label.len() - 1, label));
             self.after_number = true;
+        }
+    }
+
+    // Some books hide the numbers of a list and type them in the text.
+    fn drop_repeated_number(&mut self) {
+        let Some((at, label)) = self.label.take() else { return; };
+        let rest = self.text[at + label.len() + 1..].trim_start();
+        let repeated = rest.strip_prefix(&label).and_then(|rest| rest.strip_prefix(['.', ')']))
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()));
+        if repeated {
+            let end = self.text.len() - rest.len();
+            self.text.replace_range(at..end, "");
         }
     }
 
@@ -465,6 +566,7 @@ impl TokenSink for PlainHtmlSink {
                 }
                 ("br", TagKind::StartTag) | ("li" | "tr", _) => {
                     output.blank_lines = output.blank_lines.max(1);
+                    if &*tag.name == "li" { output.drop_repeated_number(); }
                     if output.numbered && &*tag.name == "li" && tag.kind == TagKind::StartTag {
                         output.item(&tag);
                     }
@@ -500,14 +602,25 @@ fn plain_text(markup: &str, numbered: bool) -> String {
     tokenizer.sink.0.into_inner().text.trim().replace('\n', "\r\n")
 }
 
-pub(super) fn from_epub(reader: impl Read + Seek, title: &str) -> io::Result<Document> {
-    let book = epub_markup(reader, PREVIEW_LIMIT)?;
-    build_document(title, book.html, None, book.warning, book.cut)
+pub(super) fn from_epub(reader: impl Read + Seek, title: &str, canceled: &AtomicBool) -> io::Result<Document> {
+    let book = epub_markup(reader, PREVIEW_LIMIT, canceled)?;
+    // Cleaned chapters can take more space than their source.
+    let cut = shorter_end(&book.html, PREVIEW_LIMIT).and_then(|end| {
+        const START: &str = "<article><span id=\"epub-rozdzial-";
+        let start = book.html[..end].rfind(START)? + START.len();
+        let last = book.html[start..].split('"').next()?;
+        Some(format!("Pokazano części książki od 1 do {last} z {}.", book.total))
+    });
+    build_document(title, book.html, None, book.warning, cut.or(book.cut))
+}
+
+fn check_canceled(canceled: &AtomicBool) -> io::Result<()> {
+    if canceled.load(Ordering::Acquire) { Err(io::ErrorKind::Interrupted.into()) } else { Ok(()) }
 }
 
 // The text and its warning for a conversion, which reports the warning on its own.
-pub(super) fn whole_epub(reader: impl Read + Seek, title: &str) -> io::Result<(String, Option<String>)> {
-    let book = epub_markup(reader, CONVERSION_LIMIT)?;
+pub(super) fn whole_epub(reader: impl Read + Seek, title: &str, canceled: &AtomicBool) -> io::Result<(String, Option<String>)> {
+    let book = epub_markup(reader, CONVERSION_LIMIT, canceled)?;
     if book.cut.is_some() {
         return Err(io::Error::other(CONVERSION_TOO_LONG));
     }
@@ -518,9 +631,10 @@ struct Book {
     html: String,
     warning: Option<String>,
     cut: Option<String>,
+    total: usize,
 }
 
-fn epub_markup(reader: impl Read + Seek, limit: usize) -> io::Result<Book> {
+fn epub_markup(reader: impl Read + Seek, limit: usize, canceled: &AtomicBool) -> io::Result<Book> {
     let mut archive = ZipArchive::new(reader).map_err(io::Error::other)?;
     let mut chapters = Vec::new();
     let mut loaded_bytes = 0;
@@ -529,8 +643,13 @@ fn epub_markup(reader: impl Read + Seek, limit: usize) -> io::Result<Book> {
     let mut warning: Option<String> = None;
     let spine = epub_spine(&mut archive)?;
     let total = spine.len();
-    for (url, path) in spine {
-        let Some(chapter) = part_bytes(&mut archive, &path)? else {
+    for entry in spine {
+        check_canceled(canceled)?;
+        let found = match entry {
+            Some((url, path)) => part_bytes(&mut archive, &path)?.map(|chapter| (url, path, chapter)),
+            None => None,
+        };
+        let Some((url, path, chapter)) = found else {
             missing += 1;
             continue;
         };
@@ -565,6 +684,7 @@ fn epub_markup(reader: impl Read + Seek, limit: usize) -> io::Result<Book> {
     let routes = Arc::new(routes);
     let mut markup = String::new();
     for (index, (url, _, chapter)) in chapters.into_iter().enumerate() {
+        check_canceled(canceled)?;
         let cleaned = clean_epub_chapter(&chapter, index, url, Arc::clone(&routes));
         if !cleaned.trim().is_empty() {
             append_epub_article(&mut markup, index, &cleaned);
@@ -579,7 +699,7 @@ fn epub_markup(reader: impl Read + Seek, limit: usize) -> io::Result<Book> {
             "Części tej książki EPUB nie zawierają tekstu."
         }));
     }
-    Ok(Book { html: markup, warning, cut })
+    Ok(Book { html: markup, warning, cut, total })
 }
 
 fn append_epub_article(markup: &mut String, index: usize, cleaned: &str) {
@@ -605,7 +725,8 @@ fn epub_articles_survive_final_sanitizing() {
     assert!(doc.html.contains("<h3 id=\"abc\">"));
 }
 
-fn epub_spine<R: Read + Seek>(archive: &mut ZipArchive<R>) -> io::Result<Vec<(url::Url, String)>> {
+// An entry without a file in the book is empty.
+fn epub_spine<R: Read + Seek>(archive: &mut ZipArchive<R>) -> io::Result<Vec<Option<(url::Url, String)>>> {
     let container = part(archive, "META-INF/container.xml")?
         .ok_or_else(|| io::Error::other("Brak spisu treści pliku EPUB."))?;
     let container = parse_xml(&container)?;
@@ -637,12 +758,11 @@ fn epub_spine<R: Read + Seek>(archive: &mut ZipArchive<R>) -> io::Result<Vec<(ur
         .flat_map(|node| node.children())
         .filter(|node| node.has_tag_name("itemref"))
     {
-        let Some(href) = attr(node, "idref").and_then(|id| manifest.get(id)) else {
-            continue;
-        };
-        let Ok(url) = base.join(href) else { continue };
-        let Some(path) = epub_book_path(&url)? else { continue; };
-        paths.push((url, path));
+        let url = attr(node, "idref").and_then(|id| manifest.get(id)).and_then(|href| base.join(href).ok());
+        paths.push(match url {
+            Some(url) => epub_book_path(&url)?.map(|path| (url, path)),
+            None => None,
+        });
     }
     Ok(paths)
 }
@@ -657,8 +777,8 @@ pub(super) fn visit_epub_text(
         return Err(io::Error::other("EPUB nie zawiera rozdziałów do odczytu."));
     }
     let mut loaded = 0;
-    for (_, path) in paths {
-        let chapter = part_bytes(&mut archive, &path)?
+    for entry in paths {
+        let chapter = entry.map(|(_, path)| part_bytes(&mut archive, &path)).transpose()?.flatten()
             .ok_or_else(|| io::Error::other("W EPUB brakuje rozdziału ze spisu treści."))?;
         loaded += chapter.len();
         if loaded > 64 * 1024 * 1024 {
@@ -677,18 +797,23 @@ pub(super) fn docx_body_text(reader: impl Read + Seek) -> io::Result<String> {
     let body = child(document.root_element(), "body")
         .ok_or_else(|| io::Error::other("Brak treści dokumentu Word."))?;
     let mut output = String::new();
-    for paragraph in body.descendants().filter(|node| node.has_tag_name("p")) {
+    // The fallback repeats the text of a text box.
+    let paragraphs = body.descendants().filter(|node| {
+        node.has_tag_name("p") && !node.ancestors().any(|node| node.has_tag_name("Fallback"))
+    });
+    for paragraph in paragraphs {
         if !output.is_empty() {
             output.push('\n');
         }
         for item in paragraph.descendants().filter(|node| node.is_element()) {
             if item.ancestors().skip(1).take_while(|node| *node != paragraph)
-                .any(|node| node.has_tag_name("p") || node.has_tag_name("del"))
+                .any(|node| ["p", "del", "moveFrom"].contains(&node.tag_name().name()))
             {
                 continue;
             }
             match item.tag_name().name() {
                 "t" => output.push_str(item.text().unwrap_or_default()),
+                "noBreakHyphen" => output.push('-'),
                 "tab" => output.push('\t'),
                 "br" | "cr" => output.push('\n'),
                 _ => {}
@@ -773,20 +898,24 @@ fn part_bytes<R: Read + Seek>(archive: &mut ZipArchive<R>, path: &str) -> io::Re
     Ok(Some(buffer))
 }
 
-pub(super) fn from_docx(reader: impl Read + Seek, title: &str) -> io::Result<Document> {
-    build_document(title, docx_markup(reader)?, None, None, None)
+pub(super) fn from_docx(reader: impl Read + Seek, title: &str, canceled: &AtomicBool) -> io::Result<Document> {
+    let (markup, warning) = docx_markup(reader, canceled)?;
+    build_document(title, markup, None, warning, None)
 }
 
-pub(super) fn whole_docx(reader: impl Read + Seek, title: &str) -> io::Result<String> {
-    Ok(whole_page(title, &docx_markup(reader)?, "", ""))
+pub(super) fn whole_docx(reader: impl Read + Seek, title: &str, canceled: &AtomicBool) -> io::Result<(String, Option<String>)> {
+    let (markup, warning) = docx_markup(reader, canceled)?;
+    check_canceled(canceled)?;
+    Ok((whole_page(title, &markup, "", ""), warning))
 }
 
-fn docx_markup(reader: impl Read + Seek) -> io::Result<String> {
+fn docx_markup(reader: impl Read + Seek, canceled: &AtomicBool) -> io::Result<(String, Option<String>)> {
     let mut archive = ZipArchive::new(reader).map_err(io::Error::other)?;
     let body = part(&mut archive, "word/document.xml")?
         .ok_or_else(|| io::Error::other("Brak głównej części dokumentu Word."))?;
     let styles = part(&mut archive, "word/styles.xml")?;
     let numbering = part(&mut archive, "word/numbering.xml")?;
+    let settings = part(&mut archive, "word/settings.xml")?;
     let mut read = |path: &str| part(&mut archive, path);
     let links = [
         read("word/_rels/document.xml.rels")?,
@@ -797,15 +926,16 @@ fn docx_markup(reader: impl Read + Seek) -> io::Result<String> {
     let body = parse_xml(&body)?;
     let styles = styles.as_deref().map(parse_xml).transpose()?;
     let numbering = numbering.as_deref().map(parse_xml).transpose()?;
+    let settings = settings.as_deref().map(parse_xml).transpose()?;
     let links = links.iter().map(|part| part.as_deref().map(parse_xml).transpose()).collect::<io::Result<Vec<_>>>()?;
     let notes = notes.iter().map(|part| part.as_deref().map(parse_xml).transpose()).collect::<io::Result<Vec<_>>>()?;
-    let render = Word::new(body.root_element(), styles.as_ref(), &links, numbering.as_ref(), &notes);
+    let render = Word::new(body.root_element(), styles.as_ref(), &links, numbering.as_ref(), &notes, settings.as_ref(), canceled);
     let body = child(body.root_element(), "body")
         .ok_or_else(|| io::Error::other("Brak treści dokumentu Word."))?;
     let mut markup = String::new();
     render.blocks(body, &mut markup, 0)?;
     render.notes(&mut markup)?;
-    Ok(markup)
+    Ok((markup, render.warning()))
 }
 
 fn parse_xml(input: &str) -> io::Result<Xml<'_>> {
@@ -837,6 +967,8 @@ const NOTE_KINDS: [(&str, &str, &str); 2] = [
     ("endnote", "Przypisy końcowe", "lowerRoman"),
 ];
 
+const WORD_TOO_LONG: &str = "Dokument ma ponad 64 MB tekstu. Otwórz go klawiszem Enter w panelu.";
+
 struct Note<'a, 'input> {
     kind: usize,
     label: String,
@@ -850,6 +982,64 @@ struct OpenList {
     next: u32,
 }
 
+// A tracked change that removes or moves away the whole paragraph with its number.
+fn removed(paragraph: Node<'_, '_>) -> bool {
+    let gone = |node: Node<'_, '_>| node.has_tag_name("del") || node.has_tag_name("moveFrom");
+    child(paragraph, "pPr").and_then(|p| child(p, "rPr")).is_some_and(|mark| mark.children().any(gone))
+        && !paragraph.descendants().any(|node| {
+            matches!(node.tag_name().name(), "t" | "sym" | "noBreakHyphen" | "drawing" | "pict" | "object" | "oMath"
+                | "footnoteReference" | "endnoteReference")
+                && !node.ancestors().take_while(|other| *other != paragraph).any(gone)
+        })
+}
+
+// Rows and cells can be wrapped in content controls and tracked changes.
+fn unwrapped<'a, 'input>(parent: Node<'a, 'input>, tag: &str, depth: usize) -> Vec<Node<'a, 'input>> {
+    let mut found = Vec::new();
+    for node in parent.children() {
+        if node.has_tag_name(tag) {
+            found.push(node);
+        } else if depth < 16 && matches!(node.tag_name().name(), "sdt" | "sdtContent" | "customXml" | "ins" | "moveTo") {
+            found.extend(unwrapped(node, tag, depth + 1));
+        }
+    }
+    found
+}
+
+fn alternative<'a, 'input>(node: Node<'a, 'input>) -> Option<Node<'a, 'input>> {
+    child(node, "Choice").or_else(|| child(node, "Fallback"))
+}
+
+// Symbol fonts keep their own signs under the codes of letters.
+fn symbol(font: &str, code: &str) -> Option<char> {
+    const SYMBOL: &str = "\u{a2}′\u{a3}≤\u{a5}∞\u{ab}↔\u{ac}←\u{ad}↑\u{ae}→\u{af}↓\u{b0}°\u{b1}±\u{b2}″\u{b3}≥\u{b4}×\u{b5}∝\u{b6}∂\
+        \u{b7}•\u{b8}÷\u{b9}≠\u{ba}≡\u{bb}≈\u{bc}…\u{c6}∅\u{c7}∩\u{c8}∪\u{ce}∈\u{d0}∠\u{d5}∏\u{d6}√\u{d8}¬\u{d9}∧\u{da}∨\u{db}⇔\u{de}⇒\u{e5}∑\u{f2}∫";
+    const WINGDINGS: &str = "\u{28}☎\u{2a}✉\u{4a}☺\u{6c}●\u{6e}■\u{6f}□\u{71}□\u{75}◆\u{76}❖\u{9f}•\u{a7}▪\u{a8}☐\u{d8}➢\
+        \u{df}←\u{e0}→\u{e1}↑\u{e2}↓\u{e8}➔\u{fb}✗\u{fc}✓\u{fd}☒\u{fe}☑";
+    const WINGDINGS_2: &str = "\u{4f}✗\u{50}✓\u{51}☒\u{52}☑\u{53}☒\u{54}☒\u{a3}☐";
+    const GREEK: [&str; 2] = ["ΑΒΧΔΕΦΓΗΙϑΚΛΜΝΟΠΘΡΣΤΥςΩΞΨΖ", "αβχδεφγηιϕκλμνοπθρστυϖωξψζ"];
+    let code = u32::from_str_radix(code, 16).ok()?;
+    let own = if (0xf000..=0xf0ff).contains(&code) { code - 0xf000 } else { code };
+    let sign = char::from_u32(own)?;
+    let find = |signs: &str| {
+        let mut signs = signs.chars();
+        std::iter::from_fn(|| signs.next().zip(signs.next())).find(|(from, _)| *from == sign).map(|(_, to)| to)
+    };
+    match font.to_ascii_lowercase().as_str() {
+        "symbol" => match sign {
+            'A'..='Z' => GREEK[0].chars().nth((own - 0x41) as usize),
+            'a'..='z' => GREEK[1].chars().nth((own - 0x61) as usize),
+            '-' => Some('−'),
+            '(' | ')' | '+' | ',' | '.' | '/' | '0'..='9' | ':'..='?' | '[' | ']' | '{' | '|' | '}' | ' ' | '!' | '#' | '%' | '&' => Some(sign),
+            _ => find(SYMBOL),
+        },
+        "wingdings" => find(WINGDINGS),
+        "wingdings 2" => find(WINGDINGS_2),
+        "wingdings 3" | "webdings" | "mt extra" | "marlett" => None,
+        _ => (own == code && !sign.is_control() && !('\u{e000}'..='\u{f8ff}').contains(&sign)).then_some(sign),
+    }
+}
+
 struct Word<'a, 'input> {
     styles: HashMap<&'a str, Node<'a, 'input>>,
     // The links of the document itself, then of its footnotes and endnotes.
@@ -857,8 +1047,19 @@ struct Word<'a, 'input> {
     part: Cell<usize>,
     numbering: Numbering<'a, 'input>,
     note_sources: Vec<HashMap<&'a str, Node<'a, 'input>>>,
-    note_formats: [&'a str; 2],
+    // The settings of notes: of every section in order, then of the whole document.
+    sections: Vec<Node<'a, 'input>>,
+    settings: Option<Node<'a, 'input>>,
+    section: Cell<usize>,
+    // The last number and its section, for each kind.
+    note_numbers: Cell<[Option<(u32, usize)>; 2]>,
     notes: RefCell<Vec<Note<'a, 'input>>>,
+    note_places: RefCell<HashMap<(usize, &'a str), usize>>,
+    // Text boxes wait for the end of the paragraph they are anchored in.
+    boxes: RefCell<Vec<Node<'a, 'input>>>,
+    not_shown: RefCell<Vec<&'static str>>,
+    pages_restart_notes: Cell<bool>,
+    canceled: &'a AtomicBool,
 }
 
 impl<'a, 'input: 'a> Word<'a, 'input> {
@@ -868,16 +1069,13 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
         links: &'a [Option<Xml<'input>>],
         numbering: Option<&'a Xml<'input>>,
         notes: &'a [Option<Xml<'input>>],
+        settings: Option<&'a Xml<'input>>,
+        canceled: &'a AtomicBool,
     ) -> Self {
         let nodes = |source: Option<&'a Xml<'input>>| {
             source
                 .into_iter()
                 .flat_map(|xml| xml.root_element().children())
-        };
-        let format = |kind: usize| {
-            let (tag, _, usual) = NOTE_KINDS[kind];
-            let settings = if tag == "footnote" { "footnotePr" } else { "endnotePr" };
-            root.descendants().filter(|node| node.has_tag_name(settings)).find_map(|node| value(node, "numFmt")).unwrap_or(usual)
         };
         Self {
             styles: nodes(styles)
@@ -898,32 +1096,73 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
                 .filter(|node| node.has_tag_name(tag))
                 .filter_map(|node| Some((attr(node, "id")?, node)))
                 .collect()).collect(),
-            note_formats: [format(0), format(1)],
+            // A tracked change keeps the old settings of a section inside the new ones.
+            sections: root.descendants().filter(|node| node.has_tag_name("sectPr")
+                && node.parent().is_some_and(|parent| !parent.has_tag_name("sectPrChange"))).collect(),
+            settings: settings.map(|xml| xml.root_element()),
+            section: Cell::new(0),
+            note_numbers: Cell::default(),
             notes: RefCell::default(),
+            note_places: RefCell::default(),
+            boxes: RefCell::default(),
+            not_shown: RefCell::default(),
+            pages_restart_notes: Cell::new(false),
+            canceled,
         }
     }
 
-    fn note_reference(&self, node: Node<'a, 'input>, kind: usize, out: &mut String) {
-        let Some(&source) = attr(node, "id").and_then(|id| self.note_sources.get(kind)?.get(id)) else { return; };
-        let mut notes = self.notes.borrow_mut();
-        // A mark typed by the author follows in the text and is not counted.
-        let own_mark = attr(node, "customMarkFollows").is_some_and(|value| !matches!(value, "0" | "false"));
-        let label = if own_mark {
-            "*".to_owned()
-        } else {
-            let earlier = notes.iter().filter(|note| note.kind == kind && note.label != "*").count();
-            written(earlier as u32 + 1, self.note_formats[kind])
+    fn note_setting(&self, kind: usize, name: &str) -> Option<&'a str> {
+        let group = if kind == 0 { "footnotePr" } else { "endnotePr" };
+        [self.sections.get(self.section.get()).copied(), self.settings].into_iter().flatten()
+            .find_map(|node| value(child(node, group)?, name))
+    }
+
+    fn note_number(&self, kind: usize) -> u32 {
+        let section = self.section.get();
+        let mut numbers = self.note_numbers.get();
+        let restart = self.note_setting(kind, "numRestart");
+        if restart == Some("eachPage") {
+            self.pages_restart_notes.set(true);
+        }
+        // A reference inside a note comes after the last section.
+        let number = match numbers[kind] {
+            Some((last, place)) if self.part.get() != 0 || place == section || restart != Some("eachSect") => last.saturating_add(1),
+            _ => self.note_setting(kind, "numStart").and_then(|start| start.parse().ok()).unwrap_or(1),
         };
-        notes.push(Note { kind, label: label.clone(), node: source });
-        let number = notes.len();
-        let _ = write!(out, "<a id=\"odsylacz-{number}\" href=\"#przypis-{number}\">[{}]</a>", escape(&label));
+        numbers[kind] = Some((number, section));
+        self.note_numbers.set(numbers);
+        number
+    }
+
+    fn note_reference(&self, node: Node<'a, 'input>, kind: usize, out: &mut String) {
+        let Some((&id, &source)) = attr(node, "id").and_then(|id| self.note_sources.get(kind)?.get_key_value(id)) else { return; };
+        let mut notes = self.notes.borrow_mut();
+        let known = self.note_places.borrow().get(&(kind, id)).copied();
+        let number = known.unwrap_or(notes.len() + 1);
+        if known.is_none() {
+            // A mark typed by the author follows in the text and is not counted.
+            let own_mark = attr(node, "customMarkFollows").is_some_and(|value| !matches!(value, "0" | "false"));
+            let label = if own_mark {
+                "*".to_owned()
+            } else {
+                written(self.note_number(kind), self.note_setting(kind, "numFmt").unwrap_or(NOTE_KINDS[kind].2))
+            };
+            notes.push(Note { kind, label, node: source });
+            self.note_places.borrow_mut().insert((kind, id), number);
+            let _ = write!(out, "<a id=\"odsylacz-{number}\"");
+        } else {
+            out.push_str("<a");
+        }
+        let _ = write!(out, " href=\"#przypis-{number}\">[{}]</a>", escape(&notes[number - 1].label));
     }
 
     fn notes(&self, out: &mut String) -> io::Result<()> {
         let mut sections = [String::new(), String::new()];
         let mut index = 0;
-        // A note can itself refer to another one.
-        while let Some((kind, label, node)) = self.notes.borrow().get(index).map(|note| (note.kind, note.label.clone(), note.node)) {
+        // A note can itself refer to another one, so the list may grow on the way.
+        loop {
+            let next = self.notes.borrow().get(index).map(|note| (note.kind, note.label.clone(), note.node));
+            let Some((kind, label, node)) = next else { break; };
             index += 1;
             self.part.set(kind + 1);
             let mut text = String::new();
@@ -933,11 +1172,52 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
                 Some(rest) => sections[kind].extend([back.as_str(), rest]),
                 None => sections[kind].extend([back.as_str(), "</p>", &text]),
             }
+            if out.len() + sections[0].len() + sections[1].len() > CONVERSION_LIMIT {
+                return Err(io::Error::other(WORD_TOO_LONG));
+            }
         }
         for (section, (_, title, _)) in sections.iter().zip(NOTE_KINDS).filter(|(section, _)| !section.is_empty()) {
             let _ = write!(out, "<section><h2>{title}</h2>{section}</section>");
         }
         Ok(())
+    }
+
+    fn skip(&self, what: &'static str) {
+        let mut not_shown = self.not_shown.borrow_mut();
+        if !not_shown.contains(&what) {
+            not_shown.push(what);
+        }
+    }
+
+    fn warning(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        let not_shown = self.not_shown.borrow();
+        if !not_shown.is_empty() {
+            parts.push(format!("Dokument zawiera elementy, których treści tu nie ma: {}.", not_shown.join(", ")));
+        }
+        if self.pages_restart_notes.get() {
+            parts.push("W dokumencie numery przypisów zaczynają się od nowa na każdej stronie, tutaj są kolejne.".to_owned());
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+
+    // The text boxes of a drawing, with a mark for what cannot be shown as text.
+    fn drawing(&self, node: Node<'a, 'input>, out: &mut String) {
+        let mut boxes = self.boxes.borrow_mut();
+        for node in node.descendants() {
+            // A nested box is found later, with the text of the outer one.
+            if node.ancestors().skip(1).any(|other| boxes.last() == Some(&other)) {
+                continue;
+            }
+            match node.tag_name().name() {
+                "txbxContent" => boxes.push(node),
+                "chart" | "relIds" => {
+                    self.skip("wykresy lub diagramy");
+                    out.push_str(" [wykres lub diagram] ");
+                }
+                _ => {}
+            }
+        }
     }
 
     fn heading(&self, properties: Node<'a, 'input>) -> Option<usize> {
@@ -1003,13 +1283,12 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
             _ => ("ul", "", 0),
         };
         Self::close_lists(open, level + 1, out);
-        if let Some(list) = open.last_mut().filter(|list| list.level == level && list.tag == tag && list.kind == kind) {
-            if number == list.next {
-                out.push_str("</li><li>");
-            } else {
-                let _ = write!(out, "</li><li value=\"{number}\">");
-            }
-            list.next = number + u32::from(tag == "ol");
+        // Another number starts a new list, because converters ignore the number of a single item.
+        if let Some(list) = open.last_mut().filter(|list| {
+            list.level == level && list.tag == tag && list.kind == kind && list.next == number
+        }) {
+            out.push_str("</li><li>");
+            list.next = number.saturating_add(u32::from(tag == "ol"));
             return;
         }
         Self::close_lists(open, level, out);
@@ -1021,7 +1300,7 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
             let _ = write!(out, " start=\"{number}\"");
         }
         out.push_str("><li>");
-        open.push(OpenList { level, tag, kind, next: number + u32::from(tag == "ol") });
+        open.push(OpenList { level, tag, kind, next: number.saturating_add(u32::from(tag == "ol")) });
     }
 
     fn blocks(&self, parent: Node<'a, 'input>, out: &mut String, depth: usize) -> io::Result<()> {
@@ -1032,12 +1311,19 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
         }
         let mut open = Vec::new();
         for node in parent.children().filter(Node::is_element) {
+            check_canceled(self.canceled)?;
             let paragraph = node.has_tag_name("p");
             let properties = child(node, "pPr").filter(|_| paragraph);
+            let ends_section = properties.is_some_and(|p| child(p, "sectPr").is_some());
+            if paragraph && removed(node) {
+                self.section.set(self.section.get() + usize::from(ends_section));
+                continue;
+            }
             let heading = properties.and_then(|p| self.heading(p));
             let item = properties.and_then(|p| self.list(p));
             let list_level = item.as_ref().filter(|_| heading.is_none()).map(|(level, _)| *level);
-            if !paragraph && matches!(node.tag_name().name(), "sectPr" | "bookmarkStart" | "bookmarkEnd" | "proofErr") {
+            if !paragraph && matches!(node.tag_name().name(), "sectPr" | "bookmarkStart" | "bookmarkEnd" | "proofErr" | "del" | "moveFrom"
+                | "commentRangeStart" | "commentRangeEnd" | "moveFromRangeStart" | "moveFromRangeEnd" | "moveToRangeStart" | "moveToRangeEnd") {
                 continue;
             }
             if list_level.is_none() {
@@ -1064,7 +1350,10 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
                 },
                 "tbl" => {
                     out.push_str("<table><tbody>");
-                    for row in node.children().filter(|node| node.has_tag_name("tr")) {
+                    for row in unwrapped(node, "tr", 0) {
+                        if child(row, "trPr").is_some_and(|p| child(p, "del").is_some()) {
+                            continue;
+                        }
                         out.push_str("<tr>");
                         let header = child(row, "trPr")
                             .and_then(|p| child(p, "tblHeader"))
@@ -1074,7 +1363,7 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
                         } else {
                             ("<td>", "</td>")
                         };
-                        for cell in row.children().filter(|node| node.has_tag_name("tc")) {
+                        for cell in unwrapped(row, "tc", 0) {
                             out.push_str(start);
                             self.blocks(cell, out, depth + 1)?;
                             out.push_str(end);
@@ -1088,10 +1377,27 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
                         self.blocks(content, out, depth + 1)?;
                     }
                 }
+                "customXml" | "ins" | "moveTo" => self.blocks(node, out, depth + 1)?,
+                "AlternateContent" => {
+                    if let Some(content) = alternative(node) {
+                        self.blocks(content, out, depth + 1)?;
+                    }
+                }
+                "oMathPara" | "oMath" => {
+                    self.skip("wzory");
+                    out.push_str("<p>[wzór]</p>");
+                }
+                "altChunk" | "subDoc" => self.skip("dołączone dokumenty"),
                 _ => {}
             }
+            if paragraph {
+                for text in self.boxes.take() {
+                    self.blocks(text, out, depth + 1)?;
+                }
+                self.section.set(self.section.get() + usize::from(ends_section));
+            }
             if out.len() > CONVERSION_LIMIT {
-                return Err(io::Error::other("Dokument ma ponad 64 MB tekstu. Otwórz go klawiszem Enter w panelu."));
+                return Err(io::Error::other(WORD_TOO_LONG));
             }
         }
         Self::close_lists(&mut open, 0, out);
@@ -1108,7 +1414,15 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
             match node.tag_name().name() {
                 "t" => out.push_str(&escape(node.text().unwrap_or_default())),
                 "br" | "cr" => out.push_str("<br>"),
-                "tab" => out.push_str(" "),
+                "tab" | "ptab" => out.push_str(" "),
+                "noBreakHyphen" => out.push('-'),
+                "sym" => match symbol(attr(node, "font").unwrap_or_default(), attr(node, "char").unwrap_or_default()) {
+                    Some(symbol) => out.push_str(&escape(symbol.encode_utf8(&mut [0; 4]))),
+                    None => {
+                        self.skip("nietypowe symbole");
+                        out.push_str("[symbol]");
+                    }
+                },
                 "bookmarkStart" => {
                     if let Some(name) = attr(node, "name").filter(|name| *name != "_GoBack") {
                         out.push_str(&format!("<span id=\"{}\" tabindex=\"-1\"></span>", escape(name)));
@@ -1127,9 +1441,24 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
                         out.push_str("</a>");
                     }
                 }
-                "r" | "smartTag" | "ins" | "fldSimple" | "sdt" | "sdtContent" => {
+                "r" | "smartTag" | "ins" | "moveTo" | "customXml" | "fldSimple" | "sdt" | "sdtContent" | "dir" | "bdo"
+                | "ruby" | "rubyBase" => {
                     self.inline(node, out, depth + 1)?
                 }
+                "AlternateContent" => {
+                    if let Some(content) = alternative(node) {
+                        self.inline(content, out, depth + 1)?;
+                    }
+                }
+                "oMath" | "oMathPara" => {
+                    self.skip("wzory");
+                    out.push_str(" [wzór] ");
+                }
+                "object" => {
+                    self.skip("osadzone obiekty");
+                    out.push_str(" [obiekt] ");
+                }
+                "pict" => self.drawing(node, out),
                 "footnoteReference" => self.note_reference(node, 0, out),
                 "endnoteReference" => self.note_reference(node, 1, out),
                 "drawing" => {
@@ -1140,6 +1469,7 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
                     {
                         out.push_str(&format!(" <span>{}</span> ", escape(description)));
                     }
+                    self.drawing(node, out);
                 }
                 _ => {}
             }
@@ -1151,6 +1481,8 @@ impl<'a, 'input: 'a> Word<'a, 'input> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static GO: AtomicBool = AtomicBool::new(false);
 
     #[test]
     fn structured_office_formats_preview_only_safe_rendered_markup() {
@@ -1352,15 +1684,15 @@ mod tests {
     #[test]
     fn epub_chapters_honor_their_encoding_and_warn_about_a_guess() {
         let declared = b"<?xml version='1.0' encoding='iso-8859-2'?><p>\xb6nieg</p>";
-        let view = from_epub(book(&[declared, "<p>łąka</p>".as_bytes()]), "K").unwrap();
+        let view = from_epub(book(&[declared, "<p>łąka</p>".as_bytes()]), "K", &GO).unwrap();
         assert!(view.html.contains("śnieg") && view.html.contains("łąka") && !view.html.contains("Uwaga"));
         let guessed = b"<p>\x9cnieg</p>";
-        assert!(from_epub(book(&[declared, guessed]), "K").unwrap().html.contains("<main><p>Uwaga: "));
-        let (html, warning) = whole_epub(book(&[declared, guessed]), "K").unwrap();
+        assert!(from_epub(book(&[declared, guessed]), "K", &GO).unwrap().html.contains("<main><p>Uwaga: "));
+        let (html, warning) = whole_epub(book(&[declared, guessed]), "K", &GO).unwrap();
         assert!(html.matches("śnieg").count() == 2 && !html.contains("Uwaga") && warning.is_some());
     }
 
-    const W: &str = "xmlns:w='urn:w' xmlns:r='urn:r'";
+    const W: &str = "xmlns:w='urn:w' xmlns:r='urn:r' xmlns:mc='urn:mc' xmlns:wps='urn:wps' xmlns:m='urn:m'";
 
     fn word(body: &str, numbering: &str, styles: &str, more: &[(&str, &str)]) -> String {
         let document = format!("<w:document {W}><w:body>{body}</w:body></w:document>");
@@ -1369,7 +1701,7 @@ mod tests {
         let mut parts = vec![("word/document.xml", document.as_bytes()), ("word/numbering.xml", numbering.as_bytes()),
             ("word/styles.xml", styles.as_bytes())];
         parts.extend(more.iter().map(|(path, text)| (*path, text.as_bytes())));
-        let html = from_docx(package(&parts), "Umowa").unwrap().html;
+        let html = from_docx(package(&parts), "Umowa", &GO).unwrap().html;
         let start = html.find("<main>").unwrap() + 6;
         html[start..html.find("</main>").unwrap()].to_owned()
     }
@@ -1400,7 +1732,8 @@ mod tests {
             <p>Zwykły</p><ol start=\"3\"><li>Trzy<ol type=\"a\"><li>Znowu A</li></ol></li></ol>");
         assert_eq!(html_to_text(&html), "1. Raz\r\n\r\na. A\r\nb. B\r\n\r\n2. Dwa\r\n\r\nZwykły\r\n\r\n3. Trzy\r\n\r\na. Znowu A");
         let markdown = html_to_markdown(&html).unwrap();
-        assert!(markdown.contains("1.  Raz") && markdown.contains("2.  Dwa") && markdown.contains("3.  Trzy"), "{markdown}");
+        assert_eq!(markdown, "1.  Raz\n    -   a. A\n    -   b. B\n2.  Dwa\n\nZwykły\n\n3.  Trzy\n    -   a. Znowu A");
+        assert_eq!(html_to_text(&markdown_to_html(&markdown)).matches("a. ").count(), 2);
     }
 
     #[test]
@@ -1411,7 +1744,94 @@ mod tests {
             <w:num w:numId='3'><w:abstractNumId w:val='0'/></w:num>";
         let body = [item(1, 0, "x"), item(1, 1, "x"), item(3, 0, "x"), item(1, 1, "x"), item(2, 0, "x"), item(2, 0, "x")].concat();
         assert_eq!(word(&body, &lists(&levels, more), "", &[]),
-            "<ol type=\"I\" start=\"4\"><li>x<ol><li>x</li></ol></li><li>x<ol start=\"2\"><li>x</li></ol></li><li value=\"9\">x</li><li>x</li></ol>");
+            "<ol type=\"I\" start=\"4\"><li>x<ol><li>x</li></ol></li><li>x<ol start=\"2\"><li>x</li></ol></li></ol><ol type=\"I\" start=\"9\"><li>x</li><li>x</li></ol>");
+    }
+
+    #[test]
+    fn numbers_survive_every_conversion_of_a_list() {
+        // The second list starts again, the inner one starts at 4 right after the text of its item.
+        let html = "<ol><li>A</li><li>B<ol start='4'><li>C</li></ol></li></ol><ol><li>D</li></ol><ol type='I'><li>E</li></ol>\
+            <ol><li>F</li><li value='7'>G</li></ol><ol reversed><li>H</li><li>I</li></ol><ol><li>1. J</li><li>2.5 K</li></ol>";
+        assert_eq!(html_to_text(html).replace("\r\n\r\n", " ").replace("\r\n", " "),
+            "1. A 2. B 4. C 1. D I. E 1. F 7. G H I 1. J 2. 2.5 K");
+        let markdown = html_to_markdown(html).unwrap();
+        let again = markdown_to_html(&markdown).replace('\n', "");
+        assert!(again.starts_with("<ol><li><p>A</p></li><li><p>B</p><ol start=\"4\"><li>C</li></ol></li></ol><!-- --><ol><li>D</li></ol>"), "{again}");
+        for text in ["-   I. E", "-   1\\. F", "-   7\\. G", "-   2\\. H", "-   1\\. I"] {
+            assert!(markdown.contains(text), "{markdown}");
+        }
+        assert!(html_to_markdown("<p>01. x</p>").is_ok_and(|text| !markdown_to_html(&text).contains("<ol")));
+    }
+
+    #[test]
+    fn docx_keeps_or_reports_text_outside_plain_runs() {
+        let run = |inner: &str| format!("<w:p><w:r>{inner}</w:r></w:p>");
+        let boxed = |text: &str| format!("<w:txbxContent>{}</w:txbxContent>", item(1, 0, text));
+        let body = [
+            run("<w:t>art. 10</w:t><w:noBreakHyphen/><w:t>12</w:t><w:sym w:font='Wingdings' w:char='F0FC'/><w:sym w:font='Symbol' w:char='F061'/>"),
+            "<w:p><w:moveFrom><w:r><w:t>Stary</w:t></w:r></w:moveFrom><w:moveTo><w:r><w:t>Nowy</w:t></w:r></w:moveTo>\
+                <w:customXml><w:r><w:t> xml</w:t></w:r></w:customXml></w:p>".to_owned(),
+            run(&format!("<w:t>Ramka</w:t><mc:AlternateContent><mc:Choice><w:drawing><wps:txbx>{}</wps:txbx></w:drawing></mc:Choice>\
+                <mc:Fallback><w:pict>{}</w:pict></mc:Fallback></mc:AlternateContent>", boxed("W ramce"), boxed("Dubel"))),
+            format!("<w:tbl><w:sdt><w:sdtContent><w:tr><w:sdt><w:sdtContent><w:tc>{}</w:tc></w:sdtContent></w:sdt></w:tr></w:sdtContent></w:sdt>\
+                <w:tr><w:trPr><w:del/></w:trPr><w:tc>{}</w:tc></w:tr></w:tbl>", item(1, 0, "Komórka"), item(1, 0, "Usunięta")),
+            item(1, 0, "Dalej"),
+        ].concat();
+        let numbers = lists(&level(0, "decimal", "%1.", ""), "");
+        let html = word(&body, &numbers, "", &[]);
+        assert_eq!(html, "<p>art. 10-12✓α</p><p>Nowy xml</p><p>Ramka</p><ol><li>W ramce</li></ol>\
+            <table><tbody><tr><td><ol start=\"2\"><li>Komórka</li></ol></td></tr></tbody></table><ol start=\"3\"><li>Dalej</li></ol>");
+        let lost = run("<m:oMath><m:r><m:t>x2</m:t></m:r></m:oMath><w:t>dalej</w:t><w:object/><m:oMath/><w:sym w:font='Webdings' w:char='F001'/>");
+        assert_eq!(word(&lost, "", "", &[]), "<p>Uwaga: Dokument zawiera elementy, których treści tu nie ma: wzory, osadzone obiekty, nietypowe symbole.</p>\
+            <p> [wzór] dalej [obiekt]  [wzór] [symbol]</p>");
+        let document = format!("<w:document {W}><w:body>{body}</w:body></w:document>");
+        let text = docx_body_text(package(&[("word/document.xml", document.as_bytes())])).unwrap();
+        assert!(text.contains("10-12") && text.contains("Nowy") && !text.contains("Stary") && !text.contains("Dubel"), "{text}");
+    }
+
+    #[test]
+    fn docx_leaves_out_paragraphs_removed_by_tracked_changes() {
+        let gone = |mark: &str, text: &str| format!("<w:p><w:pPr><w:numPr><w:numId w:val='1'/></w:numPr><w:rPr><w:{mark}/></w:rPr></w:pPr>{text}</w:p>");
+        let body = [item(1, 0, "Raz"), gone("del", "<w:del><w:r><w:delText>x</w:delText></w:r></w:del>"),
+            gone("moveFrom", "<w:moveFrom><w:r><w:t>y</w:t></w:r></w:moveFrom>"),
+            gone("del", "<w:r><w:t>Dwa</w:t></w:r>"), item(1, 0, "Trzy")].concat();
+        assert_eq!(word(&body, &lists(&level(0, "decimal", "%1.", ""), ""), "", &[]), "<ol><li>Raz</li><li>Dwa</li><li>Trzy</li></ol>");
+    }
+
+    #[test]
+    fn docx_notes_follow_the_settings_and_can_refer_to_each_other() {
+        let mark = |kind: &str, id: u8| format!("<w:r><w:{kind}Reference w:id='{id}'/></w:r>");
+        let section = |settings: &str, notes: String| format!("<w:p><w:pPr><w:sectPr>{settings}</w:sectPr></w:pPr>{notes}</w:p>");
+        let foot = |id: u8| mark("footnote", id);
+        let body = [
+            section("", foot(1) + &foot(2)),
+            section("<w:footnotePr><w:numFmt w:val='upperRoman'/></w:footnotePr>", foot(3) + &mark("endnote", 1)),
+            format!("<w:p>{}</w:p><w:sectPr/>", foot(4)),
+        ].concat();
+        let note = |tag: &str, id: u8, inner: &str| format!("<w:{tag} w:id='{id}'><w:p><w:r><w:t>N{id}</w:t></w:r>{inner}</w:p></w:{tag}>");
+        // The endnote refers to a footnote, which refers to itself and back.
+        let circle = [foot(5), mark("endnote", 1)].concat();
+        let footnotes = format!("<w:footnotes {W}>{}{}</w:footnotes>", (1..5).map(|id| note("footnote", id, "")).collect::<String>(), note("footnote", 5, &circle));
+        let endnotes = format!("<w:endnotes {W}>{}</w:endnotes>", note("endnote", 1, &foot(5)));
+        let settings = |restart: &str| format!("<w:settings {W}><w:footnotePr><w:numRestart w:val='{restart}'/><w:numStart w:val='3'/></w:footnotePr></w:settings>");
+        let read = |settings: &str| html_to_text(&word(&body, "", "", &[
+            ("word/footnotes.xml", &footnotes), ("word/endnotes.xml", &endnotes), ("word/settings.xml", settings)]));
+        let text = read(&settings("eachSect"));
+        assert!(text.starts_with("[3][4]\r\n\r\n[III][i]\r\n\r\n[3]\r\n\r\nPrzypisy dolne"), "{text}");
+        assert!(text.contains("[4] N5[4][i]") && text.ends_with("[i] N1[4]"), "{text}");
+        let text = read(&settings("eachPage"));
+        assert!(text.starts_with("Uwaga: W dokumencie numery przypisów") && text.contains("[3][4]\r\n\r\n[V][i]\r\n\r\n[6]"), "{text}");
+    }
+
+    #[test]
+    fn canceling_stops_the_reading_of_packages() {
+        let stop = AtomicBool::new(true);
+        let document = format!("<w:document {W}><w:body>{}</w:body></w:document>", paragraph("", "x"));
+        let kinds = [
+            whole_docx(package(&[("word/document.xml", document.as_bytes())]), "K", &stop).err().unwrap().kind(),
+            whole_epub(book(&[b"<p>x</p>"]), "K", &stop).err().unwrap().kind(),
+        ];
+        assert_eq!(kinds, [io::ErrorKind::Interrupted; 2]);
     }
 
     #[test]
@@ -1451,32 +1871,42 @@ mod tests {
     fn long_epub_says_first_where_it_is_cut_and_converts_whole() {
         let long = format!("<p>{}</p>", "słowo ".repeat(200));
         let parts = [long.as_bytes(), long.as_bytes(), b"<p>Koniec</p>"];
-        let cut = epub_markup(book(&parts), long.len() + 10).unwrap();
+        let cut = epub_markup(book(&parts), long.len() + 10, &GO).unwrap();
         assert_eq!(cut.cut.as_deref(), Some("Pokazano części książki od 1 do 1 z 3."));
         assert_eq!(cut.html.matches("<article>").count(), 1);
-        let first = epub_markup(book(&parts), 600).unwrap();
+        let first = epub_markup(book(&parts), 600, &GO).unwrap();
         assert_eq!(first.cut.as_deref(), Some("Pokazano początek pierwszej z 3 części książki."));
         assert!(first.html.contains("słowo słowo"));
-        assert!(epub_markup(book(&parts), PREVIEW_LIMIT).unwrap().cut.is_none());
+        assert!(epub_markup(book(&parts), PREVIEW_LIMIT, &GO).unwrap().cut.is_none());
 
         let page = build_document("K", cut.html, None, None, cut.cut).unwrap().html;
+        // Escaping makes the cleaned chapters longer than their source.
+        let grown = format!("<p>{}</p>", "&".repeat(10)).repeat(PREVIEW_LIMIT / 65);
+        let grown = [grown.as_bytes(), grown.as_bytes(), grown.as_bytes()];
+        let view = from_epub(book(&grown), "K", &GO).unwrap();
+        assert!(std::fs::read_to_string(&view.page.unwrap().file.path).unwrap()
+            .contains("skrócony. Pokazano części książki od 1 do 2 z 3. Ostatnia część może być niepełna. Całość"));
         assert!(page.contains("<main><p>Uwaga: dokument jest za długi na podgląd i został skrócony. Pokazano części książki od 1 do 1 z 3."));
         assert!(page.contains("<p>Koniec podglądu."));
-        assert!(whole_epub(book(&parts), "K").unwrap().0.contains("Koniec"));
+        assert!(whole_epub(book(&parts), "K", &GO).unwrap().0.contains("Koniec"));
     }
 
     #[test]
     fn epub_without_text_gives_the_real_reason() {
-        let error = |file| from_epub(file, "K").err().unwrap().to_string();
+        let error = |file| from_epub(file, "K", &GO).err().unwrap().to_string();
         assert!(error(book(&[])).contains("nie wymienia"));
         assert!(error(book(&[b" "])).contains("nie zawierają tekstu"));
         let opf = b"<package><manifest><item id='a' href='a'/><item id='b' href='b'/></manifest><spine><itemref idref='a'/><itemref idref='b'/></spine></package>";
         let container = b"<container><rootfile full-path='k.opf'/></container>";
         let parts: [(&str, &[u8]); 3] = [("META-INF/container.xml", container), ("k.opf", opf), ("b", b"<p>Jest</p>")];
         assert!(error(package(&parts[..2])).contains("brakuje wszystkich"));
-        let (html, warning) = whole_epub(package(&parts), "K").unwrap();
+        let (html, warning) = whole_epub(package(&parts), "K", &GO).unwrap();
         assert!(html.contains("Jest"));
         assert_eq!(warning.as_deref(), Some("W pliku EPUB brakuje 1 z 2 części wymienionych w spisie."));
+        // An entry of the spine unknown to the manifest is missing as well.
+        let opf = b"<package><manifest><item id='b' href='b'/></manifest><spine><itemref idref='z'/><itemref idref='b'/></spine></package>";
+        let (_, warning) = whole_epub(package(&[parts[0], ("k.opf", opf), parts[2]]), "K", &GO).unwrap();
+        assert!(warning.unwrap().contains("brakuje 1 z 2"));
     }
 
     #[test]
@@ -1496,7 +1926,7 @@ mod tests {
         let pages: String = (1..=900).map(|n| format!("<section><h2>Strona {n}</h2>{}</section>", paragraph.repeat(200))).collect();
         let cut = from_pdf_text("K", pages, 900).unwrap();
         let html = std::fs::read_to_string(&cut.page.as_ref().unwrap().file.path).unwrap();
-        assert!(html.contains("Pokazano strony od 1 do 632 z 900, ostatnia"), "{:?}", html.split("skrócony").nth(1).map(|s| &s[..60]));
+        assert!(html.contains("Pokazano strony od 1 do 632 z 900. Ostatnia część może być niepełna. "), "{:?}", html.split("skrócony").nth(1).map(|s| &s[..60]));
         assert_eq!(shorter_end("krótki", 7), None);
         assert_eq!(shorter_end("ab <a href='x'>c", 6), Some(3));
     }
@@ -1530,7 +1960,7 @@ mod tests {
             zip.start_file(path, SimpleFileOptions::default()).unwrap();
             zip.write_all(xml.as_bytes()).unwrap();
         }
-        let document = from_docx(zip.finish().unwrap(), "Próba Word").unwrap();
+        let document = from_docx(zip.finish().unwrap(), "Próba Word", &GO).unwrap();
         assert!(document.source.is_none());
         let markup = document.html;
         assert!(markup.contains("<h2>"));
@@ -1540,6 +1970,6 @@ mod tests {
         assert!(markup.contains("href=\"https://example.test/strona\""));
         assert!(markup.contains("<ol><li>Punkt</li></ol>"));
         assert!(markup.contains("<th scope=\"col\"><p>Kolumna</p></th>"));
-        assert!(from_docx(Cursor::new(b"nie jest DOCX"), "Błąd").is_err());
+        assert!(from_docx(Cursor::new(b"nie jest DOCX"), "Błąd", &GO).is_err());
     }
 }

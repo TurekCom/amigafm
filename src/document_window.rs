@@ -366,7 +366,7 @@ unsafe fn read_pdf_text(
                 }
             }).and_then(|text| {
                 let html = pdf_import::into_html(&title, &text);
-                let mut document = document_preview::from_pdf_text(&title, html, text.text_pages().count())?;
+                let mut document = document_preview::from_pdf_text(&title, html, text.total)?;
                 document.has_pdf_outline = text.has_outline();
                 document.has_pdf_page_links = text.has_page_links;
                 Ok(document)

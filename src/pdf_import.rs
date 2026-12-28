@@ -38,6 +38,8 @@ pub(super) struct PageText {
 #[derive(Serialize, Deserialize)]
 pub(super) struct PdfText {
     pages: Vec<PageText>,
+    // Of the document, also when only some of them were read.
+    pub(super) total: usize,
     notice: Option<String>,
     markup: Option<String>,
     bookmarks: Vec<pdf_outline::Bookmark>,
@@ -161,7 +163,7 @@ fn read_pages(path: &Path) -> Result<PdfText, String> {
         let internal = keep_reachable_links(&mut pages);
         (None, HashSet::new(), internal)
     };
-    Ok(PdfText { pages, notice, markup, bookmarks: order.bookmarks, tagged_anchors, has_page_links })
+    Ok(PdfText { total: pages.len(), pages, notice, markup, bookmarks: order.bookmarks, tagged_anchors, has_page_links })
 }
 
 // Tells whether any link to another page is left.
@@ -295,7 +297,7 @@ impl Received {
         })).collect::<Vec<_>>();
         let has_page_links = keep_reachable_links(&mut pages);
         Some(PdfText {
-            pages, notice: Some(notice), markup: None, bookmarks: Vec::new(), tagged_anchors: HashSet::new(), has_page_links,
+            pages, total, notice: Some(notice), markup: None, bookmarks: Vec::new(), tagged_anchors: HashSet::new(), has_page_links,
         })
     }
 }
@@ -435,7 +437,7 @@ mod tests {
         fs::write(&path, "first").unwrap();
         let state = LocalPathState::read(&path).unwrap();
         let text = Arc::new(PdfText {
-            pages: Vec::new(), notice: None, markup: None, bookmarks: Vec::new(),
+            total: 0, pages: Vec::new(), notice: None, markup: None, bookmarks: Vec::new(),
             tagged_anchors: HashSet::new(), has_page_links: false,
         });
         remember(&path, state, &text, Duration::from_secs(600));
@@ -534,6 +536,7 @@ mod tests {
     #[test]
     fn markdown_keeps_pdf_page_links_and_their_anchors_when_reopened() {
         let document = PdfText {
+            total: 0,
             pages: Vec::new(),
             notice: None,
             markup: Some(r##"<p><a href="#pdf-strona-2">Zobacz rozdział</a></p><h2><span id="pdf-strona-2" tabindex="-1"></span>Rozdział</h2>"##.into()),
@@ -551,7 +554,7 @@ mod tests {
 
     #[test]
     fn pdf_text_keeps_page_order_and_html_escapes_extracted_content() {
-        let document = PdfText { pages: vec![
+        let document = PdfText { total: 2, pages: vec![
             PageText { text: "Łódź <tekst>\nDrugi wiersz.".into(), recognized: false, unread: false, links: Vec::new() },
             PageText { text: String::new(), recognized: false, unread: false, links: Vec::new() },
             PageText { text: "Ostatnia".into(), recognized: true, unread: false, links: Vec::new() },

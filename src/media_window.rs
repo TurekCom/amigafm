@@ -1030,8 +1030,8 @@ impl AppState {
                     }
                     let packaged = matches!(format, Format::Word | Format::Epub);
                     let parse = |file: fs::File| match format {
-                        Format::Epub => document_preview::from_epub(file, &title),
-                        _ => document_preview::from_docx(file, &title),
+                        Format::Epub => document_preview::from_epub(file, &title, canceled),
+                        _ => document_preview::from_docx(file, &title, canceled),
                     };
                     if packaged && archive.is_none() && remote.is_none() {
                         if canceled.load(Ordering::Relaxed) {
@@ -1060,9 +1060,9 @@ impl AppState {
                         engine.preview(&bytes, &title, reader, canceled)
                     } else if packaged {
                         if format == Format::Epub {
-                            document_preview::from_epub(io::Cursor::new(bytes), &title)
+                            document_preview::from_epub(io::Cursor::new(bytes), &title, canceled)
                         } else {
-                            document_preview::from_docx(io::Cursor::new(bytes), &title)
+                            document_preview::from_docx(io::Cursor::new(bytes), &title, canceled)
                         }
                     } else {
                         bytes.truncate(limit);

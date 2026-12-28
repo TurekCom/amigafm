@@ -577,6 +577,7 @@ fn convert_one(
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("Źródło nie jest plikiem."));
     }
+    let check_canceled = || if canceled.load(Ordering::Acquire) { Err(io::Error::from(io::ErrorKind::Interrupted)) } else { Ok(()) };
     let mut warning = None;
     let contents = match format {
         Format::Pdf => {
@@ -592,13 +593,13 @@ fn convert_one(
             }
         }
         Format::Word | Format::Epub => {
-            let html = if format == Format::Word {
-                document_preview::whole_docx(file, title)?
+            let (html, remarks) = if format == Format::Word {
+                document_preview::whole_docx(file, title, canceled)?
             } else {
-                let (html, decoding) = document_preview::whole_epub(file, title)?;
-                warning = decoding;
-                html
+                document_preview::whole_epub(file, title, canceled)?
             };
+            warning = remarks;
+            check_canceled()?;
             match settings.target {
                 ConversionTarget::Markdown => document_preview::html_to_markdown(&html)?,
                 ConversionTarget::PlainText => document_preview::html_to_text(&html),
@@ -612,6 +613,7 @@ fn convert_one(
             }
             let Decoded { text: source, warning: decoding } = decode(&bytes, format == Format::Html, false);
             warning = decoding;
+            check_canceled()?;
             if settings.target == ConversionTarget::Pdf || pandoc.is_some() {
                 document_preview::text_document(format, title, &source)?
             } else {
@@ -619,6 +621,7 @@ fn convert_one(
             }
         }
     };
+    check_canceled()?;
     if let Some(engine) = pandoc {
         let contents = if format == Format::Pdf { contents } else { document_preview::html_for_offline_conversion(&contents) };
         return transfer_io::stage_converted_file(output, settings.keep_both, canceled, |staged| {
