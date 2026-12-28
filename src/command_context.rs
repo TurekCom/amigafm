@@ -788,7 +788,12 @@ impl AppState {
                 panel.current_dir().is_some() && self.has_targets(panel_index)
             }
             IDM_CHECKSUM_VERIFY => {
-                panel.current_dir().is_some() && self.current_single_target(panel_index).is_ok()
+                // Search results do not list the whole folder, so there the command itself looks for the file.
+                panel.current_dir().is_some() && self.current_single_target(panel_index).is_ok_and(|path| {
+                    let sums = format!("{}.sha256", display_name(&path)).to_lowercase();
+                    is_sha256_checksum_path(&path) || panel.is_search_active()
+                        || panel.entries.iter().any(|entry| entry.name.to_lowercase() == sums)
+                })
             }
             IDM_JOIN_SPLIT_ARCHIVE => {
                 self.has_split_archive_parts(panel_index)
@@ -2733,6 +2738,16 @@ mod tests {
             assert!(app.palette_description(1, Target::Menu(id)).is_none());
             if id == IDM_CHECKSUM_VERIFY {
                 app.panels[0].marked.clear();
+                assert!(!app.menu_command_available(0, id));
+                let mut sums = PanelEntry::loading();
+                sums.kind = EntryKind::File;
+                sums.name = "materiały.zip.001.SHA256".into();
+                sums.path = Some(directory.join(&sums.name));
+                app.panels[0].entries.push(sums);
+                app.panels[0].selected = app.panels[0].entries.len() - 1;
+                assert!(app.menu_command_available(0, id));
+                app.panels[0].selected = app.panels[0].entries.iter()
+                    .position(|entry| entry.name == "Materiały.zip.001").unwrap();
             }
             let description = app.palette_description(0, Target::Menu(id)).unwrap();
             let label = LOCAL_FILE_COMMANDS.iter().find(|entry| entry.0 == id).unwrap().1;
