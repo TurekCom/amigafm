@@ -10680,8 +10680,12 @@ impl AppState {
             move |window, sender, canceled, conflicts| {
                 let mut progress = ProgressReporter::new(sender, window, canceled, "dodawanie do archiwum",
                     ItemCounts::default(), conflicts);
-                match archive_incoming::add_to_existing(&archive, &targets, &base_dir, move_mode, &progress.cancel_flag) {
+                let canceled = progress.cancel_flag.clone();
+                let added = archive_incoming::add_to_existing(&archive, &targets, &base_dir, move_mode, &canceled,
+                    &mut |taken, details| progress.request_conflict_with(details, taken, true, ConflictBackup::None));
+                match added {
                     Ok(result) => {
+                        result.renamed.iter().for_each(|path| progress.record_numbered_copy(path));
                         *worker_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = result;
                         progress.finish("Archiwum zapisano", String::new(), WorkerOutcome::Success);
                     }
@@ -10698,7 +10702,9 @@ impl AppState {
         match outcome {
             Ok(WorkerOutcome::Success) => {
                 let result = std::mem::take(&mut *report.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-                if let Err(error) = self.refresh_panel_after_mutation(archive_panel_index, None) {
+                if result.added > 0
+                    && let Err(error) = self.refresh_panel_after_mutation(archive_panel_index, None)
+                {
                     self.report_error(error);
                 }
                 if !result.moved.is_empty() {
@@ -10707,6 +10713,13 @@ impl AppState {
                     let preferred = source.preferred_path_after_removal(&result.moved);
                     if let Err(error) = self.refresh_panel_after_mutation(source_panel_index, preferred) {
                         self.report_error(error);
+                    }
+                }
+                if result.kept.is_empty() {
+                    if result.added == 1 && result.skipped == 0 {
+                        self.notify_extra_result(if move_mode { "Przeniesiono do archiwum" } else { "Dodano do archiwum" });
+                    } else {
+                        self.notify_result(result.summary(move_mode));
                     }
                 }
                 let count = result.history.len();
@@ -15819,6 +15832,12 @@ impl ProgressReporter {
         let details = if self.local_transfer_source.is_some() {
             transfer_io::cloud_move::details(self.local_transfer_source.as_deref(), destination)
         } else { Vec::new() };
+        self.request_conflict_with(details, destination, can_keep_both, backup)
+    }
+
+    fn request_conflict_with(
+        &mut self, details: Vec<String>, destination: &Path, can_keep_both: bool, backup: ConflictBackup,
+    ) -> io::Result<ConflictChoice> {
         let _ = self.sender.send(ProgressEvent::Conflict {
             details,
             destination: destination.to_path_buf(),
