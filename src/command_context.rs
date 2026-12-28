@@ -480,7 +480,7 @@ impl AppState {
                     PanelLocation::Archive(_) => matches!(entry.kind, EntryKind::Directory | EntryKind::File),
                     PanelLocation::Remote(_) => false,
                     _ => entry.kind == EntryKind::File
-                        && entry.path.as_deref().is_some_and(is_archive_file_path)
+                        && entry.path.as_deref().is_some_and(enter_opens_archive)
                         && !entry.link_target.as_deref().is_some_and(Path::exists),
                 }) && seven_zip_executable().is_err() =>
             {

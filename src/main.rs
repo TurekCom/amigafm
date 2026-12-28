@@ -5847,7 +5847,7 @@ impl AppState {
             }
         }
 
-        if is_archive_file_path(&path) {
+        if enter_opens_archive(&path) {
             if seven_zip_executable().is_err() {
                 self.notify(ARCHIVE_REQUIRES_7ZIP);
                 return;
@@ -19857,6 +19857,15 @@ fn seven_zip_item_command(archive: &Path, item: &Path) -> io::Result<Command> {
     Ok(command)
 }
 
+// 7-Zip can also unpack these, but Windows installs or displays them.
+fn enter_opens_archive(path: &Path) -> bool {
+    is_archive_file_path(path)
+        && !path.extension().and_then(OsStr::to_str).is_some_and(|extension| {
+            ["msi", "msp", "chm", "appx", "msix", "appxbundle", "msixbundle"]
+                .iter().any(|kind| extension.eq_ignore_ascii_case(kind))
+        })
+}
+
 fn is_archive_file_path(path: &Path) -> bool {
     let Some(name) = path
         .file_name()
@@ -24516,6 +24525,17 @@ mod tests {
         assert!(partitions.path.is_none() && !partitions.is_markable());
         assert_eq!(entries[entries.len() - 2].kind, EntryKind::NetworkPlaceholder);
         assert_eq!(entries.last().unwrap().kind, EntryKind::FavoritesRoot);
+    }
+
+    #[test]
+    fn enter_leaves_installers_and_help_files_to_windows() {
+        for name in ["Program.msi", "Program.MSP", "Pomoc.chm", "Aplikacja.msix", "Aplikacja.appxbundle"] {
+            assert!(is_archive_file_path(Path::new(name)) && !enter_opens_archive(Path::new(name)), "{name}");
+        }
+        for name in ["Paczka.zip", "Obraz.iso", "Biblioteka.jar", "Kopia.tar.gz", "Paczka.7z.001"] {
+            assert!(enter_opens_archive(Path::new(name)), "{name}");
+        }
+        assert!(!enter_opens_archive(Path::new("Program.exe")));
     }
 
     #[test]
