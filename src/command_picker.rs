@@ -424,6 +424,7 @@ struct PickerOptions<'a> {
     palette_search: Option<Vec<PaletteSearch>>,
     favorite_list: Option<FavoriteList<'a>>,
     quiet_history: bool,
+    announcement: Option<&'a str>,
     index: Option<IndexList<'a>>,
     watched: Option<WatchedList<'a>>,
     watch_scan: Option<&'a mut WatchSession>,
@@ -493,6 +494,21 @@ pub(super) unsafe fn show_history_at(
 ) -> Result<Option<Target>, String> {
     show_dialog(owner, mode, Cow::Borrowed(entries), preferred, nvda, PickerOptions {
         quiet_history: !announce_history,
+        ..Default::default()
+    })
+}
+
+// Open a list again at the given row and say what has just changed.
+pub(super) unsafe fn show_again_at(
+    owner: HWND,
+    mode: Mode,
+    entries: &[Entry],
+    preferred: Option<Target>,
+    nvda: &NvdaController,
+    announcement: Option<&str>,
+) -> Result<Option<Target>, String> {
+    show_dialog(owner, mode, Cow::Borrowed(entries), preferred, nvda, PickerOptions {
+        announcement,
         ..Default::default()
     })
 }
@@ -722,6 +738,9 @@ unsafe fn show_dialog<'a>(
 
     if let Some(announcement) = state.favorite_list.as_mut().and_then(|list| list.position.announcement.take()) {
         state.nvda.speak_non_interrupting(&announcement);
+    }
+    if let Some(announcement) = options.announcement {
+        state.nvda.speak_non_interrupting(announcement);
     }
     if options.refresh_index {
         state.start_index_refresh(hwnd);

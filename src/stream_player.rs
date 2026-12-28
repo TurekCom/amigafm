@@ -552,6 +552,14 @@ fn listen(
     Ok(())
 }
 
+// A disabled control loses the focus and with it every key of the window.
+unsafe fn disable_control(control: HWND, next: HWND) {
+    if GetFocus() == control {
+        SetFocus(next);
+    }
+    EnableWindow(control, 0);
+}
+
 const ACTION: u32 = WM_APP + 40;
 const RECORD: usize = 101;
 const MUTE: usize = 102;
@@ -708,7 +716,7 @@ pub(super) fn run() -> io::Result<()> {
             190,
             36,
         )?;
-        control(
+        let close = control(
             "BUTTON",
             "Zamknij",
             WS_TABSTOP | BS_PUSHBUTTON as u32,
@@ -780,8 +788,13 @@ pub(super) fn run() -> io::Result<()> {
                                 })
                                 .as_ptr(),
                             );
-                            EnableWindow(time, (!active) as i32);
-                            EnableWindow(split, (!active) as i32);
+                            for option in [time, split] {
+                                if active {
+                                    disable_control(option, if ended { close } else { record });
+                                } else {
+                                    EnableWindow(option, 1);
+                                }
+                            }
                             if ended {
                                 continue;
                             }
@@ -789,8 +802,8 @@ pub(super) fn run() -> io::Result<()> {
                         }
                         Notice::End(text) => {
                             ended = true;
-                            EnableWindow(record, 0);
-                            EnableWindow(mute, 0);
+                            disable_control(record, close);
+                            disable_control(mute, close);
                             text
                         }
                     };
@@ -874,6 +887,25 @@ pub(super) fn run() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabling_the_focused_control_moves_the_focus() {
+        unsafe {
+            let control = |class: &str, style, parent| CreateWindowExW(
+                0, wide(class).as_ptr(), null(), style, 0, 0, 80, 40,
+                parent, null_mut(), GetModuleHandleW(null()), null(),
+            );
+            let window = control("STATIC", WS_CAPTION, null_mut());
+            let [record, close] = [(); 2].map(|_| control("BUTTON", WS_CHILD | WS_VISIBLE, window));
+            SetFocus(record);
+            assert_eq!(GetFocus(), record);
+            disable_control(record, close);
+            assert_eq!(GetFocus(), close);
+            disable_control(record, record);
+            assert_eq!(GetFocus(), close);
+            DestroyWindow(window);
+        }
+    }
     #[test]
     #[ignore = "Uses local live HLS fixture, FFmpeg and BASS"]
     fn hls_decode_and_record() {

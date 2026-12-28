@@ -392,6 +392,14 @@ fn library_rows<T>(items: &[T], label: impl Fn(&T) -> &str) -> Vec<Entry> {
     }).collect()
 }
 
+// The same row after a refused removal, otherwise the one that took its place.
+fn library_row(index: usize, count: usize) -> Option<Target> {
+    count.checked_sub(1).map(|last| Target::SearchLibraryItem {
+        index: index.min(last),
+        action: HistoryAction::Open,
+    })
+}
+
 impl AppState {
     // Refresh a panel whose items were removed, renamed or copied elsewhere.
     // Search results need a new walk only when the added paths can belong to them.
@@ -446,12 +454,14 @@ impl AppState {
         mut draft: String,
         mut recursive: bool,
     ) -> Option<(SearchDefinition, Pattern)> {
+        let mut reason = None;
         while let Some(action) = show_search_dialog(
             self.hwnd,
             Some(&self.nvda),
             &roots,
             &draft,
             &mut recursive,
+            reason.take(),
         ) {
             let (pattern, recursive) = match action {
                 SearchDialogResult::ChangeScope(current) => {
@@ -478,11 +488,11 @@ impl AppState {
             draft = pattern;
             let pattern = draft.trim();
             if pattern.is_empty() {
-                self.notify("Wpisz nazwę lub wzorzec do wyszukania.");
+                reason = Some("Wpisz nazwę lub wzorzec do wyszukania.");
                 continue;
             }
             if roots.is_empty() {
-                self.notify("Wybierz Zakres i dodaj folder lub dysk do wyszukania.");
+                reason = Some("Wybierz Zakres i dodaj folder lub dysk do wyszukania.");
                 continue;
             }
             let query = match Pattern::filename(pattern) {
@@ -516,9 +526,11 @@ impl AppState {
     }
 
     unsafe fn choose_search_phrase(&mut self) -> Option<String> {
+        let mut preferred = None;
+        let mut announcement = None;
         loop {
             let rows = library_rows(&self.settings.search_library.history, String::as_str);
-            match command_picker::show(self.hwnd, Mode::SearchHistory, &rows, &self.nvda) {
+            match command_picker::show_again_at(self.hwnd, Mode::SearchHistory, &rows, preferred, &self.nvda, announcement.take()) {
                 Ok(Some(Target::SearchLibraryItem { index, action: HistoryAction::Open })) => {
                     return self.settings.search_library.history.get(index).cloned();
                 }
@@ -528,8 +540,10 @@ impl AppState {
                     let previous = self.settings.search_library.clone();
                     self.settings.search_library.history.remove(index);
                     if self.save_search_library(previous) {
-                        self.notify("Usunięto frazę z historii.");
+                        self.set_status("Usunięto frazę z historii.");
+                        announcement = Some("Usunięto frazę z historii.");
                     }
+                    preferred = library_row(index, self.settings.search_library.history.len());
                 }
                 Err(error) => {
                     self.report_error(error);
@@ -547,9 +561,11 @@ impl AppState {
     }
 
     unsafe fn choose_saved_search(&mut self) -> Option<(SearchDefinition, Pattern)> {
+        let mut preferred = None;
+        let mut announcement = None;
         loop {
             let rows = library_rows(&self.settings.search_library.saved, |saved| &saved.name);
-            match command_picker::show(self.hwnd, Mode::SavedSearches, &rows, &self.nvda) {
+            match command_picker::show_again_at(self.hwnd, Mode::SavedSearches, &rows, preferred, &self.nvda, announcement.take()) {
                 Ok(Some(Target::SearchLibraryItem { index, action })) => {
                     let saved = self.settings.search_library.saved.get(index).cloned()?;
                     match action {
@@ -572,12 +588,14 @@ impl AppState {
                                 let previous = self.settings.search_library.clone();
                                 self.settings.search_library.saved.remove(index);
                                 if self.save_search_library(previous) {
-                                    self.notify("Usunięto zapisane wyszukiwanie.");
+                                    self.set_status("Usunięto zapisane wyszukiwanie.");
+                                    announcement = Some("Usunięto zapisane wyszukiwanie.");
                                 }
                             }
                         }
                         HistoryAction::ShowFolder => {}
                     }
+                    preferred = library_row(index, self.settings.search_library.saved.len());
                 }
                 Err(error) => {
                     self.report_error(error);
@@ -594,17 +612,22 @@ impl AppState {
             return;
         }
         let mut name = definition.pattern.clone();
-        while let Some(input) = show_input_dialog(
-            self.hwnd, "Zapisz wyszukiwanie", "Nazwa zapisanego wyszukiwania",
-            &name, Some(&self.nvda),
+        let mut reason = None;
+        while let Some(input) = show_input_dialog_again(
+            self.hwnd,
+            InputDialogLabels {
+                title: "Zapisz wyszukiwanie", field: "Nazwa zapisanego wyszukiwania",
+                instructions: None, accept: "OK", cancel: "Anuluj",
+            },
+            &name, Some(&self.nvda), reason.take(),
         ) {
             name = input.trim().to_owned();
             if name.is_empty() {
-                self.notify("Wpisz nazwę wyszukiwania.");
+                reason = Some("Wpisz nazwę wyszukiwania.");
                 continue;
             }
             if self.settings.search_library.saved.iter().any(|saved| saved.name.to_lowercase() == name.to_lowercase()) {
-                self.notify("Wyszukiwanie o tej nazwie już istnieje.");
+                reason = Some("Wyszukiwanie o tej nazwie już istnieje.");
                 continue;
             }
             let previous = self.settings.search_library.clone();
@@ -622,6 +645,7 @@ impl AppState {
         current: &[PathBuf],
     ) -> Option<Vec<PathBuf>> {
         let mut roots = current.to_vec();
+        let mut announcement = None;
         loop {
             let mut rows = Vec::new();
             if !roots.is_empty() {
@@ -646,7 +670,7 @@ impl AppState {
                     label: "Dodaj folder lub dysk do zakresu…".to_owned(),
                 });
             }
-            match command_picker::show(self.hwnd, Mode::WideSearchScope, &rows, &self.nvda) {
+            match command_picker::show_again_at(self.hwnd, Mode::WideSearchScope, &rows, None, &self.nvda, announcement.take()) {
                 Ok(Some(Target::Choice(index))) if index < roots.len() => {
                     roots.remove(index);
                 }
@@ -664,9 +688,9 @@ impl AppState {
                     ) {
                         let root = PathBuf::from(input.trim());
                         if !valid_root(&root) {
-                            self.notify("Wpisz pełną ścieżkę folderu lub dysku.");
+                            announcement = Some("Wpisz pełną ścieżkę folderu lub dysku.");
                         } else if roots.contains(&root) {
-                            self.notify("Ten folder już jest w zakresie.");
+                            announcement = Some("Ten folder już jest w zakresie.");
                         } else {
                             roots.push(root);
                         }
@@ -712,6 +736,17 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_from_the_search_library_keeps_the_neighbouring_row() {
+        let index = |removed, count| match library_row(removed, count) {
+            Some(Target::SearchLibraryItem { index, action: HistoryAction::Open }) => Some(index),
+            _ => None,
+        };
+        assert_eq!(index(4, 9), Some(4));
+        assert_eq!(index(4, 4), Some(3));
+        assert_eq!(index(0, 0), None);
+    }
 
     #[test]
     fn wide_search_requires_explicit_windows_paths() {

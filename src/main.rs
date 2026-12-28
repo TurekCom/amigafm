@@ -40,6 +40,8 @@ mod numbered_choices;
 mod nvda;
 #[cfg(test)]
 mod operation_tests;
+#[cfg(test)]
+mod dialog_tests;
 mod panel_commands;
 mod panel_filter;
 mod panel_watch;
@@ -2957,6 +2959,9 @@ impl SearchDialogState {
 
 struct NetworkDialogState {
     owner: HWND,
+    accept_label: &'static str,
+    taken: Vec<String>,
+    dropdown_selection: Option<(HWND, usize)>,
     initial: NetworkResource,
     result: Option<NetworkResource>,
     done: bool,
@@ -3123,6 +3128,7 @@ enum ExtractMode {
 
 struct ArchiveCreateDialogState {
     owner: HWND,
+    base_dir: PathBuf,
     initial_name: String,
     single_file_source: bool,
     dropdown_selection: Option<(HWND, usize)>,
@@ -7928,13 +7934,12 @@ impl AppState {
             if let Some(password) = self.remembered_sftp_root_password(resource) {
                 password
             } else {
-                self.notify("hasło roota sftp, pole edycji");
-                let password = show_input_dialog(
+                let password = show_password_dialog(
                     self.hwnd,
                     "Uprawnienia root SFTP",
                     "Hasło roota:",
-                    "",
                     Some(&self.nvda),
+                    None,
                 )?;
                 let trimmed = password.trim().to_string();
                 if trimmed.is_empty() {
@@ -7968,15 +7973,13 @@ impl AppState {
                 trimmed
             }
         } else {
-            self.notify("zapisane hasło roota jest nieaktualne, podaj nowe hasło");
             self.clear_sftp_root_password(resource);
-            self.notify("hasło roota sftp, pole edycji");
-            let password = show_input_dialog(
+            let password = show_password_dialog(
                 self.hwnd,
                 "Uprawnienia root SFTP",
                 "Hasło roota:",
-                "",
                 Some(&self.nvda),
+                Some("Zapisane hasło roota jest nieaktualne. Podaj nowe hasło."),
             )?;
             let trimmed = password.trim().to_string();
             if trimmed.is_empty() {
@@ -8063,13 +8066,12 @@ impl AppState {
                 if !accepted {
                     return None;
                 }
-                self.notify("hasło sudo sftp, pole edycji");
-                let password = show_input_dialog(
+                let password = show_password_dialog(
                     self.hwnd,
                     "Uprawnienia sudo SFTP",
                     "Hasło sudo:",
-                    "",
                     Some(&self.nvda),
+                    None,
                 )?;
                 let trimmed = password.trim().to_string();
                 if trimmed.is_empty() {
@@ -8103,15 +8105,13 @@ impl AppState {
                 trimmed
             }
         } else {
-            self.notify("zapisane hasło sudo jest nieaktualne, podaj nowe hasło");
             self.clear_sftp_sudo_password(resource);
-            self.notify("hasło sudo sftp, pole edycji");
-            let password = show_input_dialog(
+            let password = show_password_dialog(
                 self.hwnd,
                 "Uprawnienia sudo SFTP",
                 "Hasło sudo:",
-                "",
                 Some(&self.nvda),
+                Some("Zapisane hasło sudo jest nieaktualne. Podaj nowe hasło."),
             )?;
             let trimmed = password.trim().to_string();
             if trimmed.is_empty() {
@@ -8293,6 +8293,13 @@ impl AppState {
         }
     }
 
+    fn network_keys_except(&self, edited: Option<&str>) -> Vec<String> {
+        self.settings.network_resources.iter()
+            .map(NetworkResource::stable_key)
+            .filter(|key| Some(key.as_str()) != edited)
+            .collect()
+    }
+
     unsafe fn edit_selected_network_resource(&mut self, panel_index: usize) {
         let Some(existing) = self.selected_network_resource(panel_index) else {
             self.notify("wybierz zapisane połączenie sieciowe");
@@ -8301,7 +8308,8 @@ impl AppState {
         let old_key = existing.stable_key();
         self.set_status(EDIT_NETWORK_CONNECTION_LABEL);
         let Some(updated) =
-            show_network_connection_dialog(self.hwnd, EDIT_NETWORK_CONNECTION_LABEL, Some(existing.clone()))
+            show_network_connection_dialog(self.hwnd, EDIT_NETWORK_CONNECTION_LABEL, "Zapisz",
+                Some(existing.clone()), self.network_keys_except(Some(&old_key)))
         else {
             self.notify("anulowano");
             return;
@@ -8372,7 +8380,8 @@ impl AppState {
 
     unsafe fn show_network_resource_dialog(&mut self, initial: Option<NetworkResource>) {
         self.set_status(ADD_NETWORK_CONNECTION_LABEL);
-        if let Some(resource) = show_network_connection_dialog(self.hwnd, ADD_NETWORK_CONNECTION_LABEL, initial)
+        if let Some(resource) = show_network_connection_dialog(self.hwnd, ADD_NETWORK_CONNECTION_LABEL, "Dodaj",
+            initial, self.network_keys_except(None))
         {
             self.add_network_resource(resource);
         } else {
@@ -9103,6 +9112,7 @@ impl AppState {
         let single_file_source = matches!(targets.as_slice(), [path] if path.is_file());
         let Some(options) = show_archive_create_dialog(
             self.hwnd,
+            &base_dir,
             &default_name,
             single_file_source,
             Some(&self.nvda),
@@ -9555,6 +9565,8 @@ impl AppState {
             self.hwnd,
             vec![
                 "Ustaw tryb uprawnień cyframi albo polami wyboru.".to_string(),
+                "Pola wyboru ustawiają komplet praw. Niezaznaczone prawa zostaną odebrane.".to_string(),
+                "Program nie zna bieżących praw. Pusty tryb zostawia je bez zmian.".to_string(),
                 "Właściciel i grupa są opcjonalne.".to_string(),
                 format!("Elementy: {}", summarize_targets(&targets)),
             ],
@@ -12158,7 +12170,7 @@ unsafe extern "system" fn network_dialog_proc(
             let ok_hwnd = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
-                wide("Dodaj").as_ptr(),
+                wide(state.accept_label).as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
                 350,
                 row,
@@ -12266,6 +12278,13 @@ unsafe extern "system" fn network_dialog_proc(
                     return 0;
                 }
             }
+            if id == ID_NET_PROTOCOL && code == CBN_DROPDOWN as u16 {
+                if let Some(state) = network_dialog_state_mut(hwnd) {
+                    let index = SendMessageW(state.protocol_hwnd, CB_GETCURSEL, 0, 0);
+                    state.dropdown_selection = usize::try_from(index).ok().map(|index| (state.protocol_hwnd, index));
+                }
+                return 0;
+            }
             if id == ID_NET_PROTOCOL && code == CBN_SELCHANGE as u16 {
                 update_network_dialog_state(hwnd);
                 return 0;
@@ -12320,6 +12339,17 @@ unsafe extern "system" fn network_dialog_proc(
                                 .to_string(),
                             anonymous: is_button_checked(state.anonymous_hwnd),
                         };
+                        if state.taken.contains(&resource.stable_key()) {
+                            const TAKEN: &str = "Połączenie z tym adresem i katalogiem jest już na liście. Zmień adres, typ zasobu lub domyślny katalog.";
+                            let mut lines = state.prompt_lines.clone();
+                            lines[0] = TAKEN.to_owned();
+                            populate_listbox_lines(state.info_hwnd, &lines);
+                            SetFocus(state.host_hwnd);
+                            if let Some(app) = app_state_mut(state.owner) {
+                                app.nvda.speak(TAKEN);
+                            }
+                            return 0;
+                        }
                         state.result = Some(resource);
                         state.accepted = true;
                     }
@@ -12588,13 +12618,15 @@ unsafe extern "system" fn sftp_permissions_dialog_proc(
             }
             if is_permission_checkbox_id(id) {
                 if let Some(state) = sftp_permissions_dialog_state_mut(hwnd) {
-                    let mode = permission_mode_from_dialog(state);
-                    SetWindowTextW(state.mode_hwnd, wide(&mode).as_ptr());
-                    if let Some(app) = app_state_mut(state.owner) {
-                        app.nvda.speak(&format!("tryb uprawnień {mode}"));
-                    }
+                    update_permission_mode(state);
                     return 0;
                 }
+            }
+            if id == ID_PERM_MODE && code == windows_sys::Win32::UI::WindowsAndMessaging::EN_CHANGE as u16 {
+                if let Some(state) = sftp_permissions_dialog_state_mut(hwnd) {
+                    show_typed_permissions(state);
+                }
+                return 0;
             }
             match id {
                 ID_DIALOG_OK => {
@@ -13049,13 +13081,13 @@ unsafe extern "system" fn archive_create_dialog_proc(
                         if let Some(reason) =
                             archive_create_option_error(format, state.single_file_source, encrypted)
                         {
-                            let mut lines = state.prompt_lines.clone();
-                            lines[0] = reason.to_string();
-                            populate_listbox_lines(state.info_hwnd, &lines);
-                            SetFocus(state.format_hwnd);
-                            if let Some(app) = app_state_mut(state.owner) {
-                                app.nvda.speak(reason);
-                            }
+                            refuse_archive_options(state, reason, state.format_hwnd);
+                            return 0;
+                        }
+                        let password = read_window_text(state.password_hwnd);
+                        if let Some(reason) = archive_password_error(encrypted, !password.is_empty()) {
+                            let field = if encrypted { state.password_hwnd } else { state.encrypted_hwnd };
+                            refuse_archive_options(state, reason, field);
                             return 0;
                         }
                         let level_index =
@@ -13068,15 +13100,20 @@ unsafe extern "system" fn archive_create_dialog_proc(
                         } else {
                             "AES-256"
                         };
-                        state.result = Some(ArchiveCreateOptions {
+                        let options = ArchiveCreateOptions {
                             format,
                             name: name.trim().to_string(),
                             compression_level: level,
                             encrypted,
                             encryption: encryption.to_string(),
-                            password: read_window_text(state.password_hwnd),
+                            password,
                             volume_size: read_window_text(state.volume_hwnd).trim().to_string(),
-                        });
+                        };
+                        if let Some(reason) = archive_name_error(&archive_output_path(&state.base_dir, &options)) {
+                            refuse_archive_options(state, &reason, state.name_hwnd);
+                            return 0;
+                        }
+                        state.result = Some(options);
                         state.accepted = true;
                     }
                     DestroyWindow(hwnd);
@@ -13131,6 +13168,17 @@ unsafe extern "system" fn archive_create_dialog_proc(
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// Keep the form and its entries, and say what to correct.
+unsafe fn refuse_archive_options(state: &ArchiveCreateDialogState, reason: &str, field: HWND) {
+    let mut lines = state.prompt_lines.clone();
+    lines[0] = reason.to_string();
+    populate_listbox_lines(state.info_hwnd, &lines);
+    SetFocus(field);
+    if let Some(app) = app_state_mut(state.owner) {
+        app.nvda.speak(reason);
     }
 }
 
@@ -13278,7 +13326,9 @@ unsafe extern "system" fn discovery_dialog_proc(
                     0
                 }
                 ID_NET_DISCOVERY_LIST if code == LBN_SELCHANGE as u16 => {
-                    if let Some(state) = discovery_dialog_state_mut(hwnd) {
+                    if GetForegroundWindow() != hwnd
+                        && let Some(state) = discovery_dialog_state_mut(hwnd)
+                    {
                         let index = SendMessageW(state.list_hwnd, LB_GETCURSEL, 0, 0);
                         if index >= 0 {
                             if let Some(server) = state.servers.get(index as usize) {
@@ -13480,6 +13530,8 @@ unsafe extern "system" fn dialog_button_subclass_proc(
                 if state.ready && (state.details || GetForegroundWindow() != parent) {
                     speak_control_text(state.owner, hwnd);
                 }
+            } else if GetForegroundWindow() == parent {
+                // The screen reader announces the focused button itself.
             } else if let Some(state) = input_dialog_state_mut(parent) {
                 speak_control_text(state.owner, hwnd);
             } else if let Some(state) = search_dialog_state_mut(parent) {
@@ -13592,6 +13644,10 @@ unsafe fn speak_progress_line(owner: HWND, lines: &[String], index: usize) {
 }
 
 unsafe fn speak_dialog_list_selection(owner: HWND, list_hwnd: HWND, lines: &[String]) {
+    let window = windows_sys::Win32::UI::WindowsAndMessaging::GetParent(list_hwnd);
+    if GetForegroundWindow() == window && operation_prompt_state_mut(window).is_none() {
+        return;
+    }
     let index = SendMessageW(list_hwnd, LB_GETCURSEL, 0, 0);
     if index >= 0 {
         if let Some(line) = lines.get(index as usize) {
@@ -13726,36 +13782,49 @@ unsafe fn sftp_permissions_dialog_focus_order(state: &SftpPermissionsDialogState
     order
 }
 
-unsafe fn permission_mode_from_dialog(state: &SftpPermissionsDialogState) -> String {
-    let digit = |read: HWND, write: HWND, execute: HWND| -> u8 {
-        let mut value = 0u8;
-        if is_button_checked(read) {
-            value += 4;
+// Read, write and execute for the owner, the group and others.
+fn permissions_in_mode(mode: &str) -> [bool; 9] {
+    let bits = normalize_unix_mode_input(mode)
+        .ok()
+        .flatten()
+        .and_then(|mode| u32::from_str_radix(&mode, 8).ok())
+        .unwrap_or(0);
+    std::array::from_fn(|index| bits & (0o400 >> index) != 0)
+}
+
+// Keep the special digit already typed. No rights at all means no change of mode;
+// removing every right needs a typed 000.
+fn mode_for_permissions(permissions: [bool; 9], typed: &str) -> String {
+    let typed = normalize_unix_mode_input(typed).ok().flatten().unwrap_or_default();
+    let special = typed.chars().next().filter(|_| typed.len() == 4).unwrap_or('0');
+    let bits = permissions.iter().fold(0, |bits, &on| bits << 1 | u32::from(on));
+    if bits == 0 && special == '0' {
+        String::new()
+    } else {
+        format!("{special}{bits:03o}")
+    }
+}
+
+unsafe fn update_permission_mode(state: &SftpPermissionsDialogState) {
+    let permissions = state.permission_hwnds.map(|control| is_button_checked(control));
+    let mode = mode_for_permissions(permissions, &read_window_text(state.mode_hwnd));
+    SetWindowTextW(state.mode_hwnd, wide(&mode).as_ptr());
+    if let Some(app) = app_state_mut(state.owner) {
+        app.nvda.speak(&if mode.is_empty() {
+            "tryb pusty, uprawnienia bez zmian".to_owned()
+        } else {
+            format!("tryb uprawnień {mode}")
+        });
+    }
+}
+
+unsafe fn show_typed_permissions(state: &SftpPermissionsDialogState) {
+    let permissions = permissions_in_mode(&read_window_text(state.mode_hwnd));
+    for (control, on) in state.permission_hwnds.into_iter().zip(permissions) {
+        if is_button_checked(control) != on {
+            set_radio_checked(control, on);
         }
-        if is_button_checked(write) {
-            value += 2;
-        }
-        if is_button_checked(execute) {
-            value += 1;
-        }
-        value
-    };
-    let owner = digit(
-        state.permission_hwnds[0],
-        state.permission_hwnds[1],
-        state.permission_hwnds[2],
-    );
-    let group = digit(
-        state.permission_hwnds[3],
-        state.permission_hwnds[4],
-        state.permission_hwnds[5],
-    );
-    let other = digit(
-        state.permission_hwnds[6],
-        state.permission_hwnds[7],
-        state.permission_hwnds[8],
-    );
-    format!("0{owner}{group}{other}")
+    }
 }
 
 unsafe extern "system" fn progress_dialog_proc(
@@ -14326,7 +14395,29 @@ unsafe fn show_input_dialog_with_labels(
     initial: &str,
     nvda: Option<&NvdaController>,
 ) -> Option<String> {
-    run_input_dialog(owner, labels, initial, nvda, false, false)
+    run_input_dialog(owner, labels, initial, nvda, false, false, None)
+}
+
+// Ask again and say why the previous entry was not accepted.
+unsafe fn show_input_dialog_again(
+    owner: HWND,
+    labels: InputDialogLabels<'_>,
+    initial: &str,
+    nvda: Option<&NvdaController>,
+    reason: Option<&str>,
+) -> Option<String> {
+    run_input_dialog(owner, labels, initial, nvda, false, false, reason)
+}
+
+unsafe fn show_password_dialog(
+    owner: HWND,
+    title: &str,
+    field: &str,
+    nvda: Option<&NvdaController>,
+    reason: Option<&str>,
+) -> Option<String> {
+    let labels = InputDialogLabels { title, field, instructions: None, accept: "OK", cancel: "Anuluj" };
+    run_input_dialog(owner, labels, "", nvda, false, true, reason)
 }
 
 unsafe fn show_rename_dialog(
@@ -14334,7 +14425,7 @@ unsafe fn show_rename_dialog(
     name: &str,
     nvda: Option<&NvdaController>,
 ) -> Option<String> {
-    run_input_dialog(owner, RENAME_DIALOG, name, nvda, true, false)
+    run_input_dialog(owner, RENAME_DIALOG, name, nvda, true, false, None)
 }
 
 unsafe fn run_input_dialog(
@@ -14344,11 +14435,13 @@ unsafe fn run_input_dialog(
     nvda: Option<&NvdaController>,
     preserve_name: bool,
     password: bool,
+    reason: Option<&str>,
 ) -> Option<String> {
-    let prompt_lines = match labels.instructions {
+    let mut prompt_lines = match labels.instructions {
         Some(text) => dialog_lines(text),
         None => vec![format!("Uzupełnij pole {}.", labels.field.trim().trim_end_matches(':'))],
     };
+    prompt_lines.splice(..0, reason.map(str::to_owned));
     let mut state = Box::new(InputDialogState {
         owner,
         password,
@@ -14370,7 +14463,7 @@ unsafe fn run_input_dialog(
     let ptr = &mut *state as *mut InputDialogState;
     EnableWindow(owner, 0);
     // The edit itself exposes the full value on focus. Do not speak over it.
-    if let Some(nvda) = nvda.filter(|_| !preserve_name) {
+    if let Some(nvda) = nvda.filter(|_| !preserve_name && reason.is_none()) {
         let guidance = labels.instructions.unwrap_or(labels.field);
         nvda.speak_non_interrupting(&format!("{}, {guidance}", labels.title));
     }
@@ -14396,6 +14489,10 @@ unsafe fn run_input_dialog(
     }
 
     SetFocus(state.edit_hwnd);
+    // NVDA drops pending speech when a window opens.
+    if let (Some(nvda), Some(reason)) = (nvda, reason) {
+        nvda.speak_non_interrupting(reason);
+    }
     let mut message: MSG = std::mem::zeroed();
     while !state.done && GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
         if message.message == WM_KEYDOWN {
@@ -14411,33 +14508,8 @@ unsafe fn run_input_dialog(
                 continue;
             }
             if message.wParam as u32 == 0x0D {
-                if focused == state.edit_hwnd {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_OK as WPARAM,
-                        state.ok_hwnd as LPARAM,
-                    );
-                    continue;
-                }
-                if focused == state.ok_hwnd {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_OK as WPARAM,
-                        state.ok_hwnd as LPARAM,
-                    );
-                    continue;
-                }
-                if focused == state.cancel_hwnd {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_CANCEL as WPARAM,
-                        state.cancel_hwnd as LPARAM,
-                    );
-                    continue;
-                }
+                press_enter(hwnd, focused, ID_DIALOG_OK);
+                continue;
             }
             if message.wParam as u32 == 0x1B {
                 SendMessageW(
@@ -14474,6 +14546,7 @@ unsafe fn show_search_dialog(
     roots: &[PathBuf],
     initial: &str,
     recursive: &mut bool,
+    reason: Option<&str>,
 ) -> Option<SearchDialogResult> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_DOWN;
 
@@ -14495,13 +14568,14 @@ unsafe fn show_search_dialog(
     if roots.is_empty() {
         state.prompt_lines.push("Wybierz Zakres, aby dodać folder lub dysk.".to_owned());
     }
+    state.prompt_lines.splice(..0, reason.map(str::to_owned));
     state.prompt_lines.extend(
         roots.iter().map(|root| format!("Szukaj w folderze {}", root.display())),
     );
 
     let ptr = &mut *state as *mut SearchDialogState;
     EnableWindow(owner, 0);
-    if let Some(nvda) = nvda {
+    if let Some(nvda) = nvda.filter(|_| reason.is_none()) {
         nvda.speak_non_interrupting(&format!("{title}, pole edycji. Strzałka w dół pokazuje historię fraz."));
     }
     let prompt_height = dialog_list_height(state.prompt_lines.len());
@@ -14523,6 +14597,9 @@ unsafe fn show_search_dialog(
     if hwnd.is_null() {
         EnableWindow(owner, 1);
         return None;
+    }
+    if let (Some(nvda), Some(reason)) = (nvda, reason) {
+        nvda.speak_non_interrupting(reason);
     }
 
     let mut message: MSG = std::mem::zeroed();
@@ -14556,34 +14633,8 @@ unsafe fn show_search_dialog(
                 continue;
             }
             if message.wParam as u32 == 0x0D {
-                if focused == state.edit_hwnd || focused == state.local_hwnd || focused == state.recursive_hwnd {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_SEARCH_LOCAL as WPARAM,
-                        state.local_hwnd as LPARAM,
-                    );
-                    continue;
-                }
-                if let Some(command) = [
-                    (state.scope_hwnd, ID_DIALOG_SEARCH_SCOPE),
-                    (state.history_hwnd, ID_DIALOG_SEARCH_HISTORY),
-                    (state.saved_hwnd, ID_DIALOG_SAVED_SEARCHES),
-                ].into_iter().find_map(|(button, command)| {
-                    (!button.is_null() && button == focused).then_some(command)
-                }) {
-                    SendMessageW(hwnd, WM_COMMAND, command as WPARAM, 0);
-                    continue;
-                }
-                if focused == state.cancel_hwnd {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_CANCEL as WPARAM,
-                        state.cancel_hwnd as LPARAM,
-                    );
-                    continue;
-                }
+                press_enter(hwnd, focused, ID_DIALOG_SEARCH_LOCAL);
+                continue;
             }
             if message.wParam as u32 == 0x1B {
                 SendMessageW(
@@ -14614,11 +14665,16 @@ unsafe fn show_search_dialog(
 unsafe fn show_network_connection_dialog(
     owner: HWND,
     title: &str,
+    accept_label: &'static str,
     initial: Option<NetworkResource>,
+    taken: Vec<String>,
 ) -> Option<NetworkResource> {
     let initial = initial.unwrap_or_default();
     let mut state = Box::new(NetworkDialogState {
         owner,
+        accept_label,
+        taken,
+        dropdown_selection: None,
         initial,
         result: None,
         done: false,
@@ -14667,11 +14723,24 @@ unsafe fn show_network_connection_dialog(
 
     let mut message: MSG = std::mem::zeroed();
     while !state.done && GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+        if message.message == WM_KEYDOWN && is_repeated_dialog_action(&message) {
+            continue;
+        }
         if message.message == WM_KEYDOWN {
             let focused = GetFocus();
+            if focused == state.protocol_hwnd
+                && close_dropdown(&message, focused, &mut state.dropdown_selection)
+            {
+                update_network_dialog_state(hwnd);
+                continue;
+            }
             if message.wParam as u32 == 0x09 {
                 let order = network_dialog_focus_order(&state);
                 focus_in_order(&order, focused, shift_pressed());
+                continue;
+            }
+            if message.wParam as u32 == 0x0D {
+                press_enter(hwnd, focused, ID_DIALOG_OK);
                 continue;
             }
             if message.wParam as u32 == 0x1B {
@@ -14758,35 +14827,12 @@ unsafe fn show_sftp_permissions_dialog(
                     let checked = !is_button_checked(focused);
                     set_radio_checked(focused, checked);
                     if state.permission_hwnds.contains(&focused) {
-                        let mode = permission_mode_from_dialog(&state);
-                        SetWindowTextW(state.mode_hwnd, wide(&mode).as_ptr());
-                        if let Some(app) = app_state_mut(state.owner) {
-                            app.nvda.speak(&format!("tryb uprawnień {mode}"));
-                        }
+                        update_permission_mode(&state);
                     }
                     continue;
                 }
-                if focused == state.mode_hwnd
-                    || focused == state.owner_hwnd
-                    || focused == state.ok_hwnd
-                {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_OK as WPARAM,
-                        state.ok_hwnd as LPARAM,
-                    );
-                    continue;
-                }
-                if focused == state.cancel_hwnd {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_CANCEL as WPARAM,
-                        state.cancel_hwnd as LPARAM,
-                    );
-                    continue;
-                }
+                press_enter(hwnd, focused, ID_DIALOG_OK);
+                continue;
             }
             if message.wParam as u32 == 0x1B {
                 SendMessageW(
@@ -14819,12 +14865,14 @@ unsafe fn show_sftp_permissions_dialog(
 
 unsafe fn show_archive_create_dialog(
     owner: HWND,
+    base_dir: &Path,
     initial_name: &str,
     single_file_source: bool,
     nvda: Option<&NvdaController>,
 ) -> Option<ArchiveCreateOptions> {
     let mut state = Box::new(ArchiveCreateDialogState {
         owner,
+        base_dir: base_dir.to_path_buf(),
         initial_name: initial_name.to_string(),
         single_file_source,
         dropdown_selection: None,
@@ -14879,21 +14927,10 @@ unsafe fn show_archive_create_dialog(
             continue;
         }
         if message.message == WM_KEYDOWN {
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
-
             let focused = GetFocus();
-            if matches!(message.wParam as u16, VK_RETURN | VK_ESCAPE)
-                && [state.format_hwnd, state.level_hwnd, state.encryption_hwnd].contains(&focused)
-                && SendMessageW(focused, CB_GETDROPPEDSTATE, 0, 0) != 0
+            if [state.format_hwnd, state.level_hwnd, state.encryption_hwnd].contains(&focused)
+                && close_dropdown(&message, focused, &mut state.dropdown_selection)
             {
-                let selection = state.dropdown_selection.take();
-                SendMessageW(focused, WM_KEYDOWN, message.wParam, message.lParam);
-                if message.wParam as u16 == VK_ESCAPE
-                    && let Some((combo, index)) = selection
-                    && combo == focused
-                {
-                    SendMessageW(combo, CB_SETCURSEL, index, 0);
-                }
                 continue;
             }
             if message.wParam as u32 == 0x09 {
@@ -14913,28 +14950,8 @@ unsafe fn show_archive_create_dialog(
                 continue;
             }
             if message.wParam as u32 == 0x0D {
-                if focused == state.name_hwnd
-                    || focused == state.password_hwnd
-                    || focused == state.volume_hwnd
-                    || focused == state.ok_hwnd
-                {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_OK as WPARAM,
-                        state.ok_hwnd as LPARAM,
-                    );
-                    continue;
-                }
-                if focused == state.cancel_hwnd {
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        ID_DIALOG_CANCEL as WPARAM,
-                        state.cancel_hwnd as LPARAM,
-                    );
-                    continue;
-                }
+                press_enter(hwnd, focused, ID_DIALOG_OK);
+                continue;
             }
             if message.wParam as u32 == 0x1B {
                 SendMessageW(
@@ -15013,6 +15030,9 @@ unsafe fn show_discovery_dialog(
 
     let mut message: MSG = std::mem::zeroed();
     while !state.done && GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+        if message.message == WM_KEYDOWN && is_repeated_dialog_action(&message) {
+            continue;
+        }
         if message.message == WM_KEYDOWN {
             let focused = GetFocus();
             if message.wParam as u32 == 0x09 {
@@ -15034,13 +15054,8 @@ unsafe fn show_discovery_dialog(
                 );
                 continue;
             }
-            if message.wParam as u32 == 0x0D && focused == state.list_hwnd {
-                SendMessageW(
-                    hwnd,
-                    WM_COMMAND,
-                    ID_NET_DISCOVERY_ADD as WPARAM,
-                    state.add_hwnd as LPARAM,
-                );
+            if message.wParam as u32 == 0x0D {
+                press_enter(hwnd, focused, ID_NET_DISCOVERY_ADD);
                 continue;
             }
         }
@@ -15057,6 +15072,44 @@ unsafe fn show_discovery_dialog(
         SetFocus(owner);
     }
     state.result.take()
+}
+
+// Enter keeps the highlighted item of an open list, Escape restores the previous one.
+unsafe fn close_dropdown(message: &MSG, combo: HWND, before: &mut Option<(HWND, usize)>) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+
+    if !matches!(message.wParam as u16, VK_RETURN | VK_ESCAPE)
+        || SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0) == 0
+    {
+        return false;
+    }
+    let selection = before.take();
+    SendMessageW(combo, WM_KEYDOWN, message.wParam, message.lParam);
+    if message.wParam as u16 == VK_ESCAPE
+        && let Some((previous, index)) = selection
+        && previous == combo
+    {
+        SendMessageW(combo, CB_SETCURSEL, index, 0);
+    }
+    true
+}
+
+// IsDialogMessageW sends IDOK for Enter outside the default button and these
+// windows use other identifiers. A focused button presses itself, any other
+// control confirms the window.
+unsafe fn command_for_enter(focused: HWND, default_id: i32) -> i32 {
+    const DLGC_BUTTONS: isize = 0x0010 | 0x0020; // DLGC_DEFPUSHBUTTON, DLGC_UNDEFPUSHBUTTON
+    if SendMessageW(focused, WM_GETDLGCODE, 0, 0) & DLGC_BUTTONS != 0 {
+        GetDlgCtrlID(focused)
+    } else {
+        default_id
+    }
+}
+
+unsafe fn press_enter(hwnd: HWND, focused: HWND, default_id: i32) {
+    if windows_sys::Win32::UI::WindowsAndMessaging::IsChild(hwnd, focused) != 0 {
+        SendMessageW(hwnd, WM_COMMAND, command_for_enter(focused, default_id) as WPARAM, focused as LPARAM);
+    }
 }
 
 fn is_repeated_dialog_action(message: &MSG) -> bool {
@@ -20347,6 +20400,28 @@ fn archive_create_option_error(
     None
 }
 
+fn archive_password_error(encrypted: bool, has_password: bool) -> Option<&'static str> {
+    match (encrypted, has_password) {
+        (true, false) => Some("Podaj hasło albo odznacz Szyfruj archiwum."),
+        (false, true) => Some("Zaznacz Szyfruj archiwum albo wyczyść hasło."),
+        _ => None,
+    }
+}
+
+// 7-Zip would update an archive that already has this name.
+fn archive_name_error(output: &Path) -> Option<String> {
+    let mut first_part = output.as_os_str().to_owned();
+    first_part.push(".001");
+    for path in [output, Path::new(&first_part)] {
+        match transfer_io::path_exists(path) {
+            Ok(false) => {}
+            Ok(true) => return Some(format!("Nazwa {} jest zajęta. Wpisz inną nazwę.", display_name(path))),
+            Err(error) => return Some(format!("Nie można użyć tej nazwy. {error}")),
+        }
+    }
+    None
+}
+
 fn create_archive_with_7z_progress(
     output_path: &Path,
     targets: &[PathBuf],
@@ -20362,6 +20437,9 @@ fn create_archive_with_7z_progress(
         archive_create_option_error(options.format, single_file_source, options.encrypted)
     {
         return Err(io::Error::other(reason));
+    }
+    if let Some(reason) = archive_name_error(output_path) {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, reason));
     }
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)?;
