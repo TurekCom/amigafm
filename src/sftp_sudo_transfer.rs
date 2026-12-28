@@ -498,7 +498,7 @@ impl<'a> SudoTransfer<'a> {
                     &remote_child_path(target, &name),
                     &remote_child_path(destination, &name),
                     progress,
-                )?;
+                ).inspect_err(|_| progress.note_failure(&child.path()))?;
                 if outcome != OperationResult::Done {
                     return Ok(outcome);
                 }

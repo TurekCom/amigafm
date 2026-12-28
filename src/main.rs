@@ -31,6 +31,7 @@ mod file_creation;
 mod file_details;
 mod detail_order;
 mod file_results;
+mod failed_items;
 mod file_undo;
 mod legacy_word_preview;
 mod media_window;
@@ -3367,6 +3368,8 @@ struct ProgressReporter {
     local_transfer_source: Option<PathBuf>,
     transfer_roots: cloud_folders::Snapshot,
     partial_move_destination: Option<PathBuf>,
+    failed: Option<PathBuf>,
+    problems: Vec<String>,
     replacement_requires_bin: bool,
     connections: remote_connections::RemoteConnections,
     conflict_response_receiver: Receiver<ConflictChoice>,
@@ -3422,6 +3425,11 @@ struct PermanentDeletion {
     removed: HashSet<PathBuf>,
     changed: bool,
     uncertain: bool,
+    #[serde(skip)]
+    failed: Option<PathBuf>,
+    /// Items left out because another program uses them, with the reason.
+    #[serde(skip)]
+    busy: Vec<(PathBuf, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -7271,6 +7279,7 @@ impl AppState {
         let undo_records = Arc::new(Mutex::new(Vec::new()));
         let local_moves = Arc::new(Mutex::new(Vec::new()));
         let partial_destination = Arc::new(Mutex::new(None::<PathBuf>));
+        let failed_items = Arc::new(Mutex::new(Vec::<(PathBuf, String)>::new()));
         let failed_reversible_replacement = Arc::new(AtomicBool::new(false));
         let initial_lines = vec![
             "Sprawdzam foldery źródłowe i docelowe.".to_owned(),
@@ -7290,6 +7299,7 @@ impl AppState {
             let progress_undo = undo_records.clone();
             let progress_local_moves = local_moves.clone();
             let progress_partial_destination = partial_destination.clone();
+            let progress_failed_items = failed_items.clone();
             let progress_failed_replacement = failed_reversible_replacement.clone();
             let assigned = self.settings.assigned_cloud_folders.clone();
             let outcome = match run_progress_dialog(
@@ -7316,6 +7326,7 @@ impl AppState {
                         conflict_receiver,
                     );
                     progress.report_saved_counts = true;
+                    progress_failed_items.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
                     // Request real cloud attributes on this worker only. This
                     // also keeps the origin, conflict and final snapshot consistent.
                     let _cloud_metadata = transfer_io::cloud_move::visible_metadata();
@@ -7359,6 +7370,7 @@ impl AppState {
                             progress_source_remote.as_ref()
                         };
                         progress.replacement_requires_bin = false;
+                        progress.failed = None;
                         let local = source_remote.is_none() && destination_remote.is_none();
                         progress.local_transfer_source = local.then(|| target.clone());
                         let previous_numbered_copies = progress.numbered_copies.len();
@@ -7463,12 +7475,26 @@ impl AppState {
                             }
                             Ok(result)
                         })();
-                        let result = if local {
-                            result.map_err(|error| {
-                                let reason = transfer_io::cloud_move::reason(&error);
-                                io::Error::new(error.kind(), format!("{}. {reason}", display_name(target)))
-                            })
-                        } else { result };
+                        // Nothing of a busy item was saved, so the other items can still follow.
+                        let busy = progress_targets.len() > 1 && progress.partial_move_destination.is_none()
+                            && result.as_ref().is_err_and(transfer_io::cloud_move::is_busy);
+                        let failed = progress.failed.take();
+                        let result = result.map_err(|error| {
+                            let text = error.to_string();
+                            // The sudo retry recognizes the beginning of the server error.
+                            let text = if local || !is_sftp_retry_message(&text) {
+                                failed_items::describe(target, failed.as_deref(), &error)
+                            } else {
+                                format!("{}. Dotyczy: {}", text.trim_end_matches('.'), failed_items::label(target, failed.as_deref()))
+                            };
+                            io::Error::new(error.kind(), text)
+                        });
+                        if busy && let Err(error) = &result {
+                            progress.problems.push(error.to_string());
+                            progress_failed_items.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push((target.clone(), error.to_string()));
+                            continue;
+                        }
                         if result.is_err() && progress.replacement_requires_bin {
                             progress_failed_replacement.store(true, Ordering::Relaxed);
                         }
@@ -7520,6 +7546,15 @@ impl AppState {
                         }
                     }
 
+                    if !progress.problems.is_empty() {
+                        let summary = failed_items::summary(&progress.problems);
+                        progress.finish(
+                            if move_mode { "Przenoszenie ukończone częściowo." } else { "Kopiowanie ukończone częściowo." },
+                            String::new(),
+                            WorkerOutcome::Error(summary),
+                        );
+                        return;
+                    }
                     progress.finish(
                         if move_mode {
                             "Przenoszenie ukończone."
@@ -7616,6 +7651,8 @@ impl AppState {
         let partial_destination = partial_destination.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let mut committed: HashSet<_> = settled.iter().filter(|(_, done)| **done).map(|(path, _)| path.clone()).collect();
         let mut local_moves = std::mem::take(&mut *local_moves.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let failed_items = std::mem::take(&mut *failed_items.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let problems: Vec<_> = failed_items.iter().map(|(_, problem)| problem.clone()).collect();
         let canceled = outcome == WorkerOutcome::Canceled;
         let skipped = settled.values().filter(|done| !**done).count();
         let finished = match outcome {
@@ -7628,7 +7665,9 @@ impl AppState {
                     && destination_remote.is_none()
                     && is_permission_denied_message(&message) =>
             {
-                let remaining: Vec<_> = targets.iter().filter(|path| !settled.contains_key(*path)).cloned().collect();
+                let remaining: Vec<_> = targets.iter()
+                    .filter(|path| !settled.contains_key(*path) && failed_items.iter().all(|(failed, _)| failed != *path))
+                    .cloned().collect();
                 if !self.confirm_elevated_operation(
                     if move_mode {
                         "przenoszenie"
@@ -7656,6 +7695,9 @@ impl AppState {
                                 }));
                             }
                             committed.extend(remaining);
+                            if !problems.is_empty() {
+                                self.report_error(failed_items::summary(&problems));
+                            }
                             true
                         }
                         Err(error) if is_uac_canceled_error(&error) => {
@@ -7692,7 +7734,7 @@ impl AppState {
         let reloaded = self.retarget_local_panels(&moved_paths);
         self.update_local_file_references(&local_moves, undoable);
 
-        let summary = partial_transfer_summary(move_mode, canceled, committed.len(), skipped, targets.len());
+        let summary = partial_transfer_summary(move_mode, canceled, committed.len(), skipped, failed_items.len(), targets.len());
         if committed.is_empty() {
             if let Some(path) = partial_destination
                 && let Some(panel_index) = destination_panel_index
@@ -10351,7 +10393,7 @@ impl AppState {
                 let mut deleted = PermanentDeletion::default();
                 let mut outcome = WorkerOutcome::Success;
                 for target in &progress_targets {
-                    match delete_local_path(target, &mut Some(&mut progress), &mut deleted.changed) {
+                    match delete_local_path(target, &mut Some(&mut progress), &mut deleted) {
                         Ok(OperationResult::Done) => { deleted.removed.insert(target.clone()); }
                         Ok(OperationResult::Skipped) => {}
                         Ok(OperationResult::Canceled) => {
@@ -10359,12 +10401,23 @@ impl AppState {
                             break;
                         }
                         Err(error) => {
-                            outcome = WorkerOutcome::Error(error.to_string());
+                            let problem = failed_items::describe(target, deleted.failed.as_deref(), &error);
+                            if progress_targets.len() > 1 && transfer_io::cloud_move::is_busy(&error) {
+                                progress.problems.push(problem.clone());
+                                deleted.busy.push((target.clone(), problem));
+                                continue;
+                            }
+                            outcome = WorkerOutcome::Error(problem);
                             break;
                         }
                     }
                 }
                 let (status, speech) = match &outcome {
+                    WorkerOutcome::Success if !progress.problems.is_empty() => {
+                        outcome = WorkerOutcome::Error(failed_items::summary(&progress.problems));
+                        ("Usuwanie ukończone częściowo.".to_owned(),
+                            if deleted.changed { "Część pozycji usunięto trwale".to_owned() } else { String::new() })
+                    }
                     WorkerOutcome::Success => ("Usuwanie ukończone.".to_owned(), String::new()),
                     WorkerOutcome::Canceled => ("Usuwanie anulowane.".to_owned(), String::new()),
                     WorkerOutcome::Error(error) if deleted.changed => {
@@ -10383,7 +10436,9 @@ impl AppState {
             Ok(WorkerOutcome::Success) => Some(Ok(true)),
             Ok(WorkerOutcome::Canceled) => Some(Ok(false)),
             Ok(WorkerOutcome::Error(message)) if is_permission_denied_message(&message) => {
-                let pending = targets.iter().filter(|target| !deleted.removed.contains(*target)).cloned().collect();
+                let pending = targets.iter().filter(|target| {
+                    !deleted.removed.contains(*target) && deleted.busy.iter().all(|(busy, _)| busy != *target)
+                }).cloned().collect();
                 Some(self.retry_permanent_local_deletion(pending, &mut deleted))
             }
             Ok(WorkerOutcome::Error(message)) => {
@@ -10397,6 +10452,10 @@ impl AppState {
             return;
         }
         match finished {
+            Some(Ok(true)) if !deleted.busy.is_empty() => {
+                let problems: Vec<_> = deleted.busy.iter().map(|(_, problem)| problem.clone()).collect();
+                self.report_error(failed_items::summary(&problems));
+            }
             Some(Ok(true)) => {
                 if let Err(error) = targets.iter().try_for_each(|target| validate_path_removed(target)) {
                     self.report_error(error);
@@ -15679,6 +15738,8 @@ impl ProgressReporter {
             local_transfer_source: None,
             transfer_roots: cloud_folders::Snapshot::default(),
             partial_move_destination: None,
+            failed: None,
+            problems: Vec::new(),
             replacement_requires_bin: false,
             connections: remote_connections::RemoteConnections::default(),
             conflict_response_receiver,
@@ -15825,6 +15886,10 @@ impl ProgressReporter {
             [path] => announce(&format!("Zapisano jako {}", display_name(path))),
             copies => announce(&format!("Liczba pozycji zapisanych pod nową nazwą: {}", copies.len())),
         }
+        if !self.problems.is_empty() {
+            announce(&failed_items::summary(&self.problems));
+        }
+        lines.extend(self.problems.iter().map(|problem| format!("Pominięto z powodu błędu: {problem}")));
         lines.extend(self.numbered_copies.iter().map(|path| format!("Zapisano jako: {}", display_name(path))));
         for path in &self.retained_versions {
             let warning = format!("Poprzednia wersja pozostała w pliku {}", path.display());
@@ -22699,14 +22764,14 @@ fn after_result(result: Option<String>, message: &str) -> String {
 
 // Complete transfers are confirmed separately. This tells what a canceled,
 // failed or partly skipped one has done.
-fn partial_transfer_summary(move_mode: bool, canceled: bool, done: usize, skipped: usize, total: usize) -> Option<String> {
+fn partial_transfer_summary(move_mode: bool, canceled: bool, done: usize, skipped: usize, failed: usize, total: usize) -> Option<String> {
     if done == total {
         return None;
     }
     let mut parts = Vec::new();
     if canceled {
         parts.push("Anulowano".to_owned());
-    } else if done > 0 && done + skipped < total {
+    } else if done > 0 && done + skipped + failed < total {
         parts.push("Przerwano przez błąd".to_owned());
     }
     if done > 0 {
@@ -22714,6 +22779,9 @@ fn partial_transfer_summary(move_mode: bool, canceled: bool, done: usize, skippe
     }
     if skipped > 0 {
         parts.push(format!("Pominięto {}", pluralized_elements(skipped)));
+    }
+    if failed > 0 {
+        parts.push(format!("Z powodu błędu pominięto {}", pluralized_elements(failed)));
     }
     (!parts.is_empty()).then(|| parts.join(". "))
 }
@@ -22832,7 +22900,8 @@ unsafe fn copy_local_entry(
             let name = child.file_name();
             let child_destination = destination.join(&name);
             let metadata = child_metadata(&child)?;
-            match copy_local_entry(&child_source, &metadata, &temporary.join(name), &child_destination, progress)? {
+            match copy_local_entry(&child_source, &metadata, &temporary.join(name), &child_destination, progress)
+                .inspect_err(|_| progress.note_failure(&child_source))? {
                 OperationResult::Done | OperationResult::Skipped => {}
                 OperationResult::Canceled => return Ok(OperationResult::Canceled),
             }
@@ -23124,11 +23193,12 @@ fn current_unix_timestamp() -> u64 {
         .as_secs()
 }
 
-fn copy_local_item_plain(source: &Path, destination: &Path) -> io::Result<()> {
-    copy_local_item(source, destination, None)
-}
-
-fn copy_local_item(source: &Path, destination: &Path, cancel: Option<&AtomicBool>) -> io::Result<()> {
+fn copy_local_item(
+    source: &Path,
+    destination: &Path,
+    cancel: Option<&AtomicBool>,
+    failed: &mut Option<PathBuf>,
+) -> io::Result<()> {
     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return Err(io::ErrorKind::Interrupted.into());
     }
@@ -23138,7 +23208,7 @@ fn copy_local_item(source: &Path, destination: &Path, cancel: Option<&AtomicBool
     {
         fs::create_dir_all(parent)?;
     }
-    copy_local_item_entry(source, &metadata, destination, cancel)
+    copy_local_item_entry(source, &metadata, destination, cancel, failed)
 }
 
 fn copy_local_item_entry(
@@ -23146,6 +23216,7 @@ fn copy_local_item_entry(
     metadata: &fs::Metadata,
     destination: &Path,
     cancel: Option<&AtomicBool>,
+    failed: &mut Option<PathBuf>,
 ) -> io::Result<()> {
     if metadata.file_type().is_symlink() || metadata.is_file() {
         return match cancel {
@@ -23163,7 +23234,9 @@ fn copy_local_item_entry(
             }
             let child = child?;
             let child_destination = destination.join(child.file_name());
-            copy_local_item_entry(&child.path(), &child_metadata(&child)?, &child_destination, cancel)?;
+            let path = child.path();
+            copy_local_item_entry(&path, &child_metadata(&child)?, &child_destination, cancel, failed)
+                .inspect_err(|_| { failed.get_or_insert(path); })?;
         }
         return Ok(());
     }
@@ -23171,12 +23244,12 @@ fn copy_local_item_entry(
     Err(io::Error::other("nieobsługiwany typ elementu"))
 }
 
-fn move_local_item_plain(source: &Path, destination: &Path) -> io::Result<()> {
+fn move_local_item_plain(source: &Path, destination: &Path, failed: &mut Option<PathBuf>) -> io::Result<()> {
     if !transfer_io::path_exists(destination)? && transfer_io::rename_new(source, destination).is_ok() {
         return Ok(());
     }
     let before = transfer_io::MoveSourceSnapshot::capture(None, source)?;
-    transfer_io::stage_elevated_replacement(destination, |staged| copy_local_item_plain(source, staged))?;
+    transfer_io::stage_elevated_replacement(destination, |staged| copy_local_item(source, staged, None, failed))?;
     remove_local_source_after_copy(source, &before, &AtomicBool::new(false))
 }
 
@@ -23188,13 +23261,18 @@ fn execute_elevated_local_operation(operation: ElevatedLocalOperation, deleted: 
         } => transfer_io::rename_new(&source, &destination),
         ElevatedLocalOperation::CreateDir { path } => fs::create_dir_all(path),
         ElevatedLocalOperation::DeleteTargets { targets } => {
+            let mut problems = Vec::new();
             for target in targets {
-                if transfer_io::path_exists(&target)? {
-                    delete_local_path(&target, &mut None, &mut deleted.changed)?;
+                if transfer_io::path_exists(&target)?
+                    && let Err(error) = delete_local_path(&target, &mut None, deleted)
+                {
+                    problems.push(failed_items::describe(&target, deleted.failed.as_deref(), &error));
+                    if transfer_io::cloud_move::is_busy(&error) { continue; }
+                    break;
                 }
                 deleted.removed.insert(target);
             }
-            Ok(())
+            if problems.is_empty() { Ok(()) } else { Err(io::Error::other(problems.join(" "))) }
         }
         ElevatedLocalOperation::CopyMove {
             sources,
@@ -23207,11 +23285,12 @@ fn execute_elevated_local_operation(operation: ElevatedLocalOperation, deleted: 
                     continue;
                 };
                 let destination = destination_dir.join(file_name);
+                let mut failed = None;
                 if move_mode {
-                    move_local_item_plain(&source, &destination)?;
+                    move_local_item_plain(&source, &destination, &mut failed)
                 } else {
-                    transfer_io::stage_elevated_replacement(&destination, |staged| copy_local_item_plain(&source, staged))?;
-                }
+                    transfer_io::stage_elevated_replacement(&destination, |staged| copy_local_item(&source, staged, None, &mut failed))
+                }.map_err(|error| io::Error::other(failed_items::describe(&source, failed.as_deref(), &error)))?;
             }
             Ok(())
         }
@@ -23488,7 +23567,7 @@ unsafe fn copy_remote_sudo_payload(
                 &child_temporary,
                 &child_destination,
                 progress,
-            )? {
+            ).inspect_err(|_| progress.note_failure(&entry.path))? {
                 OperationResult::Done | OperationResult::Skipped => {}
                 OperationResult::Canceled => return Ok(OperationResult::Canceled),
             }
@@ -23537,6 +23616,7 @@ unsafe fn copy_local_to_remote_with_sftp_fallback(
     match result {
         Err(error) if is_sftp_retry_error(&error) => {
             if let Some(fallback) = fallback {
+                progress.failed = None;
                 progress.update(
                     "Element wymaga sudo, ponawianie tylko dla tego elementu.",
                     Some(source),
@@ -23570,6 +23650,7 @@ unsafe fn copy_remote_to_local_with_sftp_fallback(
     match result {
         Err(error) if is_sftp_retry_error(&error) => {
             if let Some(fallback) = fallback {
+                progress.failed = None;
                 progress.update(
                     "Element wymaga sudo, ponawianie tylko dla tego elementu.",
                     Some(source),
@@ -23622,6 +23703,7 @@ unsafe fn move_remote_with_sftp_fallback(
     match result {
         Err(error) if is_sftp_retry_error(&error) => {
             if let Some(fallback) = fallback {
+                progress.failed = None;
                 progress.update(
                     "Element wymaga sudo, przenoszenie tylko tego elementu.",
                     Some(source),
@@ -23821,6 +23903,11 @@ unsafe fn copy_remote_to_remote_via_temp_with_fallbacks(
             progress,
         )
     });
+    // The user knows the item on the source server, not the working copy.
+    progress.failed = progress.failed.take().and_then(|failed| {
+        let inside = failed.strip_prefix(&temp_path).ok()?;
+        Some(inside.iter().fold(source.to_path_buf(), |path, name| remote_child_path(&path, &name.to_string_lossy())))
+    });
     let _ = remove_existing(&temp_path);
     upload_result.map_err(|error| io::Error::new(error.kind(), format!("cel SFTP: {error}")))
 }
@@ -23933,7 +24020,7 @@ unsafe fn copy_local_payload_to_remote(
                 &child_destination,
                 child_summary,
                 progress,
-            )? {
+            ).inspect_err(|_| progress.note_failure(&child_source))? {
                 OperationResult::Done | OperationResult::Skipped => {}
                 OperationResult::Canceled => return Ok(OperationResult::Canceled),
             }
@@ -24023,7 +24110,7 @@ unsafe fn copy_remote_local_payload(
                 &child_temporary,
                 &child_destination,
                 progress,
-            )? {
+            ).inspect_err(|_| progress.note_failure(&remote_child_path(source, &child_name)))? {
                 OperationResult::Done | OperationResult::Skipped => {}
                 OperationResult::Canceled => return Ok(OperationResult::Canceled),
             }
@@ -24121,7 +24208,7 @@ unsafe fn copy_remote_payload_to_remote(
                 &child_target,
                 &child_destination,
                 progress,
-            )? {
+            ).inspect_err(|_| progress.note_failure(&remote_child_path(source, &name)))? {
                 OperationResult::Done | OperationResult::Skipped => {}
                 OperationResult::Canceled => return Ok(OperationResult::Canceled),
             }
@@ -24209,19 +24296,20 @@ unsafe fn copy_remote_payload_to_remote(
 fn delete_local_path(
     path: &Path,
     progress: &mut Option<&mut ProgressReporter>,
-    changed: &mut bool,
+    deleted: &mut PermanentDeletion,
 ) -> io::Result<OperationResult> {
     if progress.as_ref().is_some_and(|reporter| reporter.is_canceled()) {
         return Ok(OperationResult::Canceled);
     }
-    delete_local_entry(path, &fs::symlink_metadata(path)?, progress, changed)
+    deleted.failed = None;
+    delete_local_entry(path, &fs::symlink_metadata(path)?, progress, deleted)
 }
 
 fn delete_local_entry(
     path: &Path,
     metadata: &fs::Metadata,
     progress: &mut Option<&mut ProgressReporter>,
-    changed: &mut bool,
+    deleted: &mut PermanentDeletion,
 ) -> io::Result<OperationResult> {
     use std::os::windows::fs::FileTypeExt;
 
@@ -24233,7 +24321,9 @@ fn delete_local_entry(
                 return Ok(OperationResult::Canceled);
             }
             let child = child?;
-            match delete_local_entry(&child.path(), &child_metadata(&child)?, progress, changed)? {
+            let path = child.path();
+            match delete_local_entry(&path, &child_metadata(&child)?, progress, deleted)
+                .inspect_err(|_| { deleted.failed.get_or_insert(path); })? {
                 OperationResult::Done | OperationResult::Skipped => {}
                 OperationResult::Canceled => return Ok(OperationResult::Canceled),
             }
@@ -24250,7 +24340,7 @@ fn delete_local_entry(
     } else {
         fs::remove_file(path)?;
     }
-    *changed = true;
+    deleted.changed = true;
     let counts = if directory {
         ItemCounts { files: 0, directories: 1, bytes: 0 }
     } else {
@@ -24614,16 +24704,17 @@ mod tests {
 
     #[test]
     fn unfinished_transfers_say_what_was_done() {
-        for (move_mode, canceled, done, skipped, total, expected) in [
-            (false, false, 5, 0, 5, None),
-            (false, true, 0, 0, 5, Some("Anulowano")),
-            (false, true, 4, 0, 10, Some("Anulowano. Skopiowano 4 z 10")),
-            (true, false, 3, 2, 5, Some("Przeniesiono 3 z 5. Pominięto 2 elementy")),
-            (false, false, 0, 1, 1, Some("Pominięto 1 element")),
-            (false, false, 0, 0, 3, None),
-            (false, false, 3, 0, 10, Some("Przerwano przez błąd. Skopiowano 3 z 10")),
+        for (move_mode, canceled, done, skipped, failed, total, expected) in [
+            (false, false, 5, 0, 0, 5, None),
+            (false, true, 0, 0, 0, 5, Some("Anulowano")),
+            (false, true, 4, 0, 0, 10, Some("Anulowano. Skopiowano 4 z 10")),
+            (true, false, 3, 2, 0, 5, Some("Przeniesiono 3 z 5. Pominięto 2 elementy")),
+            (false, false, 0, 1, 0, 1, Some("Pominięto 1 element")),
+            (false, false, 0, 0, 0, 3, None),
+            (false, false, 3, 0, 0, 10, Some("Przerwano przez błąd. Skopiowano 3 z 10")),
+            (false, false, 3, 0, 2, 5, Some("Skopiowano 3 z 5. Z powodu błędu pominięto 2 elementy")),
         ] {
-            assert_eq!(partial_transfer_summary(move_mode, canceled, done, skipped, total).as_deref(), expected);
+            assert_eq!(partial_transfer_summary(move_mode, canceled, done, skipped, failed, total).as_deref(), expected);
         }
     }
 
@@ -25027,11 +25118,14 @@ mod tests {
         let handle = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .open(&locked).unwrap();
         let mut deleted = PermanentDeletion::default();
-        let operation = ElevatedLocalOperation::DeleteTargets { targets: vec![first.clone(), locked.clone()] };
-        assert!(execute_elevated_local_operation(operation, &mut deleted).is_err());
-        assert_eq!(deleted.removed, HashSet::from([first.clone()]));
+        let last = root.join("Ostatni.txt");
+        fs::write(&last, b"ostatni").unwrap();
+        let operation = ElevatedLocalOperation::DeleteTargets { targets: vec![first.clone(), locked.clone(), last.clone()] };
+        let error = execute_elevated_local_operation(operation, &mut deleted).unwrap_err();
+        assert!(error.to_string().starts_with("W użyciu.txt. Plik jest używany."));
+        assert_eq!(deleted.removed, HashSet::from([first.clone(), last.clone()]));
         assert!(deleted.changed && !deleted.uncertain);
-        assert!(!first.exists());
+        assert!(!first.exists() && !last.exists());
         assert_eq!(fs::read(&locked).unwrap(), b"zachowaj");
         drop(handle);
         fs::remove_dir_all(&root).unwrap();
@@ -25055,9 +25149,9 @@ mod tests {
         let mut progress = ProgressReporter::new(
             sender, null_mut(), Arc::new(AtomicBool::new(false)), "test", ItemCounts::default(), replies,
         );
-        let mut changed = false;
-        assert!(delete_local_path(&folder, &mut Some(&mut progress), &mut changed).unwrap() == OperationResult::Done);
-        assert!(changed && !folder.exists());
+        let mut deleted = PermanentDeletion::default();
+        assert!(delete_local_path(&folder, &mut Some(&mut progress), &mut deleted).unwrap() == OperationResult::Done);
+        assert!(deleted.changed && !folder.exists());
         assert_eq!((progress.processed.files, progress.processed.directories, progress.processed.bytes), (3, 2, 3));
         assert_eq!(fs::read(outside.join("Zachowaj.txt")).unwrap(), b"zachowaj");
         fs::remove_dir_all(&root).unwrap();
@@ -25081,7 +25175,7 @@ mod tests {
         for path in [&outside, &inner, &link, &folder] {
             assert_ne!(unsafe { SetFileAttributesW(path_wide(path).as_ptr(), FILE_ATTRIBUTE_READONLY) }, 0);
         }
-        delete_local_path(&folder, &mut None, &mut false).unwrap();
+        delete_local_path(&folder, &mut None, &mut PermanentDeletion::default()).unwrap();
         assert!(!folder.exists());
         assert_eq!(fs::read(outside.join("Zachowaj.txt")).unwrap(), b"zachowaj");
         assert_ne!(fs::symlink_metadata(&outside).unwrap().file_attributes() & FILE_ATTRIBUTE_READONLY, 0);

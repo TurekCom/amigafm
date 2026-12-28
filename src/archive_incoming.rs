@@ -66,7 +66,7 @@ impl<'a> Plan<'a> {
             let member = self.inside.join(relative);
             let staged = directory.join(&member);
             fs::create_dir_all(staged.parent().unwrap())?;
-            copy_local_item(&self.source.join(relative), &staged, Some(cancel))?;
+            copy_local_item(&self.source.join(relative), &staged, Some(cancel), &mut None)?;
             top_folders.insert(PathBuf::from(member.iter().next().unwrap()));
         }
         let inputs: Vec<_> = top_folders.iter().map(PathBuf::as_path).collect();

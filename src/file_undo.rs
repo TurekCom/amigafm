@@ -639,7 +639,7 @@ pub(super) fn copy_with_metadata(
     source: &Path, staged: &Path, target: &Path, counts: ItemCounts, progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
     progress.update("Przenoszenie danych.", Some(source), Some(target));
-    match copy_local_item(source, staged, Some(&progress.cancel_flag)) {
+    match copy_local_item(source, staged, Some(&progress.cancel_flag), &mut progress.failed) {
         Err(error) if error.kind() == io::ErrorKind::Interrupted && progress.is_canceled() => Ok(OperationResult::Canceled),
         Err(error) => Err(error),
         Ok(()) => {
