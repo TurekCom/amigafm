@@ -696,6 +696,16 @@ fn read_journal(root: &Path) -> Option<Journal> {
     serde_json::from_slice(&fs::read(root.join(STATE)).ok()?).ok()
 }
 
+/// A shutdown between the two first-publication writes leaves only the staging file.
+/// A version downloaded for a comparison has the same name, but not the content from the journal.
+fn interrupted_download(root: &Path, journal: &Journal) -> bool {
+    journal.pending.is_none()
+        && !journal.conflict
+        && File::open(root.join(DOWNLOAD))
+            .and_then(|file| fingerprint(file, io::sink()))
+            .is_ok_and(|bytes| bytes.digest == journal.original.digest)
+}
+
 /// The newest working copy. When the user has deleted its file, a new folder takes its place.
 /// The flag tells whether the copy already exists.
 fn current_root(directory: &Path, key: &str, path: &Path) -> (PathBuf, bool) {
@@ -703,8 +713,9 @@ fn current_root(directory: &Path, key: &str, path: &Path) -> (PathBuf, bool) {
         return (directory.join(key), false);
     };
     let document = |root: &Path| root.join("Dokument").join(path.file_name().unwrap_or_default());
-    // The staging file can still complete an interrupted first download.
-    if document(&last).exists() || last.join(DOWNLOAD).exists() {
+    if document(&last).exists()
+        || read_journal(&last).is_some_and(|journal| interrupted_download(&last, &journal))
+    {
         return (last, true);
     }
     let mut number = copy_number(&last).map_or(0, |(_, number)| number);
@@ -830,20 +841,13 @@ impl Edit {
             }
         };
         if !document.is_file() {
-            // A shutdown between the two first-publication writes leaves only the
-            // staging file. Only recover it when its digest matches the journal.
-            let stage = root.join(DOWNLOAD);
-            let valid = journal.pending.is_none()
-                && File::open(&stage)
-                    .and_then(|file| fingerprint(file, io::sink()))
-                    .is_ok_and(|bytes| bytes.digest == journal.original.digest);
-            if !valid {
+            if !interrupted_download(&root, &journal) {
                 return Err(io::Error::other(format!(
                     "Brak kopii roboczej w folderze {}",
                     dir.display()
                 )));
             }
-            crate::transfer_io::rename_new(&stage, &document)?;
+            crate::transfer_io::rename_new(&root.join(DOWNLOAD), &document)?;
             clean_stamp = LocalPathState::regular_file(&document)?;
         }
         Ok(Self {
@@ -1751,6 +1755,43 @@ mod tests {
         // The document can still be opened from the server.
         assert_eq!(current_root(&base, key, path), (base.join(format!("{key}-2")), false));
         drop(newer);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_document_opens_again_after_its_conflict_copy_is_deleted() {
+        let (resource, server) = server(vec![
+            get(Some("\"1\""), b"original"),
+            get(Some("\"2\""), b"theirs"),
+            get(Some("\"2\""), b"theirs"),
+        ]);
+        let base = fixture_dir("deleted-conflict");
+        let root = document_root(&base, &resource);
+        let key = copy_number(&root).unwrap().0;
+        let path = Path::new("/Żółć 50%.txt");
+        let document = edit(&resource, &root).document.clone();
+        // An interrupted first download still counts as a working copy.
+        fs::rename(&document, root.join(DOWNLOAD)).unwrap();
+        assert_eq!(current_root(&base, key, path), (root.clone(), true));
+        drop(edit(&resource, &root));
+        fs::write(&document, b"mine").unwrap();
+        let (work, freshness) = reopen(&resource, &root);
+        assert!(matches!(freshness, Freshness::Conflict));
+        // The user keeps the local copy, which leaves the server version in the folder.
+        assert!(root.join(DOWNLOAD).exists());
+        fs::remove_file(&document).unwrap();
+        // The first session still holds its folder.
+        let next = base.join(format!("{key}-1"));
+        assert_eq!(current_root(&base, key, path), (next.clone(), false));
+        let again = edit(&resource, &next);
+        assert!(again.fresh);
+        assert_eq!(fs::read(&again.document).unwrap(), b"theirs");
+        drop((work, again));
+        // The same after a restart.
+        assert_eq!(current_root(&base, key, path), (next.clone(), true));
+        fs::remove_dir_all(&next).unwrap();
+        assert_eq!(current_root(&base, key, path), (next, false));
+        server.join().unwrap();
         fs::remove_dir_all(&base).unwrap();
     }
 
