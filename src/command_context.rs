@@ -17,6 +17,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RIGHT;
 #[cfg(test)]
 const RIGHT_ARROW: KeyChord = KeyChord::new(VK_RIGHT, Modifiers::NONE);
 pub(super) const WINDOWS_OPEN_WITH_IN_PROGRESS: &str = "Trwa systemowy wybór aplikacji";
+const SEARCH_RESULTS_ARE_NO_FOLDER: &str = "Wyniki wyszukiwania nie są folderem. Najpierw otwórz folder docelowy";
 const SETTINGS_FILE_COMMANDS: &[(u16, &str, &str)] = &[
     (IDM_EXPORT_SETTINGS, "Zapisz kopię ustawień…", "Zapisz aktualną konfigurację, w tym skróty i Ulubione, do wybranego pliku JSON"),
     (IDM_IMPORT_SETTINGS, "Wczytaj kopię ustawień…", "Wybierz zapisaną konfigurację. Amiga FM wczyta ją po ponownym uruchomieniu"),
@@ -383,6 +384,12 @@ impl AppState {
                 _ => {}
             }
         }
+        // The location behind the results is only the first searched folder.
+        if panel.is_search_active()
+            && matches!(action, PanelAction::ClipboardPaste | PanelAction::NewFolder | PanelAction::NewTextFile)
+        {
+            return Some(SEARCH_RESULTS_ARE_NO_FOLDER);
+        }
         if matches!(
             action,
             PanelAction::Copy
@@ -673,6 +680,15 @@ impl AppState {
         action: PanelAction,
     ) -> Option<Cow<'static, str>> {
         let reason = self.action_unavailable(panel_index, action)?;
+        if reason == SEARCH_RESULTS_ARE_NO_FOLDER {
+            let show = PanelAction::ShowResultFolder;
+            let keys = self.command_keys(panel_index, show);
+            return Some(if keys.is_empty() || self.action_unavailable(panel_index, show).is_some() {
+                Cow::Borrowed(reason)
+            } else {
+                Cow::Owned(format!("{reason}. {keys} przechodzi do folderu wskazanego wyniku"))
+            });
+        }
         let file_apps = PanelAction::FileApplications;
         if reason != WINDOWS_OPEN_WITH_IN_PROGRESS
             || self.action_unavailable(panel_index, file_apps).is_some()
@@ -718,7 +734,7 @@ impl AppState {
             IDM_SAVED_SEARCHES => true,
             IDM_SAVE_SEARCH => panel.is_search_active(),
             IDM_SEARCH_DETAILS => panel.is_search_active() && !panel.loading,
-            IDM_ADD_CURRENT_FOLDER => self.can_favorite_current_folder(panel_index),
+            IDM_ADD_CURRENT_FOLDER => !panel.is_search_active() && self.can_favorite_current_folder(panel_index),
             IDM_ADMIN_APP => !admin_launch::elevated(),
             IDM_ADMIN_PROGRAM => self.admin_program(panel_index).is_some(),
             IDM_TERMINAL => self.terminal_command(panel_index).is_some(),
@@ -2261,6 +2277,36 @@ mod tests {
             assert_eq!(description.contains("otwiera plik w edytorze"), enabled);
             assert_eq!(app.palette_description(0, target), Some(description));
         }
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
+    fn search_results_do_not_take_new_items_into_the_searched_folder() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        let root = PathBuf::from(r"C:\Próba");
+        app.panels[0].location = PanelLocation::Filesystem(root.clone());
+        let mut entry = PanelEntry::loading();
+        entry.path = Some(root.join(r"Znalezione\Dokument.md"));
+        entry.kind = EntryKind::File;
+        app.panels[0].entries = vec![entry];
+        let actions = [PanelAction::NewFolder, PanelAction::NewTextFile, PanelAction::ClipboardPaste];
+        for action in actions {
+            assert_ne!(app.action_unavailable(0, action), Some(SEARCH_RESULTS_ARE_NO_FOLDER));
+        }
+        assert!(app.menu_command_available(0, IDM_ADD_CURRENT_FOLDER));
+        app.panels[0].begin_search(wide_search::SearchDefinition {
+            pattern: "Dokument".into(), roots: vec![root], recursive: true,
+        }, search_pattern::Pattern::filename("Dokument").unwrap());
+        for action in actions {
+            assert_eq!(app.action_unavailable(0, action), Some(SEARCH_RESULTS_ARE_NO_FOLDER));
+            assert!(app.unavailable_action_message(0, action).unwrap().contains(". Ctrl+Enter przechodzi"));
+        }
+        assert!(!app.menu_command_available(0, IDM_ADD_CURRENT_FOLDER));
+        app.panels[0].entries.clear();
+        assert_eq!(app.unavailable_action_message(0, actions[0]).unwrap(), SEARCH_RESULTS_ARE_NO_FOLDER);
         unsafe {
             DeleteObject(app.font as _);
             DeleteObject(app.background_brush as _);
