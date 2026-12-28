@@ -5986,8 +5986,9 @@ impl AppState {
                     self.go_up(panel_index);
                     return;
                 }
+                let drive = self.panels[panel_index].current_dir_owned();
                 self.panels[panel_index].location = PanelLocation::Drives;
-                if let Err(error) = self.refresh_and_keep(panel_index, None) {
+                if let Err(error) = self.refresh_and_keep(panel_index, drive.as_deref()) {
                     self.report_error(error);
                 }
             }
@@ -6046,6 +6047,7 @@ impl AppState {
                         PanelLocation::Media(_) => None,
                         PanelLocation::Filesystem(current) => Some(current.clone()),
                         PanelLocation::Remote(current) => Some(current.path.clone()),
+                        PanelLocation::Archive(current) if current.inside_path.as_os_str().is_empty() => Some(current.archive_path.clone()),
                         PanelLocation::Archive(current) => Some(current.inside_path.clone()),
                         PanelLocation::Partition(_) | PanelLocation::PartitionList(_) | PanelLocation::Drives
                         | PanelLocation::NetworkResources
@@ -6118,6 +6120,10 @@ impl AppState {
                 _ => self.open_local_file_or_link(panel_index, entry),
             },
             EntryKind::NetworkPlaceholder => {
+                if let PanelLocation::Remote(remote) = self.panels[panel_index].location.clone() {
+                    self.show_connections(panel_index, &remote);
+                    return;
+                }
                 self.panels[panel_index].search_state = None;
                 self.panels[panel_index].location = PanelLocation::NetworkResources;
                 if let Err(error) = self.refresh_and_keep(panel_index, None) {
@@ -6329,6 +6335,7 @@ impl AppState {
             }
             PanelLocation::Remote(remote) => {
                 if let Some(parent) = remote_parent_path(&remote.path) {
+                    let child = remote.path.clone();
                     let next_remote = if remote.sftp_privilege_mode != SftpPrivilegeMode::Normal {
                         remote.downgraded_sftp_location(parent.clone())
                     } else {
@@ -6340,14 +6347,11 @@ impl AppState {
                         }
                     };
                     self.panels[panel_index].location = PanelLocation::Remote(next_remote);
-                    if let Err(error) = self.refresh_and_keep(panel_index, Some(parent.as_path())) {
+                    if let Err(error) = self.refresh_and_keep(panel_index, Some(child.as_path())) {
                         self.report_error(error);
                     }
                 } else {
-                    self.panels[panel_index].location = PanelLocation::NetworkResources;
-                    if let Err(error) = self.refresh_and_keep(panel_index, None) {
-                        self.report_error(error);
-                    }
+                    self.show_connections(panel_index, &remote);
                 }
             }
             PanelLocation::Archive(archive) => {
@@ -6395,7 +6399,7 @@ impl AppState {
                     }
                 } else {
                     self.panels[panel_index].location = PanelLocation::Drives;
-                    if let Err(error) = self.refresh_and_keep(panel_index, None) {
+                    if let Err(error) = self.refresh_and_keep(panel_index, Some(path.as_path())) {
                         self.report_error(error);
                     }
                 }

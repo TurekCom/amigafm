@@ -355,8 +355,17 @@ impl AppState {
             return;
         }
         if let Some(Position::Named(kind, name)) = visit.selection {
+            // The path under the cursor belongs to the list being left.
+            self.panels[panel_index].pending_select = None;
             self.panels[panel_index].pending_key = Some((kind, name));
         }
+    }
+
+    pub(super) unsafe fn show_connections(&mut self, panel_index: usize, left: &RemoteLocation) {
+        let name = left.original_resource.effective_display_name();
+        self.request_visit(panel_index, Visit::to_location(
+            PanelLocation::NetworkResources, Some(Position::Named(EntryKind::NetworkResource, name)),
+        ));
     }
 
     pub(super) unsafe fn open_named_location(
@@ -510,6 +519,61 @@ mod tests {
         assert_eq!(location, PanelLocation::Archive(ArchiveLocation {
             archive_path: to.join("Kopie.zip"), inside_path,
         }));
+    }
+
+    #[test]
+    fn leaving_a_folder_puts_the_cursor_on_it_and_keeps_the_last_result() {
+        let connection = |name: &str| NetworkResource {
+            protocol: NetworkProtocol::Sftp, host: format!("{name}.invalid"), display_name: name.into(), ..Default::default()
+        };
+        let mut settings = AppSettings::default();
+        settings.network_resources = ["Alfa", "Beta", "Gamma"].map(connection).into();
+        let mut app = AppState::with_settings(settings).unwrap();
+        unsafe {
+            let parent = CreateWindowExW(0, wide("STATIC").as_ptr(), null(), 0, 0, 0, 800, 600,
+                null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            assert!(!parent.is_null());
+            app.hwnd = parent;
+            app.create_controls().unwrap();
+            let load = |app: &mut AppState| {
+                let start = Instant::now();
+                while app.panels[0].loading {
+                    assert!(start.elapsed() < Duration::from_secs(20));
+                    app.process_panel_load_messages();
+                    thread::sleep(Duration::from_millis(1));
+                }
+            };
+
+            // The connection chosen before must not win over the one being left.
+            let mut earlier = PanelEntry::loading();
+            earlier.path = Some(PathBuf::from("/etc"));
+            app.panels[0].entries = vec![earlier];
+            app.panels[0].selected = 0;
+            app.panels[0].location = PanelLocation::Remote(RemoteLocation {
+                resource: connection("Beta"), original_resource: connection("Beta"),
+                path: PathBuf::from("/"), sftp_privilege_mode: SftpPrivilegeMode::Normal,
+            });
+            app.go_up(0);
+            load(&mut app);
+            assert_eq!(app.panels[0].selected_entry().unwrap().name, "Beta");
+
+            let drive = PathBuf::from(format!("{}\\", std::env::var("SystemDrive").unwrap()));
+            app.panels[0].location = PanelLocation::Filesystem(drive.clone());
+            app.go_up(0);
+            app.notify_result("Usunięto trwale. 2 elementy");
+            app.keep_result_speech("Zapisano");
+            assert_eq!(app.result_speech.as_ref().unwrap().0, "Usunięto trwale. 2 elementy. Zapisano");
+            load(&mut app);
+            assert_eq!(app.panels[0].location, PanelLocation::Drives);
+            assert_eq!(app.panels[0].selected_entry().unwrap().path.as_ref(), Some(&drive));
+            assert!(app.result_speech.is_none());
+
+            app.result_speech = Instant::now().checked_sub(RESULT_SPEECH_LIMIT).map(|at| ("Dawno".into(), at));
+            assert_eq!(app.take_result_speech(), None);
+            DestroyWindow(parent);
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
     }
 
     #[test]
