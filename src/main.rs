@@ -2199,6 +2199,8 @@ struct PanelModel {
     load_generation: u64,
     load_cancel: Arc<panel_watch::LoadToken>,
     pending_select: Option<PathBuf>,
+    // The kept results being checked again after going back to them.
+    returned_results: Option<Arc<panel_navigation::SearchResults>>,
     pending_key: Option<(EntryKind, String)>,
     pending_location_name: Option<String>,
     search_state: Option<SearchState>,
@@ -2240,6 +2242,7 @@ impl PanelModel {
             load_generation: 0,
             load_cancel: Arc::new(panel_watch::LoadToken::new(PanelSort::default())),
             pending_select: None,
+            returned_results: None,
             pending_key: None,
             pending_location_name: None,
             search_state: None,
@@ -5109,6 +5112,7 @@ impl AppState {
         panel.history.retarget(&location);
         let recheck = panel.search_state.as_mut().is_some_and(|s| std::mem::take(&mut s.recheck));
         let search = panel.search_state.as_ref().map(|s| (s.definition.clone(), s.query.clone()));
+        panel.returned_results = None;
         panel.pending_select =
             preferred_path.or_else(|| panel.selected_entry().and_then(|e| e.path.clone()));
         panel.pending_key = panel
@@ -5397,7 +5401,8 @@ impl AppState {
                 if named_location {
                     panel.select_named_location_landing();
                 } else if let Some(path) = panel.pending_select.take() {
-                    panel.select_path(&path);
+                    let nearest = panel.returned_results.as_ref().and_then(|results| results.landing(&path, &panel.entries));
+                    panel.select_path(&nearest.unwrap_or(path));
                 } else if let Some((kind, name)) = panel.pending_key.take() {
                     if let Some(i) = panel
                         .entries
@@ -5410,6 +5415,7 @@ impl AppState {
                 if !named_location {
                     panel.selected = panel.selected.min(panel.entries.len().saturating_sub(1));
                 }
+                panel.returned_results = None;
                 panel.name_jump.reset();
             }
             if named_location && !message.last_chunk {
