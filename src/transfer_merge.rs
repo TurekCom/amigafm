@@ -2,6 +2,7 @@
 //! Every entry is transferred on its own, so entries that exist only in the target stay.
 //! Links are ordinary entries here and are never entered.
 use super::*;
+use transfer_io::LocalPathState;
 
 pub(super) type SharedAnswers = Arc<Mutex<ConflictAnswers>>;
 
@@ -10,7 +11,14 @@ pub(super) type SharedAnswers = Arc<Mutex<ConflictAnswers>>;
 pub(super) struct ConflictAnswers {
     // Answers "for all": one for ordinary conflicts and one for joining folders.
     policies: [Option<ConflictPolicy>; 2],
-    pub(super) last: Option<(PathBuf, ConflictChoice)>,
+    pub(super) last: Option<Answer>,
+}
+
+pub(super) struct Answer {
+    pub(super) destination: PathBuf,
+    /// The item that was described to the user.
+    pub(super) version: Option<LocalPathState>,
+    pub(super) policy: ConflictPolicy,
 }
 
 impl ConflictAnswers {
@@ -24,18 +32,17 @@ impl ConflictAnswers {
     }
 
     pub(super) fn already_given(&self, destination: &Path, backup: ConflictBackup) -> Option<ConflictChoice> {
-        let given = self.last.as_ref().filter(|(path, _)| path == destination).map(|(_, choice)| *choice);
-        given.filter(|choice| match choice {
-            ConflictChoice::KeepBoth => true,
-            ConflictChoice::Merge => backup == ConflictBackup::Merge,
-            ConflictChoice::Replace => !matches!(backup, ConflictBackup::Merge | ConflictBackup::Folder),
-            ConflictChoice::Skip | ConflictChoice::Cancel => false,
-        }).or_else(|| self.for_all(true, backup))
+        // A version kept in the Recycle Bin or changed since then needs a new answer.
+        self.last.as_ref()
+            .filter(|answer| answer.destination == destination && answer.policy.choice != ConflictChoice::Skip
+                && answer.version == LocalPathState::read(destination).ok())
+            .and_then(|answer| answer.policy.for_conflict(true, backup))
+            .or_else(|| self.for_all(true, backup))
     }
 }
 
 /// Progress inside joined folders. It survives a retry with sudo or administrator rights.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct MergeState {
     pub(super) approved: HashSet<PathBuf>,
     /// Entries of joined folders: true when transferred, false when skipped.
@@ -46,6 +53,8 @@ pub(super) struct MergeState {
     pub(super) units: usize,
     pub(super) emptied: Vec<(PathBuf, PathBuf)>,
     pub(super) problems: HashMap<PathBuf, String>,
+    /// Sources by the target name they were saved under, without the case of letters.
+    saved: HashMap<String, PathBuf>,
 }
 
 impl MergeState {
@@ -56,12 +65,39 @@ impl MergeState {
         self.problems.values().cloned().collect()
     }
 
-    pub(super) fn note(&self, move_mode: bool) -> Option<String> {
+    /// Tells what was left out and what was already done in the folders that were not finished.
+    pub(super) fn note(&self, move_mode: bool, committed: &HashSet<PathBuf>) -> Option<String> {
+        let unfinished: Vec<_> = self.approved.iter().filter(|folder| !committed.contains(*folder)).collect();
+        let done = self.settled.iter()
+            .filter(|(path, done)| **done && unfinished.iter().any(|folder| path.starts_with(folder))).count();
+        let mut parts = Vec::new();
+        if done > 0 {
+            parts.push(format!("W łączonych folderach {}: {}", if move_mode { "przeniesiono" } else { "skopiowano" },
+                pluralized_elements(done)));
+        }
         let skipped = self.skipped;
-        (skipped.files > 0 || skipped.directories > 0).then(|| format!(
-            "W łączonych folderach pominięto: {}{}", counts_description(skipped),
-            if move_mode { ". Pominięte pozycje pozostały w źródle" } else { "" },
-        ))
+        if skipped.files > 0 || skipped.directories > 0 {
+            parts.push(format!("W łączonych folderach pominięto: {}{}", counts_description(skipped),
+                if move_mode { ". Pominięte pozycje pozostały w źródle" } else { "" }));
+        }
+        if done > 0 && unfinished.iter().any(|folder| !self.partial.contains(*folder)) {
+            parts.push(if move_mode { "Reszta pozostała w źródle" } else { "Reszty nie skopiowano" }.to_owned());
+        }
+        (!parts.is_empty()).then(|| parts.join(". "))
+    }
+
+    fn saved_name(destination: &Path) -> String {
+        destination.to_string_lossy().to_lowercase()
+    }
+
+    /// Names that differ only in case are one name on most disks. True when another source
+    /// of this operation has already taken it.
+    fn is_saved_by_another(&self, source: &Path, destination: &Path) -> bool {
+        self.saved.get(&Self::saved_name(destination)).is_some_and(|saved| saved != source)
+    }
+
+    fn remember_saved(&mut self, source: &Path, destination: &Path) {
+        self.saved.entry(Self::saved_name(destination)).or_insert_with(|| source.to_path_buf());
     }
 }
 
@@ -79,7 +115,26 @@ struct Child {
     name: std::ffi::OsString,
     path: PathBuf,
     is_folder: bool,
-    counts: ItemCounts,
+    /// None for a folder, which may be joined entry by entry and never counted as a whole.
+    counts: Option<ItemCounts>,
+}
+
+/// Moves of files with an unchanged name follow from the move of their folder.
+pub(super) fn keep_outermost_moves(moves: &mut Vec<(PathBuf, PathBuf)>) {
+    let targets: HashMap<_, _> = moves.iter().cloned().collect();
+    moves.retain(|(from, to)| {
+        let implied = || Some(targets.get(from.parent()?)?.join(from.file_name()?));
+        implied().is_none_or(|implied| implied != *to)
+    });
+}
+
+/// The same folder can be reached under two addresses, for example through a share.
+pub(super) fn check_different_folders(source: &Path, destination: &Path) -> io::Result<()> {
+    let identity = |path: &Path| LocalPathState::read(path).ok().and_then(|state| state.file_identity());
+    if identity(source).is_some_and(|source| identity(destination) == Some(source)) {
+        return Err(io::Error::other("Folder źródłowy i docelowy to ten sam folder pod innym adresem"));
+    }
+    Ok(())
 }
 
 pub(super) fn is_folder(path: &Path) -> io::Result<bool> {
@@ -118,10 +173,17 @@ impl Place<'_> {
     fn has_folder(self, path: &Path, connections: &mut remote_connections::RemoteConnections) -> io::Result<bool> {
         let Self::Remote(remote, fallback) = self else { return is_folder(path); };
         Self::on_server(remote, fallback, connections, |client| {
-            if !client.exists(path)? {
+            // An FTP folder left out of the listing could be a link, so it is not joined.
+            let entry = if matches!(client, RemoteClient::Ftp(_)) {
+                match client.stat(path) {
+                    Err(error) if is_not_found_error(&error) => return Ok(false),
+                    entry => entry?,
+                }
+            } else if client.exists(path)? {
+                client.stat_for_tree(path)?
+            } else {
                 return Ok(false);
-            }
-            let entry = client.stat_for_tree(path)?;
+            };
             Ok(entry.is_dir() && !entry.is_symlink())
         }, |remote| match stat_sftp_path_via_sudo(remote, path) {
             Ok((kind, _)) => Ok(kind == SudoItemKind::Directory),
@@ -135,28 +197,80 @@ impl Place<'_> {
         let Self::Remote(remote, fallback) = self else {
             return fs::read_dir(path)?.map(|entry| {
                 let path = entry?.path();
+                let is_folder = is_folder(&path)?;
                 Ok(Child {
                     name: path.file_name().unwrap_or_default().to_owned(),
-                    is_folder: is_folder(&path)?,
-                    counts: summarize_path_with_cancel(&path, &cancel)?,
+                    is_folder,
+                    counts: if is_folder { None } else { Some(summarize_path_with_cancel(&path, &cancel)?) },
                     path,
                 })
             }).collect();
         };
+        let mut listing = None;
         let child = |name: String, is_folder, counts| Child {
             path: remote_child_path(path, &name), name: name.into(), is_folder, counts,
         };
-        Self::on_server(remote, fallback, &mut progress.connections, |client| {
-            entries(client, path)?.into_iter().map(|entry| {
-                let counts = summarize_remote_entry(client, &entry, &cancel)?;
-                Ok(child(entry.name(), entry.is_dir() && !entry.is_symlink(), counts))
+        let children = Self::on_server(remote, fallback, &mut progress.connections, |client| {
+            let entries = entries(client, path)?;
+            listing = Some(remote_connections::Listing::new(path, &entries));
+            entries.into_iter().map(|entry| {
+                let is_folder = entry.is_dir() && !entry.is_symlink();
+                let counts = if is_folder { None } else { Some(summarize_remote_entry(client, &entry, &cancel)?) };
+                Ok(child(entry.name(), is_folder, counts))
             }).collect()
         }, |remote| {
-            list_sftp_children_via_sudo(remote, path)?.into_iter().map(|entry| {
-                let counts = summarize_sudo_path_with_cancel(remote, &entry.path, &cancel)?;
-                Ok(child(entry.name, entry.kind == SudoItemKind::Directory, counts))
-            }).collect()
-        })
+            Ok(list_sftp_children_via_sudo(remote, path)?.into_iter().map(|entry| {
+                let is_folder = entry.kind == SudoItemKind::Directory;
+                let counts = (!is_folder).then_some(ItemCounts { files: 1, directories: 0, bytes: entry.size });
+                child(entry.name, is_folder, counts)
+            }).collect())
+        })?;
+        progress.connections.listings.source = listing;
+        Ok(children)
+    }
+
+    /// Whether the folder has exactly this name. Case matters, so README does not answer for readme.
+    fn has_exact_name(self, path: &Path, connections: &mut remote_connections::RemoteConnections) -> io::Result<bool> {
+        if let Some(entry) = connections.listings.target_entry(path) {
+            return Ok(entry.is_some());
+        }
+        // Sudo means a system with case-sensitive names.
+        let Self::Remote(remote, fallback) = self else { return Ok(false); };
+        let entries = Self::on_server(remote, fallback, connections, |client| {
+            remote_parent_path(path).map(|parent| entries(client, &parent)).transpose()
+        }, |_| Ok(None))?;
+        Ok(entries.is_none_or(|entries| entries.iter().any(|entry| entry.path().file_name() == path.file_name())))
+    }
+
+    fn count(self, child: &Child, progress: &mut ProgressReporter) -> io::Result<ItemCounts> {
+        if let Some(counts) = child.counts {
+            return Ok(counts);
+        }
+        let cancel = progress.cancel_flag.clone();
+        let Self::Remote(remote, fallback) = self else { return summarize_path_with_cancel(&child.path, &cancel); };
+        let listed = progress.connections.listings.source_entry(&child.path).cloned();
+        Self::on_server(remote, fallback, &mut progress.connections, |client| {
+            let entry = match listed {
+                Some(entry) => entry,
+                None => client.stat_for_tree(&child.path)?,
+            };
+            summarize_remote_entry(client, &entry, &cancel)
+        }, |remote| summarize_sudo_path_with_cancel(remote, &child.path, &cancel))
+    }
+
+    /// Lists the folders in a server target once. None for a local target, which is quick to ask.
+    fn folders(self, path: &Path, progress: &mut ProgressReporter) -> io::Result<Option<HashSet<std::ffi::OsString>>> {
+        let Self::Remote(remote, fallback) = self else { return Ok(None); };
+        let mut listing = None;
+        let folders = Self::on_server(remote, fallback, &mut progress.connections, |client| {
+            let saved = listing.insert(remote_connections::Listing::new(path, &entries(client, path)?));
+            Ok(saved.entries().filter(|entry| entry.is_dir() && !entry.is_symlink()).map(|entry| entry.name().into()).collect())
+        }, |remote| {
+            Ok(list_sftp_children_via_sudo(remote, path)?.into_iter()
+                .filter(|entry| entry.kind == SudoItemKind::Directory).map(|entry| entry.name.into()).collect())
+        })?;
+        progress.connections.listings.target = listing;
+        Ok(Some(folders))
     }
 
     fn child_path(self, folder: &Path, name: &OsStr, from_server: bool) -> io::Result<PathBuf> {
@@ -167,8 +281,8 @@ impl Place<'_> {
         }
     }
 
-    /// Returns false when something appeared in the folder. WebDAV removes whole trees,
-    /// so the folder has to be listed first.
+    /// Returns false when the folder still holds something. An FTP server can refuse it
+    /// because of files that it does not list.
     fn remove_empty(self, path: &Path, connections: &mut remote_connections::RemoteConnections) -> io::Result<bool> {
         let Self::Remote(remote, fallback) = self else {
             return match remove_empty_local_dir(path, &fs::symlink_metadata(path)?) {
@@ -181,7 +295,14 @@ impl Place<'_> {
             if !entries(client, path)?.is_empty() {
                 return Ok(false);
             }
-            client.remove_dir(path).map(|()| true)
+            match client {
+                RemoteClient::WebDav(..) => transfer_io::remove_empty_webdav_folder(client, path),
+                RemoteClient::Ftp(_) => match client.remove_dir(path) {
+                    Err(error) if client.stat(path).is_ok() && !is_sftp_retry_error(&error) => Ok(false),
+                    result => result.map(|()| true),
+                },
+                _ => client.remove_dir(path).map(|()| true),
+            }
         }, |remote| {
             if !list_sftp_children_via_sudo(remote, path)?.is_empty() {
                 return Ok(false);
@@ -231,12 +352,36 @@ impl Job<'_> {
         {
             return Err(io::Error::other("Nie można kopiować ani przenosić pozycji na nią samą lub do jej wnętrza"));
         }
+        let result = self.start(source, destination, counts, progress, item);
+        // Counting and copying report a cancellation as an error.
+        if result.is_err() && progress.is_canceled() && progress.partial_move_destination.is_none()
+            && result.as_ref().is_err_and(is_canceled_io_error)
+        {
+            return Ok(Outcome::Joined(Joined::Canceled));
+        }
+        result
+    }
+
+    fn start(
+        &self,
+        source: &Path,
+        destination: &Path,
+        counts: ItemCounts,
+        progress: &mut ProgressReporter,
+        item: &mut TransferItem,
+    ) -> io::Result<Outcome> {
         // Only a folder counts directories. Links are counted as files.
         let approved = locked(self.state).approved.contains(source);
-        if counts.directories == 0 || !approved && !self.destination.has_folder(destination, &mut progress.connections)? {
-            return item(source, destination, counts, progress).map(Outcome::Single);
+        let repeated = !approved && self.is_repeated(source, destination, progress)?;
+        if counts.directories == 0 || repeated
+            || !approved && !self.destination.has_folder(destination, &mut progress.connections)?
+        {
+            return self.single(source, destination, counts, progress, item).map(Outcome::Single);
         }
         let local = matches!((self.source, self.destination), (Place::Local, Place::Local));
+        if local {
+            check_different_folders(source, destination)?;
+        }
         if !approved {
             let can_keep_both = matches!(self.destination, Place::Local);
             progress.local_transfer_source = local.then(|| source.to_path_buf());
@@ -244,7 +389,7 @@ impl Job<'_> {
                 ConflictChoice::Merge => { locked(self.state).approved.insert(source.to_path_buf()); }
                 ConflictChoice::KeepBoth if can_keep_both => {
                     progress.preset_conflict = Some((destination.to_path_buf(), ConflictChoice::KeepBoth));
-                    let result = item(source, destination, counts, progress);
+                    let result = self.single(source, destination, counts, progress, item);
                     progress.preset_conflict = None;
                     return result.map(Outcome::Single);
                 }
@@ -260,7 +405,51 @@ impl Job<'_> {
         result.map(Outcome::Joined)
     }
 
+    /// True when another source of this operation has just been saved under the same name,
+    /// for example README and readme. Neither copy may replace the other.
+    fn is_repeated(&self, source: &Path, destination: &Path, progress: &mut ProgressReporter) -> io::Result<bool> {
+        let saved = locked(self.state).is_saved_by_another(source, destination);
+        Ok(saved && !self.destination.has_exact_name(destination, &mut progress.connections)?)
+    }
+
+    fn single(
+        &self,
+        source: &Path,
+        destination: &Path,
+        counts: ItemCounts,
+        progress: &mut ProgressReporter,
+        item: &mut TransferItem,
+    ) -> io::Result<OperationResult> {
+        if self.is_repeated(source, destination, progress)? {
+            let choice = if matches!(self.destination, Place::Local) { ConflictChoice::KeepBoth } else { ConflictChoice::Skip };
+            progress.preset_conflict = Some((destination.to_path_buf(), choice));
+        }
+        let result = item(source, destination, counts, progress);
+        progress.preset_conflict = None;
+        if matches!(result, Ok(OperationResult::Done)) {
+            locked(self.state).remember_saved(source, destination);
+            progress.connections.listings.forget_target(destination);
+        }
+        result
+    }
+
     fn join(
+        &self,
+        source: &Path,
+        destination: &Path,
+        progress: &mut ProgressReporter,
+        item: &mut TransferItem,
+    ) -> io::Result<Joined> {
+        let outer = std::mem::take(&mut progress.connections.listings);
+        let result = self.join_entries(source, destination, progress, item);
+        progress.connections.listings = outer;
+        if result.is_ok() {
+            locked(self.state).remember_saved(source, destination);
+        }
+        result
+    }
+
+    fn join_entries(
         &self,
         source: &Path,
         destination: &Path,
@@ -270,26 +459,34 @@ impl Job<'_> {
         let from_server = matches!(self.source, Place::Remote(..));
         let mut joined = Joined::Complete;
         progress.update("Łączenie folderów.", Some(source), Some(destination));
-        for child in self.source.children(source, progress).inspect_err(|_| progress.note_failure(source))? {
+        let children = self.source.children(source, progress).inspect_err(|_| progress.note_failure(source))?;
+        let folders = self.destination.folders(destination, progress).inspect_err(|_| progress.note_failure(destination))?;
+        for child in children {
             if progress.is_canceled() {
                 return Ok(Joined::Canceled);
             }
             let earlier = locked(self.state).settled.get(&child.path).copied();
             if let Some(done) = earlier {
+                let counts = self.source.count(&child, progress).unwrap_or_default();
                 if !done {
-                    progress.publication.skipped.add(child.counts);
+                    progress.publication.skipped.add(counts);
                     joined = worse(joined, Joined::Skipped);
                 }
-                progress.add_counts(child.counts, "Wznawiam pracę na pozostałych pozycjach.", None, None);
+                progress.add_counts(counts, "Wznawiam pracę na pozostałych pozycjach.", None, None);
                 continue;
             }
             progress.failed = None;
             let result = (|| {
                 let target = self.destination.child_path(destination, &child.name, from_server)?;
-                if child.is_folder && self.destination.has_folder(&target, &mut progress.connections)? {
+                let exists = |folders: &Option<HashSet<_>>| match folders {
+                    Some(folders) => Ok(folders.contains(&child.name)),
+                    None => is_folder(&target),
+                };
+                if child.is_folder && exists(&folders)? && !self.is_repeated(&child.path, &target, progress)? {
                     return self.join(&child.path, &target, progress, item);
                 }
-                Ok(match item(&child.path, &target, child.counts, progress)? {
+                let counts = self.source.count(&child, progress)?;
+                Ok(match self.single(&child.path, &target, counts, progress, item)? {
                     OperationResult::Done => {
                         let mut state = locked(self.state);
                         state.settled.insert(child.path.clone(), true);
@@ -297,11 +494,11 @@ impl Job<'_> {
                         Joined::Complete
                     }
                     OperationResult::Skipped => {
-                        progress.publication.skipped.add(child.counts);
-                        progress.add_counts(child.counts, "Element pominięto.", Some(&child.path), Some(&target));
+                        progress.publication.skipped.add(counts);
+                        progress.add_counts(counts, "Element pominięto.", Some(&child.path), Some(&target));
                         let mut state = locked(self.state);
                         state.settled.insert(child.path.clone(), false);
-                        state.skipped.add(child.counts);
+                        state.skipped.add(counts);
                         Joined::Skipped
                     }
                     OperationResult::Canceled => Joined::Canceled,
@@ -326,7 +523,7 @@ impl Job<'_> {
             if self.source.remove_empty(source, &mut progress.connections).inspect_err(|_| progress.note_failure(source))? {
                 locked(self.state).emptied.push((source.to_path_buf(), destination.to_path_buf()));
             } else {
-                let problem = format!("{}. W folderze źródłowym pojawiły się nowe pozycje.", display_name(source));
+                let problem = format!("{}. Folder źródłowy pozostał, bo zawiera nowe albo ukryte pozycje.", display_name(source));
                 progress.problems.push(problem.clone());
                 locked(self.state).problems.insert(source.to_path_buf(), problem);
                 joined = Joined::Failed;
@@ -397,7 +594,7 @@ pub(super) mod tests {
             Job { source: Place::Local, destination: Place::Local, move_mode, state: &self.state }
                 .run(&self.from, &self.to, counts, progress, &mut |source, destination, counts, progress| {
                     if move_mode {
-                        return unsafe { move_item(source, destination, counts, progress, None) };
+                        return unsafe { move_item(source, destination, counts, progress, Some(&mut None)) };
                     }
                     let (result, step) = unsafe { copy_item(source, destination, destination.parent().unwrap(), counts, progress) }?;
                     *undo += usize::from(step.is_some());
@@ -466,8 +663,9 @@ pub(super) mod tests {
         assert_eq!(folders.text("nowy"), "new");
         assert_eq!(folders.text("zajęty"), "old");
         assert!(folders.from.join("zajęty").exists() && !folders.from.join("nowy").exists());
-        assert_eq!(folders.state.lock().unwrap().note(true).unwrap(),
-            "W łączonych folderach pominięto: 1 plik. Pominięte pozycje pozostały w źródle");
+        folders.state.lock().unwrap().partial.insert(folders.from.clone());
+        assert_eq!(folders.state.lock().unwrap().note(true, &HashSet::new()).unwrap(),
+            "W łączonych folderach przeniesiono: 1 element. W łączonych folderach pominięto: 1 plik. Pominięte pozycje pozostały w źródle");
 
         // A retry does not ask about the settled file again.
         assert_eq!(joined(folders.run(true, &mut reporter(&[]).0)), Joined::Skipped);
@@ -488,13 +686,94 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_canceled_join_tells_what_was_already_moved() {
+        let mut folders = Folders::new("merge-cancel");
+        for name in ["a", "b", "c"] {
+            folders.write(&folders.from, name, "new");
+        }
+        folders.write(&folders.to, "b", "old");
+        let (mut progress, _events) = reporter(&[ConflictChoice::Merge, ConflictChoice::Cancel]);
+        assert_eq!(joined(folders.run(true, &mut progress)), Joined::Canceled);
+        assert_eq!(folders.text("b"), "old");
+        assert!(folders.from.join("b").exists() && folders.from.join("c").exists());
+        let state = folders.state.lock().unwrap();
+        assert_eq!(state.note(true, &HashSet::new()).unwrap(),
+            "W łączonych folderach przeniesiono: 1 element. Reszta pozostała w źródle");
+        assert_eq!(state.note(true, &HashSet::from([folders.from.clone()])), None);
+        drop(state);
+
+        // An interrupted count or copy is a cancellation too.
+        let mut progress = reporter(&[]).0;
+        progress.cancel_flag.store(true, Ordering::Relaxed);
+        assert_eq!(joined(folders.run(true, &mut progress)), Joined::Canceled);
+        assert!(folders.from.join("c").exists());
+    }
+
+    #[test]
+    fn two_sources_with_one_name_on_the_disk_are_both_kept() {
+        let folders = Folders::new("merge-case");
+        let state = Mutex::default();
+        let job = Job { source: Place::Local, destination: Place::Local, move_mode: true, state: &state };
+        let (mut progress, _events) = reporter(&[ConflictChoice::Replace]);
+        folders.write(&folders.to, "readme", "old");
+        for (folder, name) in [("1", "README"), ("2", "readme")] {
+            let source = folders.from.join(folder).join(name);
+            folders.write(source.parent().unwrap(), name, folder);
+            let counts = summarize_path(&source).unwrap();
+            // The second answer comes from the program. A question would find the channel closed.
+            let result = job.run(&source, &folders.to.join(name), counts, &mut progress,
+                &mut |source, destination, counts, progress| unsafe { move_item(source, destination, counts, progress, None) });
+            assert!(matches!(result.unwrap(), Outcome::Single(OperationResult::Done)));
+        }
+        assert_eq!((folders.text("README"), folders.text("readme (2)")), ("1".into(), "2".into()));
+    }
+
+    #[test]
+    #[ignore = "requires an accessible Windows Recycle Bin on the test volume"]
+    fn only_a_transfer_without_joining_promises_undo() {
+        let folders = Folders::new("merge-undo");
+        folders.write(&folders.from, "plik", "new");
+        folders.write(&folders.to, "plik", "old");
+        for (undo_unavailable, expected) in [(false, ConflictBackup::Undoable), (true, ConflictBackup::Recycled)] {
+            let (mut progress, events) = reporter(&[ConflictChoice::Skip]);
+            progress.undo_unavailable = undo_unavailable;
+            let source = folders.from.join("plik");
+            let counts = summarize_path(&source).unwrap();
+            unsafe { copy_item(&source, &folders.to.join("plik"), &folders.to, counts, &mut progress) }.unwrap();
+            assert!(events.try_iter().any(|event| matches!(event, ProgressEvent::Conflict { backup, .. } if backup == expected)));
+        }
+    }
+
+    #[test]
+    fn a_folder_is_not_joined_with_itself() {
+        let folders = Folders::new("merge-same");
+        folders.write(&folders.from, "plik", "new");
+        assert!(check_different_folders(&folders.from, &folders.from.join("..").join("folder")).is_err());
+        check_different_folders(&folders.from, &folders.to).unwrap();
+    }
+
+    #[test]
+    fn only_moves_that_change_a_name_are_listed_next_to_the_move_of_their_folder() {
+        let path = |name: &str| PathBuf::from(name);
+        let mut moves = vec![
+            (path(r"C:\Z\F\a"), path(r"D:\F\a")), (path(r"C:\Z\F\b"), path(r"D:\F\b (2)")),
+            (path(r"C:\Z\F\sub\c"), path(r"D:\F\sub\c")), (path(r"C:\Z\F\sub"), path(r"D:\F\sub")),
+            (path(r"C:\Z\F"), path(r"D:\F")), (path(r"C:\Z\G\x"), path(r"D:\G\x")),
+        ];
+        keep_outermost_moves(&mut moves);
+        assert_eq!(moves, [(path(r"C:\Z\F\b"), path(r"D:\F\b (2)")), (path(r"C:\Z\F"), path(r"D:\F")),
+            (path(r"C:\Z\G\x"), path(r"D:\G\x"))]);
+    }
+
+    #[test]
     fn links_are_not_entered_on_either_side() {
         for move_mode in [false, true] {
             let mut folders = Folders::new("merge-links");
             let outside = folders.root.join("Poza");
             folders.write(&outside, "cenny", "outside");
             let link = |path: PathBuf| {
-                let made = Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(path).arg(&outside).output().unwrap();
+                let made = Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(path).arg(&outside)
+                    .creation_flags(CREATE_NO_WINDOW_FLAG).output().unwrap();
                 assert!(made.status.success());
             };
             folders.write(&folders.from, "podfolder\\cenny", "new");
@@ -543,7 +822,12 @@ pub(super) mod tests {
     #[test]
     fn earlier_answers_apply_only_to_the_same_kind_of_conflict() {
         let path = Path::new(r"C:\Cel\plik");
-        let mut answers = ConflictAnswers { last: Some((path.into(), ConflictChoice::Replace)), ..Default::default() };
+        let answer = |backup| Some(Answer {
+            destination: path.into(), version: None, policy: ConflictPolicy { choice: ConflictChoice::Replace, backup },
+        });
+        let mut answers = ConflictAnswers { last: answer(ConflictBackup::Undoable), ..Default::default() };
+        assert!(answers.already_given(path, ConflictBackup::Permanent).is_none(), "the Recycle Bin was promised");
+        answers.last = answer(ConflictBackup::Permanent);
         assert!(answers.already_given(path, ConflictBackup::Permanent) == Some(ConflictChoice::Replace));
         assert!(answers.already_given(path, ConflictBackup::Folder).is_none());
         assert!(answers.already_given(Path::new(r"C:\Cel\inny"), ConflictBackup::Permanent).is_none());

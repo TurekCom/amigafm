@@ -3,6 +3,7 @@
 //! a list of single entries, joins no folders by itself and never replaces anything
 //! without an explicit choice.
 use super::*;
+use transfer_io::LocalPathState;
 use transfer_merge::MergeState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +21,9 @@ pub(super) struct Item {
     pub(super) source: PathBuf,
     pub(super) destination: PathBuf,
     pub(super) choice: Choice,
+    /// The version that the user agreed to replace.
+    #[serde(default)]
+    pub(super) expected: Option<LocalPathState>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,69 +36,86 @@ pub(super) enum Plan {
 
 type Ask<'a> = dyn FnMut(&Path, &Path, ConflictBackup) -> ConflictChoice + 'a;
 
-/// Lists what is left to do for one selected item, including the rest of a joined folder.
-pub(super) fn plan(
-    source: &Path,
-    destination: &Path,
-    move_mode: bool,
-    state: &MergeState,
-    ask: &mut Ask,
-    items: &mut Vec<Item>,
-) -> io::Result<Plan> {
-    plan_entry(source, destination, state.approved.contains(source), move_mode, state, ask, items)
+/// One entry of the folders that are left to transfer, as it was before any question.
+pub(super) struct Entry {
+    pub(super) source: PathBuf,
+    destination: PathBuf,
+    state: EntryState,
+    children: Vec<Entry>,
 }
 
-fn plan_entry(
-    source: &Path,
-    destination: &Path,
-    approved: bool,
-    move_mode: bool,
-    state: &MergeState,
-    ask: &mut Ask,
-    items: &mut Vec<Item>,
-) -> io::Result<Plan> {
-    let mut add = |choice| items.push(Item { source: source.to_path_buf(), destination: destination.to_path_buf(), choice });
-    let backup = if transfer_merge::is_folder(source)? && transfer_merge::is_folder(destination)? {
-        ConflictBackup::Merge
+enum EntryState {
+    /// Transferred, or left out by the user or because of a problem.
+    Settled(bool),
+    Free,
+    Taken(ConflictBackup, Option<LocalPathState>),
+}
+
+/// Reads one selected item, including the rest of a joined folder.
+pub(super) fn scan(source: &Path, destination: &Path, state: &MergeState, canceled: &AtomicBool) -> io::Result<Entry> {
+    if canceled.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let mut children = Vec::new();
+    let found = if transfer_merge::is_folder(source)? && transfer_merge::is_folder(destination)? {
+        transfer_merge::check_different_folders(source, destination)?;
+        for child in fs::read_dir(source)? {
+            let child = child?.path();
+            let target = destination.join(child.file_name().unwrap_or_default());
+            let settled = state.settled.get(&child).copied().or_else(|| state.problems.contains_key(&child).then_some(false));
+            children.push(match settled {
+                Some(done) => Entry { source: child, destination: target, state: EntryState::Settled(done), children: Vec::new() },
+                None => scan(&child, &target, state, canceled)?,
+            });
+        }
+        EntryState::Taken(ConflictBackup::Merge, None)
     } else if !transfer_io::path_exists(destination)? {
-        add(Choice::New);
-        return Ok(Plan::Complete);
+        EntryState::Free
     } else if local_path_is_directory(destination) {
-        ConflictBackup::Folder
+        EntryState::Taken(ConflictBackup::Folder, None)
     } else {
-        ConflictBackup::Permanent
+        EntryState::Taken(ConflictBackup::Permanent, Some(LocalPathState::read(destination)?))
     };
-    let choice = if approved && backup == ConflictBackup::Merge { ConflictChoice::Merge } else { ask(source, destination, backup) };
+    Ok(Entry { source: source.to_path_buf(), destination: destination.to_path_buf(), state: found, children })
+}
+
+/// Asks about the open conflicts and lists what the elevated process has to do.
+pub(super) fn plan(entry: &Entry, approved: bool, move_mode: bool, ask: &mut Ask, items: &mut Vec<Item>) -> io::Result<Plan> {
+    let mut add = |choice, expected: Option<&LocalPathState>| items.push(Item {
+        source: entry.source.clone(), destination: entry.destination.clone(), choice, expected: expected.cloned(),
+    });
+    let (backup, expected) = match &entry.state {
+        EntryState::Settled(done) => return Ok(if *done { Plan::Complete } else { Plan::Partial }),
+        EntryState::Free => { add(Choice::New, None); return Ok(Plan::Complete); }
+        EntryState::Taken(backup, expected) => (*backup, expected.as_ref()),
+    };
+    let choice = if approved && backup == ConflictBackup::Merge {
+        ConflictChoice::Merge
+    } else {
+        ask(&entry.source, &entry.destination, backup)
+    };
     match choice {
         ConflictChoice::Merge if backup == ConflictBackup::Merge => {}
-        ConflictChoice::KeepBoth => { add(Choice::KeepBoth); return Ok(Plan::Complete); }
-        ConflictChoice::Replace if backup == ConflictBackup::Permanent => { add(Choice::Replace); return Ok(Plan::Complete); }
+        ConflictChoice::KeepBoth => { add(Choice::KeepBoth, None); return Ok(Plan::Complete); }
+        ConflictChoice::Replace if backup == ConflictBackup::Permanent => { add(Choice::Replace, expected); return Ok(Plan::Complete); }
         ConflictChoice::Skip => return Ok(Plan::Skipped),
         ConflictChoice::Cancel => return Ok(Plan::Canceled),
         ConflictChoice::Merge | ConflictChoice::Replace => return Err(transfer_merge::unexpected_conflict_choice()),
     }
-    let mut plan = Plan::Complete;
-    for child in fs::read_dir(source)? {
-        let child = child?.path();
-        let result = match state.settled.get(&child) {
-            Some(true) => Plan::Complete,
-            Some(false) => Plan::Partial,
-            None if state.problems.contains_key(&child) => Plan::Partial,
-            None => {
-                let target = destination.join(child.file_name().unwrap_or_default());
-                plan_entry(&child, &target, true, move_mode, state, ask, items)?
-            }
-        };
-        match result {
+    let mut result = Plan::Complete;
+    for child in &entry.children {
+        match plan(child, true, move_mode, ask, items)? {
             Plan::Complete => {}
-            Plan::Partial | Plan::Skipped => plan = Plan::Partial,
+            Plan::Partial | Plan::Skipped => result = Plan::Partial,
             Plan::Canceled => return Ok(Plan::Canceled),
         }
     }
-    if move_mode && plan == Plan::Complete {
-        items.push(Item { source: source.to_path_buf(), destination: destination.to_path_buf(), choice: Choice::RemoveEmptySource });
+    if move_mode && result == Plan::Complete {
+        items.push(Item {
+            source: entry.source.clone(), destination: entry.destination.clone(), choice: Choice::RemoveEmptySource, expected: None,
+        });
     }
-    Ok(plan)
+    Ok(result)
 }
 
 /// What the elevated process really did for each selected item.
@@ -146,7 +167,7 @@ pub(super) fn run(items: Vec<Item>, move_mode: bool, done: &mut Vec<(PathBuf, Pa
 }
 
 fn transfer(item: &Item, move_mode: bool, failed: &mut Option<PathBuf>) -> io::Result<PathBuf> {
-    let Item { source, destination, choice } = item;
+    let Item { source, destination, choice, expected } = item;
     if *choice == Choice::RemoveEmptySource {
         remove_empty_local_dir(source, &fs::symlink_metadata(source)?)?;
         return Ok(destination.clone());
@@ -157,7 +178,16 @@ fn transfer(item: &Item, move_mode: bool, failed: &mut Option<PathBuf>) -> io::R
         return Ok(destination.clone());
     }
     let before = if move_mode { Some(transfer_io::MoveSourceSnapshot::capture(None, source)?) } else { None };
-    let saved = transfer_io::stage_elevated_item(destination, *choice, |staged| copy_local_item(source, staged, None, failed))?;
+    let mut copied = false;
+    let saved = transfer_io::stage_elevated_item(destination, *choice, expected.as_ref(), |staged| {
+        copy_local_item(source, staged, None, failed)?;
+        copied = true;
+        Ok(())
+    });
+    if copied && saved.as_ref().is_err_and(transfer_io::cloud_move::is_busy) {
+        *failed = Some(destination.clone());
+    }
+    let saved = saved?;
     if let Some(before) = before {
         remove_local_source_after_copy(source, &before, &AtomicBool::new(false))?;
     }
@@ -186,7 +216,9 @@ mod tests {
                 write(from.join(name), "new");
                 if name != "nowy.txt" { write(to.join(name), "old"); }
             }
-            let item = |name: &str, choice| Item { source: from.join(name), destination: to.join(name), choice };
+            let item = |name: &str, choice| Item {
+                source: from.join(name), destination: to.join(name), choice, expected: LocalPathState::read(&to.join(name)).ok(),
+            };
             let items = vec![item("zajęty.txt", Choice::New), item("nowy.txt", Choice::New),
                 item("obie.txt", Choice::KeepBoth), item("zastąp.txt", Choice::Replace)];
             let mut done = Vec::new();
@@ -209,7 +241,7 @@ mod tests {
         write(root.join("Z").join("Folder").join("nowy"), "new");
         write(root.join("Do").join("Folder").join("stary"), "old");
         for choice in [Choice::New, Choice::Replace] {
-            let item = Item { source: root.join("Z").join("Folder"), destination: root.join("Do").join("Folder"), choice };
+            let item = Item { source: root.join("Z").join("Folder"), destination: root.join("Do").join("Folder"), choice, expected: None };
             let mut done = Vec::new();
             assert!(run(vec![item], true, &mut done).is_err());
             assert!(done.is_empty());
@@ -233,7 +265,8 @@ mod tests {
         state.settled.insert(from.join("gotowy"), true);
         let mut asked = Vec::new();
         let mut items = Vec::new();
-        let result = plan(&from, &to, true, &state, &mut |source, _, backup| {
+        let entry = scan(&from, &to, &state, &AtomicBool::new(false)).unwrap();
+        let result = plan(&entry, true, true, &mut |source, _, backup| {
             assert!(backup == ConflictBackup::Permanent);
             asked.push(source.to_path_buf());
             if source.starts_with(from.join("głębiej")) { ConflictChoice::Replace } else { ConflictChoice::KeepBoth }
@@ -252,9 +285,46 @@ mod tests {
         write(from.join("pominięty"), "new");
         write(to.join("pominięty"), "old");
         let mut items = Vec::new();
-        let result = plan(&from, &to, true, &state, &mut |_, _, _| ConflictChoice::Skip, &mut items).unwrap();
+        let entry = scan(&from, &to, &state, &AtomicBool::new(false)).unwrap();
+        let result = plan(&entry, true, true, &mut |_, _, _| ConflictChoice::Skip, &mut items).unwrap();
         assert_eq!(result, Plan::Partial);
         assert!(items.is_empty(), "a folder with a skipped file stays in the source");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_elevated_process_keeps_a_version_saved_after_the_answer() {
+        let root = unique_temp_file_path("AmigaFmTests", "elevated-late").unwrap();
+        let (from, to) = (root.join("Z").join("plik"), root.join("Do").join("plik"));
+        write(from.clone(), "new");
+        write(to.clone(), "old");
+        let entry = scan(&from, &to, &MergeState::default(), &AtomicBool::new(false)).unwrap();
+        let mut items = Vec::new();
+        plan(&entry, false, true, &mut |_, _, _| ConflictChoice::Replace, &mut items).unwrap();
+        let items: Vec<Item> = serde_json::from_str(&serde_json::to_string(&items).unwrap()).unwrap();
+        fs::write(&to, "saved later").unwrap();
+        let mut done = Vec::new();
+        let error = run(items, true, &mut done).unwrap_err().to_string();
+        assert!(error.contains("zmieniła się od czasu potwierdzenia"), "{error}");
+        assert!(done.is_empty());
+        assert_eq!((text(from), text(to)), ("new".into(), "saved later".into()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_replaced_file_in_use_is_named_instead_of_its_source() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = unique_temp_file_path("AmigaFmTests", "elevated-busy").unwrap();
+        let (from, to) = (root.join("Z").join("plik"), root.join("Do").join("plik"));
+        write(from.clone(), "new");
+        write(to.clone(), "old");
+        let item = Item { source: from, destination: to.clone(), choice: Choice::Replace, expected: LocalPathState::read(&to).ok() };
+        let handle = fs::OpenOptions::new().read(true).share_mode(1).open(&to).unwrap();
+        let error = run(vec![item], false, &mut Vec::new()).unwrap_err().to_string();
+        assert!(error.starts_with(&format!("plik, plik docelowy {}. Plik jest używany.", to.display())), "{error}");
+        drop(handle);
+        assert_eq!(text(to), "old");
         fs::remove_dir_all(root).unwrap();
     }
 }

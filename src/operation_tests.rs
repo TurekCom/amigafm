@@ -565,7 +565,8 @@ impl FtpFixture {
                     let (mut data, _) = passive.take().unwrap().accept().unwrap();
                     match command {
                         "LIST" => {
-                            for (name, content) in &*files.lock().unwrap() {
+                            // Like many servers, it leaves out names starting with a dot.
+                            for (name, content) in files.lock().unwrap().iter().filter(|(name, _)| !name.starts_with('.')) {
                                 write!(data, "-rw-r--r-- 1 u g {} Jan 01 2020 {name}\r\n", content.len()).unwrap();
                             }
                         }
@@ -578,7 +579,12 @@ impl FtpFixture {
                     }
                     "226 done".into()
                 }
-                "SIZE" if supports_size => format!("213 {}", files.lock().unwrap()[&name].len()),
+                "SIZE" if supports_size => files.lock().unwrap().get(&name)
+                    .map_or("550 no such file".into(), |content| format!("213 {}", content.len())),
+                "MDTM" if supports_size => "213 20200101000000".into(),
+                "CWD" => if argument == "/" { "250 changed" } else { "550 no such folder" }.into(),
+                "MKD" => "257 \"/\" created".into(),
+                "RMD" => "250 removed".into(),
                 "RNFR" => {
                     renamed = name;
                     "350 ready".into()
@@ -728,6 +734,15 @@ fn loopback_servers_join_folders() {
 #[ignore = "wymaga odizolowanego serwera SSH z symulacją sudo"]
 fn sudo_sftp_joins_folders_in_every_direction() {
     let fixture = SudoTransferFixture::new("laczenie sudo");
+    let counted = fixture.server_target.parent().unwrap().join("Liczone").join("głębiej 'x'");
+    fs::create_dir_all(&counted).unwrap();
+    fs::write(counted.join("a b"), b"123").unwrap();
+    fs::write(counted.join("c"), b"45").unwrap();
+    let canceled = AtomicBool::new(false);
+    let counts = summarize_sudo_path_with_cancel(&fixture.remote, Path::new("/sudo-tests/laczenie sudo/Liczone"), &canceled).unwrap();
+    assert_eq!((counts.files, counts.directories, counts.bytes), (2, 2, 5));
+    let missing = summarize_sudo_path_with_cancel(&fixture.remote, Path::new("/sudo-tests/laczenie sudo/Brak"), &canceled);
+    assert_eq!(missing.err().unwrap().kind(), io::ErrorKind::NotFound);
     check_joined_server_folders(&fixture.remote, fixture.server_target.parent().unwrap(), Path::new("/sudo-tests/laczenie sudo"));
 }
 
@@ -763,6 +778,73 @@ fn a_server_conflict_describes_both_versions_and_a_skip_changes_nothing() {
         assert!(result.err().unwrap().to_string().starts_with("Nie można kopiować ani przenosić pozycji na nią samą"));
     }
     fs::remove_file(local).unwrap();
+}
+
+#[test]
+fn joining_does_not_overwrite_a_file_hidden_by_the_ftp_server() {
+    let local = unique_temp_file_path("AmigaFmTests", "ftp-hidden").unwrap();
+    fs::create_dir(&local).unwrap();
+    fs::write(local.join(".htaccess"), b"newer").unwrap();
+    for (supports_size, choice, expected) in [
+        (true, ConflictChoice::Skip, &b"old"[..]), (true, ConflictChoice::Replace, b"newer"), (false, ConflictChoice::Replace, b"old"),
+    ] {
+        let server = FtpFixture::new(supports_size);
+        server.files.lock().unwrap().insert(".htaccess".into(), b"old".to_vec());
+        let remote = server.location();
+        let choices = [ConflictChoice::Merge, choice];
+        let (result, _) = join_folders(transfer_merge::Place::Local, transfer_merge::Place::Remote(&remote, None), false,
+            &local, Path::new("/"), &Mutex::default(), &choices);
+        assert_eq!(result.is_ok(), supports_size, "{:?}", result.err());
+        if let Err(error) = result {
+            assert!(error.to_string().contains("czy „.htaccess” już istnieje"), "{error}");
+        }
+        assert_eq!(server.files.lock().unwrap()[".htaccess"], expected);
+    }
+    fs::remove_dir_all(local).unwrap();
+}
+
+#[test]
+fn joining_lists_each_ftp_folder_once() {
+    use transfer_merge::Place;
+    let local = unique_temp_file_path("AmigaFmTests", "ftp-listings").unwrap();
+    fs::create_dir(&local).unwrap();
+    for n in 0..20 {
+        fs::write(local.join(format!("{n}")), b"12345").unwrap();
+    }
+    let server = FtpFixture::new(true);
+    let remote = server.location();
+    let place = Place::Remote(&remote, None);
+    let (result, _) = join_folders(Place::Local, place, false, &local, Path::new("/"), &Mutex::default(), &[ConflictChoice::Merge]);
+    assert!(result.is_ok());
+    assert_eq!((server.files.lock().unwrap().len(), server.count("LIST")), (20, 1));
+
+    // Every step of a move between a server and a disk, except the removal of the folder.
+    fs::remove_dir_all(&local).unwrap();
+    fs::create_dir(&local).unwrap();
+    let state = Mutex::default();
+    let (mut progress, _events) = transfer_merge::tests::reporter(&[ConflictChoice::Merge]);
+    let counts = ItemCounts { files: 20, directories: 1, bytes: 100 };
+    let result = transfer_merge::Job { source: place, destination: Place::Local, move_mode: false, state: &state }
+        .run(Path::new("/"), &local, counts, &mut progress, &mut |source, destination, counts, progress| {
+            let before = transfer_io::MoveSourceSnapshot::capture_remote(&remote, source, &mut progress.connections)?;
+            let result = unsafe { copy_remote_to_local_with_sftp_fallback(&remote, None, source, destination, counts, progress) }?;
+            finish_remote_move_from_copy(&remote, source, destination, &before, progress)?;
+            Ok(result)
+        });
+    assert!(result.is_ok());
+    assert_eq!((server.files.lock().unwrap().len(), server.count("LIST")), (0, 2));
+    assert_eq!(fs::read_dir(&local).unwrap().count(), 20);
+    fs::remove_dir_all(local).unwrap();
+}
+
+#[test]
+fn sudo_counts_come_from_one_complete_answer() {
+    let path = Path::new("/dane");
+    let counts = parse_sudo_counts(path, "D 0\nF 10\nJ 0\nF 5\nAMIGAFM_END\n").unwrap();
+    assert_eq!((counts.files, counts.directories, counts.bytes), (3, 1, 15));
+    assert!(parse_sudo_counts(path, "D 0\nF 10\n").is_err());
+    assert!(parse_sudo_counts(path, "find: refused\nAMIGAFM_END").is_err());
+    assert_eq!(parse_sudo_counts(path, "M 0\nAMIGAFM_END").err().unwrap().kind(), io::ErrorKind::NotFound);
 }
 
 #[test]

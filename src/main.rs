@@ -74,6 +74,7 @@ mod remote_connections;
 mod remote_edit;
 mod indexed_recent;
 mod free_space;
+mod ftp_lookup;
 mod image_conversion;
 mod search_pattern;
 mod recycle_bin;
@@ -1591,7 +1592,11 @@ impl RemoteClient {
                 .find(|entry| entry.path().file_name() == Some(name))
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound));
         }
-        self.stat(path)
+        match self.stat(path) {
+            Err(error) if is_not_found_error(&error) && let Self::Ftp(client) = self =>
+                ftp_lookup::hidden_entry(client, path)?.ok_or(error),
+            result => result,
+        }
     }
 
     fn stat_for_copy(&mut self, path: &Path) -> io::Result<RemoteFile> {
@@ -1605,7 +1610,8 @@ impl RemoteClient {
 
     fn exists(&mut self, path: &Path) -> io::Result<bool> {
         match self {
-            Self::Ftp(client) => client.exists(path).map_err(remote_error_to_io),
+            Self::Ftp(client) => Ok(client.exists(path).map_err(remote_error_to_io)?
+                || ftp_lookup::hidden_entry(client, path)?.is_some()),
             Self::Sftp(client) => client.exists(path).map_err(remote_error_to_io),
             Self::WebDav(client, _) => client.exists(&encoded_webdav_path(path)).map_err(remote_error_to_io),
             Self::Http(client) => client.exists(path),
@@ -3410,8 +3416,7 @@ enum ConflictBackup {
     /// A folder is in the way and can be neither joined nor replaced.
     Folder,
     Server,
-    None,
-    /// Replacing with administrator rights, without the Recycle Bin.
+    /// Without the Recycle Bin: other volumes, shares, downloads and administrator rights.
     Permanent,
     Cloud,
     Recycled,
@@ -3424,7 +3429,6 @@ impl ConflictBackup {
             Self::Merge => Some("Połączenie zachowa pozycje, które są tylko w folderze docelowym. O zajęte nazwy plików w środku program zapyta."),
             Self::Folder => Some("Tego folderu nie można zastąpić, bo zniknęłaby jego zawartość."),
             Self::Server => Some("Po wybraniu Zastąp poprzednia wersja zostanie trwale usunięta z serwera. Nie będzie można jej przywrócić."),
-            Self::None => None,
             Self::Permanent => Some("Po wybraniu Zastąp poprzednia wersja zostanie trwale usunięta, bez Kosza Windows. Ctrl+Z jej nie przywróci."),
             Self::Cloud => Some("Po zastąpieniu pliku Amiga spróbuje przenieść poprzednią wersję do Kosza. Jeśli się nie uda, zachowa ją obok pod inną nazwą."),
             Self::Recycled => Some("Po wybraniu Zastąp poprzednia wersja trafi do Kosza Windows."),
@@ -3450,6 +3454,9 @@ struct PermanentDeletion {
     /// Items left out because another program uses them, with the reason.
     #[serde(skip)]
     busy: Vec<(PathBuf, String)>,
+    /// The message contains names of files, so it cannot tell why the deletion stopped.
+    #[serde(skip)]
+    access_refused: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -7310,6 +7317,8 @@ impl AppState {
         let merges = Arc::new(Mutex::new(transfer_merge::MergeState::default()));
         let conflict_answers = transfer_merge::SharedAnswers::default();
         let failed_reversible_replacement = Arc::new(AtomicBool::new(false));
+        // The message contains names of files, so it cannot tell why the operation stopped.
+        let access_refused = Arc::new(AtomicBool::new(false));
         let initial_lines = vec![
             "Sprawdzam foldery źródłowe i docelowe.".to_owned(),
             format!("Do {}: {}", if move_mode { "przeniesienia" } else { "skopiowania" }, counts_description(counts)),
@@ -7332,6 +7341,8 @@ impl AppState {
             let progress_merges = merges.clone();
             let progress_answers = conflict_answers.clone();
             let progress_failed_replacement = failed_reversible_replacement.clone();
+            let progress_access_refused = access_refused.clone();
+            access_refused.store(false, Ordering::Relaxed);
             let assigned = self.settings.assigned_cloud_folders.clone();
             let outcome = match run_progress_dialog(
                 self.hwnd,
@@ -7403,11 +7414,11 @@ impl AppState {
                         } else {
                             progress_source_remote.as_ref()
                         };
-                        progress.replacement_requires_bin = false;
                         progress.failed = None;
                         let local = source_remote.is_none() && destination_remote.is_none();
                         // Runs once for the selected item or for each entry of a joined folder.
                         let mut transfer_item = |target: &Path, destination: &Path, summary: ItemCounts, progress: &mut ProgressReporter| -> io::Result<OperationResult> {
+                            progress.replacement_requires_bin = false;
                             // A copy that passes through a working file has no local original to describe.
                             progress.local_transfer_source = source_remote.is_none().then(|| target.to_path_buf());
                             let previous_numbered_copies = progress.numbered_copies.len();
@@ -7534,8 +7545,10 @@ impl AppState {
                         let failed = progress.failed.take();
                         let result = result.map_err(|error| {
                             let text = error.to_string();
+                            let refused = is_sftp_retry_error(&error);
+                            progress_access_refused.store(refused && !busy, Ordering::Relaxed);
                             // The sudo retry recognizes the beginning of the server error.
-                            let text = if local || !is_sftp_retry_message(&text) {
+                            let text = if local || !refused {
                                 failed_items::describe(target, failed.as_deref(), &error)
                             } else {
                                 format!("{}. Dotyczy: {}", text.trim_end_matches('.'), failed_items::label(target, failed.as_deref()))
@@ -7630,6 +7643,7 @@ impl AppState {
             let closes_for_retry = progress_options.closes_for_sftp_retry(&outcome);
             let mut retry_remote = false;
             if closes_for_retry
+                && access_refused.load(Ordering::Relaxed)
                 && let WorkerOutcome::Error(message) = &outcome
             {
                 if is_sftp_source_retry_message(message) {
@@ -7725,6 +7739,7 @@ impl AppState {
                     && !failed_reversible_replacement.load(Ordering::Relaxed)
                     && source_remote.is_none()
                     && destination_remote.is_none()
+                    && access_refused.load(Ordering::Relaxed)
                     && is_permission_denied_message(&message) =>
             {
                 let remaining: Vec<_> = targets.iter()
@@ -7757,6 +7772,9 @@ impl AppState {
                             renamed_copies = elevated.renamed_copies;
                             // These entries have no undo records.
                             merges.units += elevated.done.len();
+                            merges.settled.extend(elevated.done.iter().map(|(source, _)| (source.clone(), true)));
+                            merges.approved.extend(targets.iter()
+                                .filter(|target| elevated.done.iter().any(|(source, _)| source != *target && source.starts_with(target))).cloned());
                             if move_mode {
                                 local_moves.extend(elevated.done);
                             }
@@ -7805,6 +7823,7 @@ impl AppState {
         } else {
             self.file_undo.record(undo_kind, entries, recorded);
         }
+        transfer_merge::keep_outermost_moves(&mut local_moves);
         let mut moved_paths = file_undo::Changes::default();
         for (from, to) in &local_moves {
             moved_paths.record_move(from, to);
@@ -7815,7 +7834,7 @@ impl AppState {
         let accounted = targets.iter().filter(|path| merges.partial.contains(*path)).count();
         let summary = partial_transfer_summary(move_mode, canceled, committed.len(), skipped, failed_items.len(), targets.len() - accounted);
         let renamed = (!renamed_copies.is_empty()).then(|| format!("Zapisano jako {}", renamed_copies.join(", ")));
-        let notes: Vec<_> = summary.into_iter().chain(merges.note(move_mode)).chain(renamed).collect();
+        let notes: Vec<_> = summary.into_iter().chain(merges.note(move_mode, &committed)).chain(renamed).collect();
         let summary = (!notes.is_empty()).then(|| notes.join(". "));
         if committed.is_empty() {
             // A joined folder can be changed on both sides even when it was not finished.
@@ -7915,6 +7934,17 @@ impl AppState {
         merges: &transfer_merge::MergeState,
         answers: &transfer_merge::SharedAnswers,
     ) -> io::Result<Option<elevated_transfer::Finished>> {
+        let pairs: Vec<_> = targets.iter().filter_map(|target| Some((target.clone(), directory.join(target.file_name()?)))).collect();
+        let state = merges.clone();
+        // Joined folders can hold thousands of files, so they are read outside the window thread.
+        let found = match run_read_only_worker(self.hwnd, "Sprawdzanie pozostałych pozycji",
+            vec![directory.display().to_string()], &self.nvda,
+            move |canceled| pairs.iter().map(|(source, destination)| elevated_transfer::scan(source, destination, &state, canceled))
+                .collect::<io::Result<Vec<_>>>())?
+        {
+            Some(found) => found?,
+            None => return Ok(None),
+        };
         let mut items = Vec::new();
         let mut plans = Vec::new();
         let (owner, nvda) = (self.hwnd, &self.nvda);
@@ -7930,10 +7960,10 @@ impl AppState {
             }
             choice
         };
-        for target in targets {
-            let Some(name) = target.file_name() else { continue; };
+        for entry in &found {
+            let target = &entry.source;
             let first = items.len();
-            let plan = elevated_transfer::plan(target, &directory.join(name), move_mode, merges, &mut ask, &mut items)?;
+            let plan = elevated_transfer::plan(entry, merges.approved.contains(target), move_mode, &mut ask, &mut items)?;
             if plan == elevated_transfer::Plan::Canceled {
                 return Ok(None);
             }
@@ -10546,6 +10576,7 @@ impl AppState {
                                 deleted.busy.push((target.clone(), problem));
                                 continue;
                             }
+                            deleted.access_refused = is_permission_denied_error(&error);
                             outcome = WorkerOutcome::Error(problem);
                             break;
                         }
@@ -10574,7 +10605,7 @@ impl AppState {
         let finished = match outcome {
             Ok(WorkerOutcome::Success) => Some(Ok(true)),
             Ok(WorkerOutcome::Canceled) => Some(Ok(false)),
-            Ok(WorkerOutcome::Error(message)) if is_permission_denied_message(&message) => {
+            Ok(WorkerOutcome::Error(_)) if deleted.access_refused => {
                 let pending = targets.iter().filter(|target| {
                     !deleted.removed.contains(*target) && deleted.busy.iter().all(|(busy, _)| busy != *target)
                 }).cloned().collect();
@@ -15816,13 +15847,12 @@ mod conflict_policy_tests {
     #[test]
     fn batch_choice_respects_available_actions_and_backup_strength() {
         let skip = ConflictPolicy { choice: ConflictChoice::Skip, backup: ConflictBackup::Undoable };
-        assert!(skip.for_conflict(false, ConflictBackup::None) == Some(ConflictChoice::Skip));
-        let keep = ConflictPolicy { choice: ConflictChoice::KeepBoth, backup: ConflictBackup::None };
+        assert!(skip.for_conflict(false, ConflictBackup::Permanent) == Some(ConflictChoice::Skip));
+        let keep = ConflictPolicy { choice: ConflictChoice::KeepBoth, backup: ConflictBackup::Permanent };
         assert!(keep.for_conflict(true, ConflictBackup::Recycled) == Some(ConflictChoice::KeepBoth));
-        assert!(keep.for_conflict(false, ConflictBackup::None).is_none());
+        assert!(keep.for_conflict(false, ConflictBackup::Permanent).is_none());
         let replace = ConflictPolicy { choice: ConflictChoice::Replace, backup: ConflictBackup::Recycled };
         assert!(replace.for_conflict(false, ConflictBackup::Undoable) == Some(ConflictChoice::Replace));
-        assert!(replace.for_conflict(true, ConflictBackup::None).is_none());
         assert!(replace.for_conflict(true, ConflictBackup::Cloud).is_none());
         let cloud = ConflictPolicy { choice: ConflictChoice::Replace, backup: ConflictBackup::Cloud };
         assert!(cloud.for_conflict(true, ConflictBackup::Undoable).is_none());
@@ -15849,13 +15879,14 @@ mod conflict_policy_tests {
     #[test]
     fn the_default_button_never_replaces_or_joins() {
         use ConflictBackup::*;
-        for backup in [Merge, Folder, Server, None, Permanent, Cloud, Recycled, Undoable] {
+        for backup in [Merge, Folder, Server, Permanent, Cloud, Recycled, Undoable] {
             for (can_keep_both, applying_to_all) in [(true, false), (false, false), (true, true), (false, true)] {
                 let buttons = conflict_buttons(can_keep_both, backup, applying_to_all);
                 let defaults: Vec<_> = buttons.iter().filter(|button| button.is_default).map(|button| button.id).collect();
                 assert_eq!(defaults, [if can_keep_both && !applying_to_all { ID_DIALOG_KEEP_BOTH } else { ID_DIALOG_SKIP }]);
                 let offered = |id| buttons.iter().any(|button| button.id == id);
                 assert_eq!(offered(ID_DIALOG_REPLACE), !matches!(backup, Merge | Folder));
+                assert!(backup.description().is_some_and(|text| !offered(ID_DIALOG_REPLACE) || text.contains("poprzedni")));
                 assert_eq!(offered(ID_DIALOG_MERGE), backup == Merge);
             }
         }
@@ -16009,28 +16040,28 @@ impl ProgressReporter {
     }
 
     fn ask_merge(&mut self, destination: &Path, can_keep_both: bool, warn_about_undo: bool) -> io::Result<ConflictChoice> {
-        let mut details = self.local_conflict_details(destination);
+        // Without "keep both" the target is on a server.
+        let mut details = if can_keep_both { self.local_conflict_details(destination) } else { Vec::new() };
         if warn_about_undo {
-            details.push("Po połączeniu przeniesienia nie można cofnąć przez Ctrl+Z.".to_owned());
+            details.push("Po połączeniu nie można cofnąć całej tej operacji przez Ctrl+Z.".to_owned());
         }
         self.request_conflict(destination, can_keep_both, ConflictBackup::Merge, details)
     }
 
     fn local_conflict_details(&self, destination: &Path) -> Vec<String> {
-        if self.local_transfer_source.is_some() {
-            transfer_io::cloud_move::details(self.local_transfer_source.as_deref(), destination)
-        } else { Vec::new() }
+        transfer_io::cloud_move::details(self.local_transfer_source.as_deref(), destination)
     }
 
     fn request_conflict(
         &mut self, destination: &Path, can_keep_both: bool, backup: ConflictBackup, details: Vec<String>,
     ) -> io::Result<ConflictChoice> {
+        let version = transfer_io::LocalPathState::read(destination).ok();
         let choice = match self.preset_conflict.take_if(|(path, _)| path == destination) {
             Some((_, choice)) => choice,
             None => self.wait_for_conflict_choice(destination, can_keep_both, backup, details)?,
         };
         self.conflict_answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last =
-            Some((destination.to_path_buf(), choice));
+            Some(transfer_merge::Answer { destination: destination.to_path_buf(), version, policy: ConflictPolicy { choice, backup } });
         Ok(choice)
     }
 
@@ -23600,24 +23631,31 @@ fn summarize_sudo_path_with_cancel(
     canceled: &AtomicBool,
 ) -> io::Result<ItemCounts> {
     check_summary_canceled(canceled)?;
-    let (kind, size) = stat_sftp_path_via_sudo(remote, path)?;
-    if kind != SudoItemKind::Directory {
-        return Ok(ItemCounts {
-            files: 1,
-            directories: 0,
-            bytes: size,
-        });
-    }
-    let mut counts = ItemCounts {
-        files: 0,
-        directories: 1,
-        bytes: 0,
-    };
+    // One command for the whole tree. A separate connection for each entry took minutes.
+    let each = format!("for f do {SUDO_ITEM_METADATA}; printf '%s %s\\n' \"$kind\" \"$size\" || exit 1; done");
+    let output = exec_long_sftp_sudo_command(&remote.resource, &format!(
+        "f={}; if [ -e \"$f\" ] || [ -L \"$f\" ]; then find \"$f\" -exec sh -c {} sh {{}} + || exit 1; \
+         else echo 'M 0'; fi; echo AMIGAFM_END",
+        shell_quote_posix(&remote_shell_path(path)), shell_quote_posix(&each),
+    ))?;
     check_summary_canceled(canceled)?;
-    for entry in list_sftp_children_via_sudo(remote, path)? {
-        counts.add(summarize_sudo_path_with_cancel(remote, &entry.path, canceled)?);
+    parse_sudo_counts(path, &output)
+}
+
+fn parse_sudo_counts(path: &Path, output: &str) -> io::Result<ItemCounts> {
+    let incomplete = || io::Error::other("Serwer nie potwierdził pełnej listy katalogu.");
+    let mut counts = ItemCounts::default();
+    for line in output.trim_end().strip_suffix("AMIGAFM_END").ok_or_else(incomplete)?.lines() {
+        let (kind, size) = line.split_once(' ').ok_or_else(incomplete)?;
+        let bytes = size.trim().parse().map_err(|_| incomplete())?;
+        match SudoItemKind::from_listing(kind.as_bytes()).ok_or_else(incomplete)? {
+            SudoItemKind::Missing => return Err(io::Error::new(io::ErrorKind::NotFound,
+                format!("Pozycja „{}” lub jej część zniknęła z serwera.", display_name(path)))),
+            SudoItemKind::Directory => counts.add(ItemCounts { files: 0, directories: 1, bytes: 0 }),
+            _ => counts.add(ItemCounts { files: 1, directories: 0, bytes }),
+        }
     }
-    Ok(counts)
+    if counts.files + counts.directories == 0 { Err(incomplete()) } else { Ok(counts) }
 }
 
 fn summarize_remote_entry(
@@ -24241,7 +24279,10 @@ unsafe fn copy_remote_to_local_with_client(
     _summary: ItemCounts,
     progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
-    let entry = client.stat_for_copy(source)?;
+    let entry = match progress.connections.listings.source_entry(source) {
+        Some(entry) => entry.clone(),
+        None => client.stat_for_copy(source)?,
+    };
     transfer_io::stage_local_item(destination, progress, |temporary, progress| {
         copy_remote_local_payload(client, entry, temporary, destination, progress)
     })
@@ -24356,7 +24397,10 @@ unsafe fn copy_remote_to_remote_with_clients(
     _summary: ItemCounts,
     progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
-    let entry = source_client.stat_for_tree(source)?;
+    let entry = match progress.connections.listings.source_entry(source) {
+        Some(entry) => entry.clone(),
+        None => source_client.stat_for_tree(source)?,
+    };
     let version = transfer_io::remote_version("Źródło", &entry);
     transfer_io::copy_with_remote_replacement(destination_client, destination, Some(version), progress, |client, staged, progress| {
         copy_remote_payload_to_remote(source_client, client, entry, staged, destination, progress)
@@ -25368,7 +25412,8 @@ mod tests {
         fs::create_dir_all(&inner).unwrap();
         fs::write(outside.join("Zachowaj.txt"), b"zachowaj").unwrap();
         fs::write(inner.join("Plik.txt"), b"1").unwrap();
-        let linked = Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(&link).arg(&outside).output().unwrap();
+        let linked = Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(&link).arg(&outside)
+            .creation_flags(CREATE_NO_WINDOW_FLAG).output().unwrap();
         assert!(linked.status.success());
         for path in [&outside, &inner, &link, &folder] {
             assert_ne!(unsafe { SetFileAttributesW(path_wide(path).as_ptr(), FILE_ATTRIBUTE_READONLY) }, 0);

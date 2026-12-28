@@ -22,7 +22,7 @@ fn free_bytes(directory: &Path) -> Option<u64> {
     (done != 0).then_some(free)
 }
 
-/// A move within one volume only changes the name, unless the name is taken and a full copy may be needed.
+/// A move within one volume only changes names, unless the name of a file is taken and a full copy may be needed.
 fn needs_space(source: &Path, directory: &Path) -> bool {
     let read = |path: &Path| LocalPathState::read(&fs::canonicalize(path).ok()?).ok();
     let same_volume = source.parent().and_then(read).zip(read(directory))
@@ -34,7 +34,10 @@ fn needs_space(source: &Path, directory: &Path) -> bool {
         return true;
     }
     let Some(name) = source.file_name() else { return true; };
-    !matches!(transfer_io::path_exists(&directory.join(name)), Ok(false))
+    let target = directory.join(name);
+    // Joining folders on one volume also changes only names.
+    let is_folder = |path: &Path| transfer_merge::is_folder(path).unwrap_or(false);
+    !(is_folder(source) && is_folder(&target)) && !matches!(transfer_io::path_exists(&target), Ok(false))
 }
 
 fn needed_bytes(items: &[(PathBuf, u64)], directory: &Path, rename_when_possible: bool) -> u64 {
@@ -126,7 +129,7 @@ mod tests {
             fs::write(file, b"1").unwrap();
         }
         let items = [("nowy", 1), ("zajęty", 10), ("Folder", 100)].map(|(name, bytes)| (from.join(name), bytes));
-        assert_eq!(needed_bytes(&items, &to, true), 110);
+        assert_eq!(needed_bytes(&items, &to, true), 10);
         assert_eq!(needed_bytes(&items, &to, false), 111);
         assert_eq!(needed_bytes(&[(from.join("nowy"), u64::MAX), (from.join("zajęty"), 2)], &to, false), u64::MAX);
         fs::remove_dir_all(root).unwrap();

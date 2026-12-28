@@ -4,12 +4,16 @@ use super::*;
 /// The selected item, followed by the entry inside it that caused the error.
 pub(super) fn label(item: &Path, failed: Option<&Path>) -> String {
     let name = display_name(item);
+    if let Some(target) = failed.filter(|path| path.is_absolute() && !path.starts_with(item)) {
+        return format!("{name}, plik docelowy {}", target.display());
+    }
     let Some((path, inside)) = failed.and_then(|path| Some((path, path.strip_prefix(item).ok()?)))
         .filter(|(_, inside)| !inside.as_os_str().is_empty()) else { return name; };
-    let kind = match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => "folder",
-        Ok(_) => "plik",
-        Err(_) => "element",
+    // A server path has no drive, so it must not be looked up on the local disk.
+    let kind = match path.is_absolute().then(|| fs::symlink_metadata(path)) {
+        Some(Ok(metadata)) if metadata.is_dir() => "folder",
+        Some(Ok(_)) => "plik",
+        _ => "element",
     };
     format!("{name}, {kind} {}", inside.display())
 }
@@ -32,6 +36,13 @@ impl ProgressReporter {
     /// Called on the way out of nested folders, so the first path is the exact one.
     pub(super) fn note_failure(&mut self, path: &Path) {
         self.failed.get_or_insert_with(|| path.to_path_buf());
+    }
+
+    /// The replaced file is in use, not the copied one.
+    pub(super) fn note_busy_target(&mut self, error: &io::Error, target: &Path) {
+        if transfer_io::cloud_move::is_busy(error) {
+            self.note_failure(target);
+        }
     }
 }
 
@@ -60,6 +71,8 @@ mod tests {
         assert_eq!(progress.failed.as_deref(), Some(locked.as_path()));
         assert!(describe(&source, progress.failed.as_deref(), &error)
             .starts_with("Dokumenty, plik Umowy\\zajęty.docx. Plik jest używany."));
+
+        assert!(label(Path::new("/dane/Umowy"), Some(Path::new("/dane/Umowy/a.txt"))).starts_with("Umowy, element a.txt"));
 
         let mut failed = None;
         assert!(copy_local_item(&source, &root.join("Druga"), None, &mut failed).is_err());
