@@ -316,7 +316,7 @@ Po `Ctrl+D` fokus jest na pierwszym wpisie. NVDA czyta „Sideload, 1” dla fol
 - Backspace – przejdź do folderu nadrzędnego także przy zaznaczonych plikach.
 
 Skoki działają też na listach plików w historii, wynikach wyszukiwania, obserwowanych folderach, plikach nowych i zmienionych oraz odłożonych. Zachowują zaznaczenia i nie przeskakują z końca listy na początek. Na karcie „Odczyt” skróty z klawiszem Alt nadal przesuwają pola w wybranej kolejności.
-- `Alt+Enter` – pokaż właściwości wskazanego pliku lub folderu.
+- `Alt+Enter` – pokaż właściwości wskazanego pliku, folderu lub dysku. Na liście lokalizacji Windows pokazuje w nich pojemność dysku i wolne miejsce.
 - Strzałka w lewo na pliku – odczytaj wartości, takie jak „12,4 MB”, „48 na 27 pikseli” lub „520 znaków”. Dla lokalnych plików dostępne są też miejsce na dysku i parametry audio. Strzałka w lewo podaje liczbę znaków ze spacjami oraz wyrazów w tekście, treści DOCX i rozdziałach EPUB. W PDF liczy odczytany tekst i informuje o OCR lub nieodczytanych stronach. Dla zwykłego tekstu liczy końce wierszy i pomija BOM.
 - Strzałka w lewo na lokalnym pliku EXE – odczytaj firmę wpisaną w metadanych, podpisującego i wynik lokalnej weryfikacji Authenticode. Amiga rozróżnia podpis osadzony, podpis katalogowy Windows, brak podpisu i błąd weryfikacji. Naciśnięcie nie uruchamia pliku. Podpis jest sprawdzany na żądanie, także w listach wyników z tym skrótem.
 - Shift+Enter – wybierz aplikację do otwarcia pliku pod kursorem. Wybór dotyczy bieżącego pliku nawet wtedy, gdy zaznaczono inne pliki.

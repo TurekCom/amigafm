@@ -331,7 +331,7 @@ impl AppState {
             PanelAction::HistoryForward => "Przejdź dalej w historii aktywnego panelu",
             PanelAction::RecentFiles => "Pokaż ostatnio otwierane w Amiga FM pliki dostępne dla Windows. Enter otwiera plik, Ctrl+Enter przechodzi do folderu, a Delete usuwa wpis z historii",
             PanelAction::ChangedFiles => "Pokaż ostatnie pliki z indeksu Windows i chmur lub zapisane wyniki obserwowanych folderów. F5 odświeża listę w tle. Obie listy obsługują filtry, zaznaczenia i operacje na plikach. F1 podaje dostępne skróty. Ctrl+Enter przechodzi do folderu. W obserwowanych folderach Delete ukrywa wpis historii",
-            PanelAction::Properties => "Pokaż właściwości pliku lub folderu",
+            PanelAction::Properties => "Pokaż właściwości pliku, folderu lub dysku",
             PanelAction::FileDetails if self.panels[panel_index].selected_entry().is_some_and(|entry| {
                 file_details::can_inspect_folder(entry, &self.panels[panel_index].location)
             }) => file_details::folder_help(self.view_options),
@@ -442,9 +442,9 @@ impl AppState {
             PanelAction::Properties
                 if archive
                     || self.remote_location_for_panel(panel_index).is_some()
-                    || self.current_single_target(panel_index).is_err() =>
+                    || self.properties_target(panel_index).is_err() =>
             {
-                Some("Wybierz jeden lokalny plik lub folder")
+                Some("Wybierz jeden lokalny plik, folder lub dysk")
             }
             PanelAction::FavoriteSlot(digit)
                 if self.settings.favorites.assigned_to(digit).is_none() =>
@@ -722,7 +722,7 @@ impl AppState {
             IDM_ADMIN_APP => !admin_launch::elevated(),
             IDM_ADMIN_PROGRAM => self.admin_program(panel_index).is_some(),
             IDM_TERMINAL => self.terminal_command(panel_index).is_some(),
-            IDM_PROPERTIES => local && self.current_single_target(panel_index).is_ok(),
+            IDM_PROPERTIES => local && self.properties_target(panel_index).is_ok(),
             IDM_PERMISSIONS => {
                 if local {
                     self.current_single_target(panel_index).is_ok()
@@ -1303,6 +1303,29 @@ mod tests {
             DeleteObject(app.font as _);
             DeleteObject(app.background_brush as _);
         }
+    }
+
+    #[test]
+    fn properties_are_available_for_drives_but_not_for_other_locations() {
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        let panel = &mut app.panels[0];
+        panel.location = PanelLocation::Drives;
+        panel.entries = vec![
+            PanelEntry::drive(PathBuf::from("C:\\")),
+            PanelEntry::network_placeholder(),
+            PanelEntry::favorites_root(),
+        ];
+        panel.filter.rebuild(&panel.entries);
+        for (row, available) in [(0, true), (1, false), (2, false)] {
+            app.panels[0].selected = row;
+            assert_eq!(app.action_unavailable(0, PanelAction::Properties).is_none(), available);
+            assert_eq!(app.menu_command_available(0, IDM_PROPERTIES), available);
+        }
+        app.panels[0].selected = 0;
+        assert_eq!(app.properties_target(0).unwrap(), Path::new("C:\\"));
+        // Only properties: a drive is still not a target of file operations.
+        assert!(app.current_targets(0).is_err());
+        assert!(app.action_unavailable(0, PanelAction::DeletePermanently).is_some());
     }
 
     #[test]
