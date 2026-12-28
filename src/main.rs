@@ -179,7 +179,7 @@ use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
     CMF_CANRENAME, CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, DefSubclassProc,
     RemoveWindowSubclass, SEE_MASK_NOCLOSEPROCESS, SHBindToParent, SHELLEXECUTEINFOW,
-    SHOP_FILEPATH, SHObjectProperties, SLGP_UNCPRIORITY,
+    SHOP_FILEPATH, SHObjectProperties, SLGP_UNCPRIORITY, SLR_NO_UI, SLR_NOSEARCH, SLR_NOUPDATE,
     SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass, ShellExecuteExW,
     ShellLink,
 };
@@ -5865,28 +5865,36 @@ impl AppState {
         };
 
         if is_windows_shortcut_path(&path) {
-            match resolve_windows_shortcut(&path) {
-                Ok(target) => {
-                    if local_path_is_directory(&target) {
-                        self.enter_directory(panel_index, target.clone());
-                        self.notify(format!("otwieram skrót do {}", display_name(&target)));
-                    } else {
-                        match self.open_and_record_local_file(&target) {
-                            Ok(()) => {
-                                self.notify_extra_action(format!("otwieram skrót do {}", display_name(&target)))
-                            }
-                            Err(error) => self.report_error(error),
-                        }
-                    }
+            // Shortcuts to Windows apps and system folders have no path. Windows opens them itself.
+            let target = resolve_windows_shortcut(&path).ok();
+            if let Some(target) = &target {
+                if local_path_is_directory(target) {
+                    self.enter_directory(panel_index, target.clone());
+                    self.notify(format!("otwieram skrót do {}", display_name(target)));
                     return;
                 }
-                Err(error) => {
-                    self.notify_non_interrupting(format!(
-                        "nie udało się odczytać skrótu, otwieram normalnie: {error}"
+                if shortcut_target_missing(target) {
+                    self.report_error(format!(
+                        "Skrót {} nie działa, bo jego cel nie istnieje: {}",
+                        display_name(&path), target.display()
                     ));
+                    return;
                 }
             }
         }
+            // The shortcut itself also keeps the arguments, the working folder and the administrator flag.
+            match admin_launch::open(self.hwnd, &path) {
+                Ok(()) => {
+                    let target = target.unwrap_or(path);
+                    if target.is_file() {
+                        self.record_local_file_open(&target);
+                    }
+                    self.notify_extra_action(format!("otwieram skrót do {}", display_name(&target)));
+                }
+                Err(error) if admin_launch::cancelled(&error) => {}
+                Err(error) => self.report_error(format!("Nie można otworzyć skrótu {}. {error}", display_name(&path))),
+            }
+            return;
 
         if let Some(target) = entry.link_target {
             if local_path_is_directory(&target) {
@@ -16571,7 +16579,7 @@ struct IShellLinkWVtbl {
     get_icon_location: usize,
     set_icon_location: usize,
     set_relative_path: usize,
-    resolve: usize,
+    resolve: unsafe extern "system" fn(this: *mut c_void, owner: HWND, flags: u32) -> i32,
     set_path: usize,
 }
 
@@ -16795,29 +16803,40 @@ fn resolve_windows_shortcut(path: &Path) -> io::Result<PathBuf> {
             )));
         }
 
-        let mut target = vec![0u16; 32768];
         let shell_link_vtable = *(shell_link.as_ptr() as *mut *const IShellLinkWVtbl);
-        let get_result = ((*shell_link_vtable).get_path)(
-            shell_link.as_ptr(),
-            target.as_mut_ptr(),
-            target.len() as i32,
-            null_mut(),
-            SLGP_UNCPRIORITY as u32,
-        );
-        if get_result < 0 {
-            return Err(io::Error::other(format!(
-                "nie udało się odczytać celu skrótu: 0x{get_result:08X}"
-            )));
-        }
+        let read_target = || {
+            let mut target = vec![0u16; 32768];
+            let get_result = ((*shell_link_vtable).get_path)(
+                shell_link.as_ptr(),
+                target.as_mut_ptr(),
+                target.len() as i32,
+                null_mut(),
+                SLGP_UNCPRIORITY as u32,
+            );
+            if get_result < 0 {
+                return Err(io::Error::other(format!(
+                    "nie udało się odczytać celu skrótu: 0x{get_result:08X}"
+                )));
+            }
 
-        let len = target
-            .iter()
-            .position(|ch| *ch == 0)
-            .unwrap_or(target.len());
-        if len == 0 {
-            return Err(io::Error::other("skrót nie zawiera celu pliku"));
+            let len = target
+                .iter()
+                .position(|ch| *ch == 0)
+                .unwrap_or(target.len());
+            if len == 0 {
+                return Err(io::Error::other("skrót nie zawiera celu pliku"));
+            }
+            Ok(PathBuf::from(String::from_utf16_lossy(&target[..len])))
+        };
+        let target = read_target()?;
+        if shortcut_target_missing(&target) {
+            // Windows can find a target that was moved, but must not ask or search the disk for it.
+            const FLAGS: u32 = (SLR_NO_UI | SLR_NOUPDATE | SLR_NOSEARCH) as u32 | 1000 << 16;
+            if ((*shell_link_vtable).resolve)(shell_link.as_ptr(), null_mut(), FLAGS) == 0 {
+                return read_target();
+            }
         }
-        Ok(PathBuf::from(String::from_utf16_lossy(&target[..len])))
+        Ok(target)
     }
 }
 
@@ -16890,6 +16909,11 @@ fn resolve_remote_link_target(
             let entry = client.stat(&target)?;
             if entry.metadata().is_symlink() {
                 if let Some(next_target) = &entry.metadata().symlink {
+// Other errors, such as no access, do not prove that the target is gone.
+fn shortcut_target_missing(target: &Path) -> bool {
+    target.is_absolute() && target.symlink_metadata().is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
                     target = resolve_remote_symlink_path(&target, next_target);
                     continue;
                 }
@@ -25456,6 +25480,60 @@ mod tests {
 #[test]
 #[ignore = "Tworzy i zamyka okna wyłącznie na oddzielnym pulpicie testowym"]
 fn rename_edit_keeps_name_on_type_tab_escape_and_reopen() {
+    fn private_window_station() -> bool {
+        use windows_sys::Win32::System::StationsAndDesktops::{GetProcessWindowStation, GetUserObjectInformationW, UOI_NAME};
+        let mut name = [0u16; 64];
+        unsafe {
+            GetUserObjectInformationW(GetProcessWindowStation() as _, UOI_NAME, name.as_mut_ptr().cast(), 126, null_mut());
+        }
+        !String::from_utf16_lossy(&name).starts_with("WinSta0")
+    }
+
+    #[test]
+    fn shortcut_keeps_its_arguments_and_folder_and_a_broken_one_is_recognized() {
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink as NewLink};
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER as INPROC, CoCreateInstance as create, IPersistFile};
+        use windows::core::{HSTRING, Interface};
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+        let _com = unsafe { ComApartment::new().unwrap() };
+        let shortcut = |name: &str, target: &Path, arguments: &str| unsafe {
+            let link: IShellLinkW = create(&NewLink, None, INPROC).unwrap();
+            link.SetPath(&HSTRING::from(target)).unwrap();
+            link.SetArguments(&HSTRING::from(arguments)).unwrap();
+            link.SetWorkingDirectory(&HSTRING::from(root.as_path())).unwrap();
+            link.SetShowCmd(windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE).unwrap();
+            let path = root.join(name);
+            link.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(path.as_path()), true).unwrap();
+            path
+        };
+        let shell = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+        let program = shortcut("program.lnk", &shell, "/c echo argument>wynik.txt");
+        assert_eq!(resolve_windows_shortcut(&program).unwrap().file_name().unwrap().to_ascii_lowercase(), "cmd.exe");
+        // A console program cannot start on the private window station of some test runs.
+        if private_window_station() {
+            eprintln!("The shortcut was not started: no interactive window station.");
+        } else {
+            admin_launch::open(null_mut(), &program).unwrap();
+            let result = root.join("wynik.txt");
+            let started = Instant::now();
+            while !fs::read_to_string(&result).is_ok_and(|text| text.contains("argument")) {
+                assert!(started.elapsed() < Duration::from_secs(20), "the shortcut did not run");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        let folder = root.join("Folder");
+        fs::create_dir(&folder).unwrap();
+        let to_folder = shortcut("folder.lnk", &folder, "");
+        assert!(local_path_is_directory(&resolve_windows_shortcut(&to_folder).unwrap()));
+        let moved = root.join("Przeniesiony");
+        let missing = shortcut("brak.lnk", &moved.join("plik.txt"), "");
+        assert!(shortcut_target_missing(&resolve_windows_shortcut(&missing).unwrap()));
+        assert!(!shortcut_target_missing(&shell));
+    }
+
     use std::{thread, time::Duration};
     use windows_sys::Win32::System::StationsAndDesktops::{
         CloseDesktop, CreateDesktopW, SetThreadDesktop, DESKTOP_CREATEMENU,
