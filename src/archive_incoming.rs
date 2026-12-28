@@ -170,10 +170,12 @@ impl<'a> Contents<'a> {
             let overlap = self.overlap(&source, &member, cancel)?;
             if overlap.mixed || !overlap.files.is_empty() {
                 match ask(&shown.join(&member), overlap.details(&source))? {
-                    ConflictChoice::Replace if overlap.mixed => return Err(io::Error::other(format!(
-                        "Pod nazwą {} jest w archiwum folder zamiast pliku albo plik zamiast folderu. Nic nie zmieniono",
-                        display_name(&source),
-                    ))),
+                    // Replace chosen for all items must not cost the other answers.
+                    ConflictChoice::Replace if overlap.mixed => {
+                        outcome.skipped += 1;
+                        outcome.blocked.push(display_name(&source));
+                        continue;
+                    }
                     ConflictChoice::Replace => {}
                     ConflictChoice::KeepBoth => {
                         root.member = self.free_name(plan.inside, &root.member, source.is_dir(), &taken)?;
@@ -372,6 +374,8 @@ pub(super) struct Outcome {
     pub(super) moved: HashSet<PathBuf>,
     pub(super) added: usize,
     pub(super) skipped: usize,
+    // Skipped although the user chose to replace them.
+    pub(super) blocked: Vec<String>,
     pub(super) renamed: Vec<PathBuf>,
 }
 
@@ -385,6 +389,11 @@ impl Outcome {
         };
         if self.skipped > 0 {
             text.push_str(&format!(". Pominięto {}", pluralized_elements(self.skipped)));
+        }
+        if !self.blocked.is_empty() {
+            text.push_str(&format!(
+                ". Nie można zastąpić folderu plikiem ani pliku folderem: {}", self.blocked.join(", "),
+            ));
         }
         text
     }
@@ -599,8 +608,17 @@ mod tests {
         fs::remove_dir_all(&photos).unwrap();
         fs::write(&photos, b"file").unwrap();
         let before = fs::read(&path).unwrap();
-        assert!(add_to_existing(&archive, &[photos.clone()], &source, false, &cancel, &mut |_, _| Ok(ConflictChoice::Replace)).is_err());
+        let mut replace = |_: &Path, _| Ok(ConflictChoice::Replace);
+        let result = add_to_existing(&archive, &[photos.clone()], &source, false, &cancel, &mut replace).unwrap();
+        assert_eq!(result.summary(false),
+            "Archiwum pozostało bez zmian. Pominięto 1 element. Nie można zastąpić folderu plikiem ani pliku folderem: Zdjęcia");
         assert_eq!(fs::read(&path).unwrap(), before);
+        // The rest is still replaced, and a skipped source stays also when moving.
+        let result = add_to_existing(&archive, &[plan.clone(), photos.clone()], &source, true, &cancel, &mut replace).unwrap();
+        assert_eq!((result.added, result.skipped, result.moved.len()), (1, 1, 1));
+        assert!(photos.exists() && !plan.exists());
+        assert_eq!(read("Rok/PLAN.txt"), b"older, but longer than the archived one");
+        assert_eq!(read("Rok/Zdjęcia/a.jpg"), b"other photo");
         let result = add_to_existing(&archive, &[photos], &source, false, &cancel, &mut |_, _| Ok(ConflictChoice::Skip)).unwrap();
         assert!(result.history.is_empty());
         assert_eq!(result.summary(false), "Archiwum pozostało bez zmian. Pominięto 1 element");

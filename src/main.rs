@@ -10713,7 +10713,7 @@ impl AppState {
         );
         match outcome {
             Ok(WorkerOutcome::Success) => {
-                let result = std::mem::take(&mut *report.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                let mut result = std::mem::take(&mut *report.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
                 if result.added > 0
                     && let Err(error) = self.refresh_panel_after_mutation(archive_panel_index, None)
                 {
@@ -10736,9 +10736,12 @@ impl AppState {
                 }
                 let count = result.history.len();
                 let kind = if count > 1 { file_undo::Kind::MoveIntoArchive } else { file_undo::Kind::CopyIntoArchive };
-                self.file_undo.record(kind, result.history, count);
+                self.file_undo.record(kind, std::mem::take(&mut result.history), count);
                 if !result.kept.is_empty() {
                     let mut lines = vec!["Archiwum zapisano. Zachowano poniższe źródła.".to_string()];
+                    if result.skipped > 0 {
+                        lines.insert(0, format!("{}.", result.summary(move_mode)));
+                    }
                     lines.extend(result.kept);
                     show_info_prompt(self.hwnd, "Wynik przenoszenia do archiwum", lines, Some(&self.nvda));
                 }
