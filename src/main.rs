@@ -21862,7 +21862,8 @@ fn discovered_address(protocol: NetworkProtocol, host: &str, port: u16, secure: 
         _ => return host.to_owned(),
     };
     let scheme = if secure { "https://" } else { "" };
-    if port == default_port {
+    // Port 990 encrypts from the first byte. Our FTPS starts with AUTH TLS on the usual port.
+    if port == default_port || protocol == NetworkProtocol::Ftps && port == 990 {
         format!("{scheme}{host}")
     } else {
         format!("{scheme}{host}:{port}")
@@ -22346,7 +22347,8 @@ fn probe_host_services(host: &str) -> Vec<DiscoveredServer> {
     }
     if let Some(port) = probe_webdav_from_open_ports(host, &open_ports) {
         services.push(DiscoveredServer {
-            host: discovered_address(NetworkProtocol::WebDav, host, port, port == 443),
+            // The probe does not encrypt, so its answer means plain HTTP even on port 443.
+            host: discovered_address(NetworkProtocol::WebDav, host, port, false),
             resolved_name: None,
             protocol: NetworkProtocol::WebDav,
             default_directory: String::new(),

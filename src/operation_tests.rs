@@ -745,14 +745,33 @@ fn opening_a_remote_file_does_not_list_it_as_a_folder() {
 }
 
 #[test]
-fn opening_a_file_reports_the_first_connection_error() {
-    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+fn a_file_check_that_cannot_log_in_connects_only_once() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let remote = NetworkResource {
-        host: closed.to_string(),
+        host: server.local_addr().unwrap().to_string(),
         protocol: NetworkProtocol::Ftp,
         ..Default::default()
     }.as_remote_location().unwrap();
+    server.set_nonblocking(true).unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let stop = done.clone();
+    let fixture = thread::spawn(move || {
+        let mut connections = 0;
+        loop {
+            // Read the flag first, so that a connection made before it is still counted.
+            let last = stop.load(Ordering::Acquire);
+            while server.accept().is_ok() {
+                connections += 1;
+            }
+            if last {
+                return connections;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
     assert!(inspect_remote_target(&remote, Path::new("/plik.txt"), false).is_err());
+    done.store(true, Ordering::Release);
+    assert_eq!(fixture.join().unwrap(), 1);
 }
 
 // Answers each request with the given status and body, then returns the request lines.
