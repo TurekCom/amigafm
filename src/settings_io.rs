@@ -2,9 +2,12 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 const MAX_PROFILE_SIZE: u64 = 8 * 1024 * 1024;
+const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 pub(super) fn recovery_path(profile: &Path) -> PathBuf {
     profile.with_file_name("settings.last-good.json")
@@ -83,7 +86,24 @@ pub(super) fn apply_staged_restore(profile: &Path) -> io::Result<()> {
     fs::rename(staged, profile)
 }
 
-/// Compare with the file itself: another instance could have changed or damaged it.
+/// Held while one window reads and replaces the profile. The file stays, also for the administrator window.
+pub(super) fn lock_profile(profile: &Path) -> io::Result<fs::File> {
+    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(profile.with_file_name("settings.lock"))?;
+    let started = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Err(fs::TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => thread::sleep(Duration::from_millis(20)),
+            Err(fs::TryLockError::WouldBlock) => return Err(io::Error::other(
+                "Drugie okno Amiga FM właśnie zapisuje ustawienia. Spróbuj ponownie.",
+            )),
+            // A redirected profile folder may not support locks. Saving still matters more.
+            Ok(()) | Err(fs::TryLockError::Error(_)) => return Ok(lock),
+        }
+    }
+}
+
+/// Compare with the file itself: it can be damaged even when the settings are the same.
 pub(super) fn write_changed_settings(path: &Path, contents: &[u8]) -> io::Result<()> {
     if fs::read(path).is_ok_and(|saved| saved == contents) {
         return Ok(());
@@ -169,7 +189,7 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_settings_are_not_written_again_but_foreign_changes_are_replaced() {
+    fn unchanged_settings_are_not_written_again_but_a_damaged_file_is_replaced() {
         let directory = tempfile::tempdir().unwrap();
         let settings = directory.path().join("settings.json");
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
@@ -178,8 +198,8 @@ mod tests {
         let before = fs::metadata(&settings).unwrap().modified().unwrap();
         write_changed_settings(&settings, b"saved").unwrap();
         assert_eq!(fs::metadata(&settings).unwrap().modified().unwrap(), before);
-        for foreign in [&b"other"[..], b"\0\0\0\0\0", b""] {
-            fs::write(&settings, foreign).unwrap();
+        for damaged in [&b"sav"[..], b"\0\0\0\0\0", b""] {
+            fs::write(&settings, damaged).unwrap();
             write_changed_settings(&settings, b"saved").unwrap();
             assert_eq!(fs::read(&settings).unwrap(), b"saved");
         }

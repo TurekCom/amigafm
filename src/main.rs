@@ -75,6 +75,7 @@ mod image_conversion;
 mod search_pattern;
 mod recycle_bin;
 mod settings_io;
+mod settings_merge;
 mod sftp_sudo_transfer;
 mod shortcut_bindings;
 mod temp_cleanup;
@@ -3320,6 +3321,7 @@ struct AppState {
     status_hwnd: HWND,
     status_line: String,
     settings_startup_notice: Option<&'static str>,
+    saved_settings: serde_json::Value,
     keyboard_help: bool,
     nvda: NvdaController,
     font: HFONT,
@@ -4427,6 +4429,7 @@ impl AppState {
 
     fn with_settings(mut settings: AppSettings) -> io::Result<Self> {
         settings.migrate_network_profile_ids();
+        let saved_settings = settings_value(&settings)?;
         let fallback_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("C:\\"));
         let (left_location, left_fallback) =
             startup_panel_location(settings.left_panel_location.clone());
@@ -4479,6 +4482,7 @@ impl AppState {
             status_hwnd: null_mut(),
             status_line,
             settings_startup_notice: None,
+            saved_settings,
             keyboard_help: false,
             nvda,
             font,
@@ -4508,7 +4512,8 @@ impl AppState {
         self.settings.discovery_cache = self.discovery_cache.clone();
         self.settings.left_panel_location = Some(self.panels[0].saved_location().clone());
         self.settings.right_panel_location = Some(self.panels[1].saved_location().clone());
-        save_settings_file(&self.settings)
+        self.saved_settings = save_settings_file(&settings_file_path(), &self.settings, &self.saved_settings)?;
+        Ok(())
     }
 
     fn save_settings_or_report(&mut self) {
@@ -17363,9 +17368,17 @@ fn build_measured_progress_lines(
     lines
 }
 
+// Encryption gives a different text each time. Reusing the first one lets a save
+// recognize that a password has not changed.
+static PROTECTED_SECRETS: Mutex<std::collections::BTreeMap<String, String>> = Mutex::new(std::collections::BTreeMap::new());
+
 fn protect_secret(secret: &str) -> io::Result<String> {
     if secret.is_empty() {
         return Ok(String::new());
+    }
+    let mut known = PROTECTED_SECRETS.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(encoded) = known.get(secret) {
+        return Ok(encoded.clone());
     }
     let mut input_bytes = secret.as_bytes().to_vec();
     let input = CRYPT_INTEGER_BLOB {
@@ -17399,6 +17412,7 @@ fn protect_secret(secret: &str) -> io::Result<String> {
     unsafe {
         LocalFree(output.pbData as _);
     }
+    known.insert(secret.to_owned(), encoded.clone());
     Ok(encoded)
 }
 
@@ -17539,6 +17553,7 @@ fn load_settings() -> (AppSettings, Option<&'static str>) {
     let staged = settings_io::restore_path(&path);
     let mut notice = None;
     if staged.exists() {
+        let _lock = settings_io::lock_profile(&path);
         if read_settings_document(&staged).is_ok() && settings_io::apply_staged_restore(&path).is_ok() {
             let snapshot = fs::read(&path).and_then(|bytes| settings_io::write_settings(&settings_io::recovery_path(&path), &bytes));
             notice = Some(if snapshot.is_ok() {
@@ -17550,32 +17565,39 @@ fn load_settings() -> (AppSettings, Option<&'static str>) {
             notice = Some("Nie udało się wczytać wybranej konfiguracji");
         }
     }
-    let backup = || read_settings_document(&settings_io::recovery_path(&path));
-    let document = match read_settings_document(&path) {
+    match read_current_settings(&path) {
+        Ok((settings, problem)) => (settings, notice.or(problem)),
+        Err(_) => (AppSettings::default(), notice.or_else(|| path.exists().then_some("Nie można odczytać ustawień Amiga FM"))),
+    }
+}
+
+/// The settings on disk, or the last good copy when the file is missing or damaged.
+fn read_current_settings(path: &Path) -> io::Result<(AppSettings, Option<&'static str>)> {
+    let mut notice = None;
+    let backup = || read_settings_document(&settings_io::recovery_path(path));
+    let document = match read_settings_document(path) {
         Ok(current) => {
-            if notice.is_none() && current.get("keyboard_shortcuts_version").is_none()
+            if current.get("keyboard_shortcuts_version").is_none()
                 && let Ok(previous) = backup()
             {
                 let mut merged = current.clone();
                 if settings_io::restore_legacy_fields(&mut merged, &previous)
                     && let Ok(recovered) = serde_json::from_value::<PersistedAppSettings>(merged)
                 {
-                    return (recovered.into_runtime(), Some("Odzyskano ustawienia pominięte przez starszą wersję Amiga FM"));
+                    return Ok((recovered.into_runtime(), Some("Odzyskano ustawienia pominięte przez starszą wersję Amiga FM")));
                 }
             }
             current
         }
-        Err(_) => match backup() {
-            Ok(previous) => {
-                notice = notice.or(Some("Wczytano ostatnią działającą kopię ustawień"));
-                previous
-            }
-            Err(_) => return (AppSettings::default(), notice.or_else(|| path.exists().then_some("Nie można odczytać ustawień Amiga FM"))),
-        },
+        Err(_) => {
+            let previous = backup()?;
+            notice = Some("Wczytano ostatnią działającą kopię ustawień");
+            previous
+        }
     };
     let settings = serde_json::from_value::<PersistedAppSettings>(document)
         .map(PersistedAppSettings::into_runtime).unwrap_or_default();
-    (settings, notice)
+    Ok((settings, notice))
 }
 
 fn read_settings_document(path: &Path) -> io::Result<serde_json::Value> {
@@ -17635,16 +17657,36 @@ impl PersistedAppSettings {
     }
 }
 
-fn save_settings_file(settings: &AppSettings) -> io::Result<()> {
-    let path = settings_file_path();
+/// Write what changed since `saved`, the state this window loaded or saved last,
+/// and keep what another window has saved meanwhile. Returns the new saved state.
+fn save_settings_file(path: &Path, settings: &AppSettings, saved: &serde_json::Value) -> io::Result<serde_json::Value> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let persisted = persist_app_settings(settings)?;
+    let mine = settings_value(settings)?;
+    let _lock = settings_io::lock_profile(path)?;
+    let mut merged = None;
+    if let Ok((mut current, _)) = read_current_settings(path) {
+        // An old file has no connection identifiers yet. Use the ones given by this window.
+        for resource in current.network_resources.iter_mut().filter(|resource| resource.profile_id.is_empty()) {
+            if let Some(known) = settings.network_resources.iter().find(|known| known.stable_key() == resource.stable_key()) {
+                resource.profile_id.clone_from(&known.profile_id);
+            }
+        }
+        let document = settings_merge::merge(saved, &mine, &settings_value(&current)?);
+        // Loading applies the usual limits and settles keys assigned in both windows.
+        merged = Some(serde_json::from_value::<PersistedAppSettings>(document).map_err(io::Error::other)?.into_runtime());
+    }
+    let persisted = persist_app_settings(merged.as_ref().unwrap_or(settings))?;
     let contents = serde_json::to_string_pretty(&persisted)
         .map_err(|error| io::Error::other(error.to_string()))?;
-    settings_io::write_changed_settings(&path, contents.as_bytes())?;
-    settings_io::write_changed_settings(&settings_io::recovery_path(&path), contents.as_bytes())
+    settings_io::write_changed_settings(path, contents.as_bytes())?;
+    settings_io::write_changed_settings(&settings_io::recovery_path(path), contents.as_bytes())?;
+    Ok(mine)
+}
+
+fn settings_value(settings: &AppSettings) -> io::Result<serde_json::Value> {
+    serde_json::to_value(persist_app_settings(settings)?).map_err(io::Error::other)
 }
 
 fn persist_app_settings(settings: &AppSettings) -> io::Result<PersistedAppSettings> {
@@ -25280,6 +25322,68 @@ mod tests {
             let favorite = restored.favorites.assigned_to(1).unwrap();
             assert_eq!(remote_shell_path(&favorite.path), "/Żółć %20");
         }
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_settings_and_a_damaged_file_is_repaired() {
+        struct Window { path: PathBuf, settings: AppSettings, saved: serde_json::Value }
+        impl Window {
+            fn open(path: &Path) -> Self {
+                let mut settings = read_current_settings(path).map(|(settings, _)| settings).unwrap_or_default();
+                settings.migrate_network_profile_ids();
+                Self { path: path.to_owned(), saved: settings_value(&settings).unwrap(), settings }
+            }
+            fn save(&mut self) {
+                self.saved = save_settings_file(&self.path, &self.settings, &self.saved).unwrap();
+            }
+        }
+        let connection = |host: &str, password: &str| {
+            let mut resource = NetworkResource { host: host.into(), password: password.into(), ..Default::default() };
+            resource.ensure_profile_id();
+            resource
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profil").join("settings.json");
+        let mut first = Window::open(&path);
+        first.settings.favorites.directories = vec!["C:\\Stary".into(), "C:\\Wspólny".into()];
+        first.settings.network_resources = vec![connection("stary", "hasło"), connection("wspolny", "tajne")];
+        first.save();
+
+        let mut second = Window::open(&path);
+        second.settings.favorites.directories = vec!["C:\\Nowy".into(), "C:\\Wspólny".into()];
+        second.settings.network_resources.remove(0);
+        second.settings.network_resources.push(connection("nowy", "tajne"));
+        second.settings.keyboard_shortcuts.replace(PanelAction::Rename, Vec::new());
+        second.settings.check_updates_on_start = !second.settings.check_updates_on_start;
+        second.save();
+        second.save();
+        // The first window still has its old lists.
+        first.settings.favorites.files.push("C:\\Plik.txt".into());
+        first.settings.network_resources[1].sudo_password = "sudo".into();
+        first.settings.view_options.show_size = true;
+        first.save();
+        second.save();
+
+        let result = Window::open(&path).settings;
+        assert_eq!(result.favorites.directories, [PathBuf::from("C:\\Nowy"), PathBuf::from("C:\\Wspólny")]);
+        assert_eq!(result.favorites.files, [PathBuf::from("C:\\Plik.txt")]);
+        assert_eq!(result.network_resources.iter()
+            .map(|resource| (resource.host.as_str(), resource.password.as_str(), resource.sudo_password.as_str())).collect::<Vec<_>>(),
+            [("wspolny", "tajne", "sudo"), ("nowy", "tajne", "")]);
+        assert!(result.keyboard_shortcuts.has_override(PanelAction::Rename));
+        assert!(result.view_options.show_size);
+        assert_eq!(result.check_updates_on_start, second.settings.check_updates_on_start);
+
+        let good = fs::read(&path).unwrap();
+        assert_eq!(fs::read(settings_io::recovery_path(&path)).unwrap(), good);
+        fs::write(&path, b"\0\0\0").unwrap();
+        first.save();
+        assert_eq!(Window::open(&path).settings.favorites.directories, result.favorites.directories);
+        for damaged in [path.clone(), settings_io::recovery_path(&path)] {
+            fs::write(damaged, b"{").unwrap();
+        }
+        first.save();
+        assert_eq!(Window::open(&path).settings.favorites.files, [PathBuf::from("C:\\Plik.txt")]);
     }
 
     #[test]
