@@ -389,6 +389,8 @@ const WM_UPDATE_PANEL_FILTER: u32 = WM_APP + 13;
 const WM_REMOTE_EDIT_EVENT: u32 = WM_APP + 14;
 const PROGRESS_SHOW_TIMER: usize = 1;
 const PROGRESS_OPEN_DELAY_MS: u32 = 700;
+// After this time the outcome has been heard before a slow listing arrives.
+const RESULT_SPEECH_LIMIT: Duration = Duration::from_secs(3);
 const WM_CUT_MSG: u32 = 0x0300;
 const WM_COPY_MSG: u32 = 0x0301;
 const WM_PASTE_MSG: u32 = 0x0302;
@@ -3325,6 +3327,8 @@ struct AppState {
     cloud_folders: cloud_folders::Snapshot,
     file_undo: file_undo::History,
     remote_edits: remote_edit::Sessions,
+    // The outcome of the last operation, until the list it changed is read again.
+    result_speech: Option<(String, Instant)>,
 }
 
 struct ProgressReporter {
@@ -4482,6 +4486,7 @@ impl AppState {
             cloud_folders: cloud_folders::Snapshot::default(),
             file_undo: file_undo::History::default(),
             remote_edits: remote_edit::Sessions::default(),
+            result_speech: None,
         })
     }
 
@@ -4958,6 +4963,30 @@ impl AppState {
         self.nvda.speak_non_interrupting(&message);
     }
 
+    // Reports the outcome of an operation that has just requested a new listing.
+    // Reading that listing stops speech, so it has to repeat the outcome.
+    fn notify_result(&mut self, message: impl Into<String>) {
+        let message = error_text::for_display(message);
+        self.keep_result_speech(&message);
+        self.notify_non_interrupting(message);
+    }
+
+    fn keep_result_speech(&mut self, message: &str) {
+        let earlier = self.take_result_speech();
+        self.result_speech = Some((after_result(earlier, message), Instant::now()));
+    }
+
+    fn take_result_speech(&mut self) -> Option<String> {
+        self.result_speech.take().filter(|(_, at)| at.elapsed() < RESULT_SPEECH_LIMIT).map(|(text, _)| text)
+    }
+
+    fn notify_extra_result(&mut self, message: &str) {
+        if self.view_options.announce_extra_actions {
+            self.keep_result_speech(message);
+        }
+        self.notify_extra_action(message);
+    }
+
     fn notify_extra_action(&mut self, message: impl Into<String>) {
         if self.view_options.announce_extra_actions {
             self.notify_non_interrupting(message);
@@ -4999,7 +5028,8 @@ impl AppState {
     fn announce_selection(&mut self) {
         let message = self.panels[self.active_panel].selection_announcement(self.view_options);
         self.set_status(self.navigation_status(&message));
-        self.nvda.speak(&message);
+        let result = self.take_result_speech();
+        self.nvda.speak(&after_result(result, &message));
         unsafe {
             self.update_media_preview_for_focus();
         }
@@ -5397,7 +5427,9 @@ impl AppState {
                             self.notify_non_interrupting(count);
                         }
                     } else if let Some(search) = &self.panels[message.panel_index].search_state {
-                        self.notify(search.report.announcement(matches));
+                        let found = search.report.announcement(matches);
+                        let result = self.take_result_speech();
+                        self.notify(after_result(result, &found));
                     } else {
                         self.announce_selection();
                         if let Some(count) = self.panels[message.panel_index].folder_count_announcement(self.view_options) {
@@ -5499,6 +5531,7 @@ impl AppState {
     }
 
     unsafe fn handle_panel_action(&mut self, panel_index: usize, action: PanelAction) {
+        self.result_speech = None;
         self.commit_name_jump(panel_index, false);
         self.panels[panel_index].name_jump.reset();
         self.activate_panel(panel_index, matches!(action, PanelAction::SwitchPanel));
@@ -7703,7 +7736,7 @@ impl AppState {
             self.remember_transfer_directory(&destination_dir, destination_remote.as_ref());
             if show_prompt && targets.len() > 1 && committed.len() == targets.len() {
                 let verb = if move_mode { "Przeniesiono" } else { "Skopiowano" };
-                self.notify_non_interrupting(format!("{verb}. {}", pluralized_elements(committed.len())));
+                self.notify_result(format!("{verb}. {}", pluralized_elements(committed.len())));
             }
         }
         committed
@@ -8916,11 +8949,11 @@ impl AppState {
             }
         }
         match outcome {
-            WorkerOutcome::Success => self.notify_non_interrupting(archive_extraction_summary(
+            WorkerOutcome::Success => self.notify_result(archive_extraction_summary(
                 "Wypakowywanie ukończone.",
                 tally,
             )),
-            WorkerOutcome::Canceled => self.notify(archive_extraction_summary(
+            WorkerOutcome::Canceled => self.notify_result(archive_extraction_summary(
                 "Wypakowywanie anulowane.",
                 tally,
             )),
@@ -9142,7 +9175,7 @@ impl AppState {
                         }
                     }
                 }
-                self.notify_non_interrupting("tworzenie archiwum ukończone".to_string());
+                self.notify_result("tworzenie archiwum ukończone");
             }
             WorkerOutcome::Canceled => self.notify("anulowano"),
             WorkerOutcome::Error(message) => self.report_error(message),
@@ -9224,7 +9257,7 @@ impl AppState {
         match outcome {
             Ok(WorkerOutcome::Success) => {
                 let _ = self.refresh_and_keep(panel_index, Some(&output));
-                self.notify_non_interrupting("łączenie archiwum ukończone".to_string());
+                self.notify_result("łączenie archiwum ukończone");
             }
             Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
             Ok(WorkerOutcome::Error(message)) => self.report_error(message),
@@ -9356,7 +9389,7 @@ impl AppState {
         match outcome {
             Ok(WorkerOutcome::Success) => {
                 let _ = self.refresh_and_keep(panel_index, Some(&output));
-                self.notify_non_interrupting("Suma kontrolna została utworzona".to_string());
+                self.notify_result("Suma kontrolna została utworzona");
             }
             Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
             Ok(WorkerOutcome::Error(message)) => self.report_error(message),
@@ -10163,11 +10196,11 @@ impl AppState {
         }
         match outcome {
             Ok(WorkerOutcome::Success) if completed_count > 1 => {
-                self.notify_non_interrupting(format!("Przeniesiono do Kosza Windows. {}", pluralized_elements(completed_count)));
+                self.notify_result(format!("Przeniesiono do Kosza Windows. {}", pluralized_elements(completed_count)));
             }
-            Ok(WorkerOutcome::Success) => self.notify_extra_action("Przeniesiono do Kosza Windows"),
+            Ok(WorkerOutcome::Success) => self.notify_extra_result("Przeniesiono do Kosza Windows"),
             Ok(WorkerOutcome::Canceled) if completed_count > 0 => {
-                self.notify_non_interrupting("Anulowano. Część pozycji przeniesiono do Kosza Windows");
+                self.notify_result("Anulowano. Część pozycji przeniesiono do Kosza Windows");
             }
             Ok(WorkerOutcome::Canceled) => self.notify("anulowano"),
             Ok(WorkerOutcome::Error(message)) if completed_count > 0 => {
@@ -10295,12 +10328,12 @@ impl AppState {
                 if let Err(error) = targets.iter().try_for_each(|target| validate_path_removed(target)) {
                     self.report_error(error);
                 } else if targets.len() > 1 && deleted.removed.len() == targets.len() {
-                    self.notify_non_interrupting(format!("Usunięto trwale. {}", pluralized_elements(deleted.removed.len())));
+                    self.notify_result(format!("Usunięto trwale. {}", pluralized_elements(deleted.removed.len())));
                 } else {
-                    self.notify_extra_action("Usunięto trwale");
+                    self.notify_extra_result("Usunięto trwale");
                 }
             }
-            Some(Ok(false)) if deleted.changed => self.notify("Anulowano. Część pozycji usunięto trwale"),
+            Some(Ok(false)) if deleted.changed => self.notify_result("Anulowano. Część pozycji usunięto trwale"),
             Some(Ok(false)) => self.notify("anulowano"),
             Some(Err(error)) => self.report_error(error),
             None => {}
@@ -10416,13 +10449,13 @@ impl AppState {
             return;
         }
         match result {
-            Ok(()) => self.notify_extra_action("Usunięto z serwera"),
+            Ok(()) => self.notify_extra_result("Usunięto z serwera"),
             Err(error) if is_canceled_io_error(&error) && deleted.changed => {
-                self.notify("Anulowano. Część pozycji usunięto z serwera");
+                self.notify_result("Anulowano. Część pozycji usunięto z serwera");
             }
             // A command stopped halfway does not say what it has removed.
             Err(error) if is_canceled_io_error(&error) && deleted.uncertain => {
-                self.notify("Anulowano. Część pozycji mogła zostać usunięta z serwera");
+                self.notify_result("Anulowano. Część pozycji mogła zostać usunięta z serwera");
             }
             Err(error) if is_canceled_io_error(&error) => self.notify("anulowano"),
             Err(error) if deleted.changed => self.report_error(format!("Część pozycji usunięto z serwera. {error}")),
@@ -13945,6 +13978,7 @@ unsafe extern "system" fn progress_dialog_proc(
                             if !should_auto_close_retryable && !speech.is_empty() {
                                 if let Some(app) = numbered_choices::owner_app(owner) {
                                     app.nvda.speak(&speech);
+                                    app.keep_result_speech(&speech);
                                 }
                             }
                             return 0;
@@ -22476,6 +22510,13 @@ fn speak_mark_change(nvda: &NvdaController, options: ViewOptions, status: &str) 
     }
     if options.braille_mark_changes {
         nvda.braille_message(status);
+    }
+}
+
+fn after_result(result: Option<String>, message: &str) -> String {
+    match result {
+        Some(result) => format!("{}. {message}", result.trim_end_matches('.')),
+        None => message.to_owned(),
     }
 }
 

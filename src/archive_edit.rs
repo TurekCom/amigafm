@@ -276,7 +276,7 @@ impl AppState {
         if let Err(error) = self.refresh_after_deletion(panel, &targets.into_iter().collect()) {
             self.report_error(error);
         }
-        self.notify_extra_action("Usunięto z archiwum");
+        self.notify_extra_result("Usunięto z archiwum");
     }
 }
 
