@@ -498,11 +498,11 @@ impl<'a> SudoTransfer<'a> {
                 self.rename_new(&moved, source)?;
                 return Err(error);
             }
-            // From here on the source only goes away. A check between sudo and su would leave it hidden.
+            // The source is already hidden, so a canceled removal still has time to refuse sudo and try su.
             exec_sftp_sudo_command_with(
                 self.resource,
                 &format!("rm -rf --one-file-system -- {}", quoted(&moved)),
-                |command| self.exec_with_grace(with_pulse(command), Duration::ZERO),
+                |command| self.exec_with_grace(with_pulse(command), SSH_CLEANUP_GRACE),
             )?;
             Ok(())
         })();
