@@ -6624,6 +6624,9 @@ impl AppState {
         let status = status.into();
         self.set_status(status.clone());
         speak_mark_change(&self.nvda, self.view_options, &status);
+        if self.view_options.speak_mark_changes {
+            self.window_speech = Some((status, Instant::now()));
+        }
     }
 
     unsafe fn toggle_mark(&mut self, panel_index: usize) {
@@ -14965,7 +14968,8 @@ unsafe fn speak_after_opening(window: HWND, nvda: &NvdaController, text: &str) {
 
 unsafe extern "system" fn speak_in_window(window: HWND, _: u32, timer: usize, _: u32) {
     KillTimer(window, timer);
-    if let Some((_, nvda, text)) = WINDOW_SPEECH.take().filter(|(owner, ..)| *owner == window) {
+    let speech = WINDOW_SPEECH.with_borrow_mut(|speech| speech.take_if(|(owner, ..)| *owner == window));
+    if let Some((_, nvda, text)) = speech {
         nvda.speak_non_interrupting(&text);
     }
 }

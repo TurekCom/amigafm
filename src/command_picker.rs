@@ -708,6 +708,7 @@ unsafe fn show_dialog<'a>(
         }
     }
     ShowWindow(hwnd, SW_SHOW);
+    let mut guidance = None;
     if let Some(row) = preferred.and_then(|target| {
         state
             .visible
@@ -722,10 +723,8 @@ unsafe fn show_dialog<'a>(
             || matches!(mode, Mode::WatchedFolders | Mode::WideSearchScope) || mode.selection_help().is_some())
     {
         SetFocus(state.list);
-        if options.announcement.is_some() {
-            // The keys were given when the list opened for the first time.
-        } else if mode.numbered() && !matches!(mode, Mode::TransferDestinations { .. }) {
-            state.nvda.speak_non_interrupting(&format!(
+        if mode.numbered() && !matches!(mode, Mode::TransferDestinations { .. }) {
+            guidance = Some(format!(
                 "{} Alt+S lub Shift+Tab przechodzi do pola szukania.",
                 numbered_choices::instruction(state.entries.len(), state.require_enter),
             ));
@@ -735,20 +734,24 @@ unsafe fn show_dialog<'a>(
             } else {
                 mode.history_keys()
             };
-            state.nvda.speak_non_interrupting(speech);
+            guidance = Some(speech.to_owned());
         }
     } else {
         SetFocus(state.query);
-        state
-            .nvda
-            .speak_non_interrupting(&format!("{}, pole edycji", mode.input_label()));
+        guidance = Some(format!("{}, pole edycji", mode.input_label()));
     }
 
     if let Some(announcement) = state.favorite_list.as_mut().and_then(|list| list.position.announcement.take()) {
         speak_after_opening(hwnd, state.nvda, &announcement);
     }
-    if let Some(announcement) = options.announcement {
-        speak_after_opening(hwnd, state.nvda, announcement);
+    // The message comes before the keys, which may already be known.
+    match (options.announcement, guidance) {
+        (Some(announcement), Some(guidance)) => {
+            speak_after_opening(hwnd, state.nvda, &format!("{}. {guidance}", announcement.trim_end_matches('.')));
+        }
+        (Some(announcement), None) => speak_after_opening(hwnd, state.nvda, announcement),
+        (None, Some(guidance)) => state.nvda.speak_non_interrupting(&guidance),
+        (None, None) => {}
     }
     if options.refresh_index {
         state.start_index_refresh(hwnd);

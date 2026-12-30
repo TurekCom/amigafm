@@ -313,12 +313,14 @@ impl crate::AppState {
             .collect::<Vec<_>>();
         let mut preferred = None;
         loop {
-            match crate::command_picker::show_at(
+            let announcement = self.take_window_speech();
+            match crate::command_picker::show_again_at(
                 self.hwnd,
                 Mode::WebDavCopies,
                 &rows,
                 preferred,
                 &self.nvda,
+                announcement.as_deref(),
             ) {
                 Ok(Some(Target::WebDavCopy { index, .. })) => {
                     let document = &copies[index].document;
@@ -402,7 +404,7 @@ impl crate::AppState {
             );
             match outcome {
                 Ok(WorkerOutcome::Success) => {
-                    self.notify_non_interrupting(format!(
+                    self.notify_in_next_window(format!(
                         "Zapisano osobną kopię na serwerze: {new_name}"
                     ));
                     return;

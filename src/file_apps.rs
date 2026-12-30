@@ -1167,8 +1167,9 @@ impl AppState {
         &mut self, item: &Path, suggested_path: &Path, title: &str, instructions: &str,
     ) -> Option<PathBuf> {
         let mut initial = suggested_path.display().to_string();
+        let mut reason = None;
         loop {
-            let value = show_input_dialog_with_labels(
+            let value = show_input_dialog_again(
                 self.hwnd,
                 InputDialogLabels {
                     title,
@@ -1179,6 +1180,7 @@ impl AppState {
                 },
                 &initial,
                 Some(&self.nvda),
+                reason.take(),
             )?;
             let destination = PathBuf::from(value.trim());
             let filename = destination.file_name().and_then(OsStr::to_str).unwrap_or_default();
@@ -1186,13 +1188,13 @@ impl AppState {
                 || !destination.parent().is_some_and(Path::is_dir)
                 || validate_filename(filename).is_err()
             {
-                self.notify("Podaj pełną ścieżkę kopii w istniejącym folderze");
+                reason = Some("Podaj pełną ścieżkę kopii w istniejącym folderze.");
             } else if file_extension(&destination) != file_extension(item) {
-                self.notify("Zachowaj rozszerzenie pliku źródłowego");
+                reason = Some("Zachowaj rozszerzenie pliku źródłowego.");
             } else {
                 match transfer_io::path_exists(&destination) {
                     Ok(false) => return Some(destination),
-                    Ok(true) => self.notify("Plik docelowy już istnieje. Podaj inną ścieżkę"),
+                    Ok(true) => reason = Some("Plik docelowy już istnieje. Podaj inną ścieżkę."),
                     Err(error) => self.report_error(error),
                 }
             }
