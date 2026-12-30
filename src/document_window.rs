@@ -338,7 +338,11 @@ unsafe fn show_pdf_actions(window: HWND, conversion: Option<&Bindings>, nvda: &N
 
 fn pdf_output_help() -> &'static str {
     if super::markdown_export::Engine::discover().is_some() {
-        "Zapisz PDF jako tekst, HTML, Markdown, dokument Word albo książkę EPUB."
+        if super::office_filter::program().is_some() {
+            "Zapisz PDF jako tekst, HTML, Markdown, dokument Word DOCX lub DOC albo książkę EPUB."
+        } else {
+            "Zapisz PDF jako tekst, HTML, Markdown, dokument Word DOCX albo książkę EPUB."
+        }
     } else {
         "Zapisz PDF jako tekst, HTML lub Markdown. Word i EPUB wymagają lokalnego programu Pandoc."
     }
@@ -970,6 +974,10 @@ mod tests {
 
     #[test]
     fn pdf_preview_actions_are_scoped_to_the_original_pdf_view() {
+        let pandoc = crate::markdown_export::Engine::discover().is_some();
+        let office = crate::office_filter::program().is_some();
+        assert_eq!(pdf_output_help().contains("DOCX"), pandoc);
+        assert_eq!(pdf_output_help().contains(" lub DOC "), pandoc && office);
         let bindings = Bindings::default();
         assert_eq!(command_for_key(0x54, Modifiers::CONTROL, false, true), Some(READ_PDF));
         assert_eq!(command_for_key(0x54, Modifiers::CONTROL, true, false), None);

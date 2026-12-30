@@ -1,5 +1,13 @@
 # Amiga FM
 
+### Konwersja dokumentów Word, OpenDocument i RTF
+
+Alt+Shift+K – wybierz pliki i wspólny format wynikowy. Wybór działa w panelach i w wynikach wyszukiwania.
+
+Dokumenty DOC, ODT i RTF do 16 MiB możesz zapisać jako HTML, Markdown lub TXT, a z odpowiednimi składnikami także jako PDF, DOCX lub EPUB. Do odczytu ODT i RTF jest potrzebny Pandoc. Do konwersji starego DOC wystarczy filtr LibreOffice lub konwerter programu Microsoft Word.
+
+Word 97–2003 (DOC) – format wynikowy dla pozostałych dokumentów, w tym HTML, EPUB i PDF. Wymaga programu Pandoc oraz LibreOffice w standardowej lokalizacji lub w folderze programu w tools/LibreOffice. Konwersja korzysta z osobnego profilu, bez okna i bez otwierania oryginału w pakiecie biurowym. Przy braku składników lista pomija ten format. Układ, złożone style i ilustracje mogą się zmienić. Przy konwersji PDF wynik zależy od tekstu i rozpoznawania skanów.
+
 ### Tekst, kodowanie i wzory
 
 F3 – otwórz podgląd tekstu lub dokumentu.
@@ -430,8 +438,8 @@ W tekstowym podglądzie PDF i przy konwersji Amiga ustala kolejność dwóch wyr
 - Konwersja uruchomiona w F3 zostawia podgląd otwarty. Po zapisie lub anulowaniu wracasz do tego samego dokumentu albo nagrania. Odtwarzacz zachowuje pauzę lub kontynuuje odtwarzanie. Ustawione granice fragmentu pozostają dostępne do zapisu.
 - Gdy pojedynczy plik w folderze Windows ma nieznane rozszerzenie albo nie ma go wcale, `Alt+Shift+K` sprawdza jego zawartość przy dostępnym FFmpeg i FFprobe. Jeśli plik zawiera rozpoznawany dźwięk, Amiga otwiera okno „Konwersja audio”. Escape pozwala przerwać sprawdzanie.
 - `Tab` lub `Alt+Z` w oknie konwersji – przejdź do pola „Zapisz w”. Dla plików z serwera albo archiwum Amiga proponuje lokalny folder drugiego panelu lub Pobrane. „Wpisz ścieżkę folderu…” pozwala wskazać inny folder Windows. Kopiowanie źródeł zaczyna się po zatwierdzeniu formatu i folderu. Wynik otrzymuje nazwę źródłową i nowe rozszerzenie. Przy zajętej nazwie możesz zaznaczyć „Zachowuj obie wersje”.
-- „Markdown (MD)” – zapisz TXT, HTML, DOCX, EPUB lub PDF jako plik Markdown. Działa również dla grupy dokumentów w różnych z tych formatów. Amiga przenosi dostępne nagłówki, listy, linki i tabele. Gdy PDF jest skanem, wynik zawiera tekst rozpoznany przez Windows OCR.
-- „PDF z nawigacją” – zapisz TXT, HTML, Markdown, DOCX lub EPUB jako oznaczony PDF. Nagłówki źródła tworzą zakładki w PDF. Wynik opiera się na widoku czytania Amiga FM i zachowuje dostępne w nim listy, linki oraz tabele. Konwersja korzysta z WebView2 i zapisuje dokument w tle.
+- „Markdown (MD)” – zapisz TXT, HTML, DOCX, DOC, RTF, ODT, EPUB lub PDF jako plik Markdown. Działa również dla grupy dokumentów w różnych z tych formatów. Amiga przenosi dostępne nagłówki, listy, linki i tabele. Gdy PDF jest skanem, wynik zawiera tekst rozpoznany przez Windows OCR.
+- „PDF z nawigacją” – zapisz TXT, HTML, Markdown, DOCX, DOC, ODT, RTF lub EPUB jako oznaczony PDF. Nagłówki źródła tworzą zakładki w PDF. Wynik opiera się na widoku czytania Amiga FM i zachowuje dostępne w nim listy, linki oraz tabele. Konwersja korzysta z WebView2 i zapisuje dokument w tle.
 - `Ctrl+T` w podglądzie PDF lub `Alt+Shift+K` i „HTML” – odczytaj nagłówki, listy, tabele, linki internetowe i odsyłacze wewnętrzne w kolejności zapisanej w oznaczonym PDF, gdy jego struktura jest obsługiwana. Odsyłacz wewnętrzny przenosi na początek strony w widoku tekstowym. Dla pozostałych PDF Amiga odczytuje tekst w kolejności stron i rozpoznaje zeskanowane strony.
 - W PDF bez znaczników Amiga udostępnia zapisane odsyłacze do stron tego samego dokumentu oraz linki HTTP i HTTPS. Jednoznacznie rozpoznany podpis staje się linkiem w treści. Pozostałe odsyłacze są w sekcji „Odsyłacze na stronie”. K w trybie przeglądania NVDA lub Tab przechodzi do linku, a Enter otwiera jego cel. Eksport HTML i Markdown zachowuje te odsyłacze.
 - Jeżeli PDF ma zapisany spis treści, w podglądzie tekstu i w wyeksportowanym HTML pojawia się lista rozdziałów z odsyłaczami do stron. W trybie przeglądania NVDA klawisz K przechodzi do linku, a Enter otwiera jego cel. Tab również przechodzi do odsyłaczy.

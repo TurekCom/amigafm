@@ -194,7 +194,10 @@ fn common_targets(paths: &[&Path]) -> Result<Vec<ConversionTarget>, &'static str
     }
     let audio_count = paths.iter().filter(|path| audio_conversion::supports_input(path)).count();
     if audio_count == 0 {
-        return common_document_targets(paths.iter().copied(), pdf_export::available(), markdown_export::Engine::discover().is_some());
+        let pandoc = markdown_export::Engine::discover().is_some();
+        let office = office_filter::program().is_some();
+        let word = office || legacy_word_preview::Engine::discover().is_some();
+        return document_targets(paths.iter().copied(), pdf_export::available(), pandoc, word, office);
     }
     if audio_count != paths.len() {
         return Err(MIXED_TYPES);
@@ -220,13 +223,29 @@ fn available_targets<T: Copy + PartialEq>(
     }
 }
 
+#[cfg(test)]
 fn common_document_targets<'a>(
+    paths: impl IntoIterator<Item = &'a Path>, pdf: bool, pandoc: bool,
+) -> Result<Vec<ConversionTarget>, &'static str> {
+    document_targets(paths, pdf, pandoc, false, false)
+}
+
+fn document_targets<'a>(
     paths: impl IntoIterator<Item = &'a Path>,
     include_pdf: bool,
     include_pandoc_exports: bool,
+    word_reader: bool,
+    word_writer: bool,
 ) -> Result<Vec<ConversionTarget>, &'static str> {
-    let mut formats = paths.into_iter().map(|path| Format::convertible(path).ok_or(UNSUPPORTED_FORMAT));
+    let mut formats = paths.into_iter().map(|path| match Format::convertible(path) {
+        Some(Format::LegacyWord) if !word_reader => Err("Odczyt DOC wymaga konwertera programu Word lub LibreOffice."),
+        Some(Format::OpenDocument | Format::RichText) if !include_pandoc_exports =>
+            Err("Konwersja ODT i RTF wymaga programu Pandoc."),
+        Some(format) => Ok(format),
+        None => Err(UNSUPPORTED_FORMAT),
+    });
     let first = formats.next().ok_or("Wskaż plik do konwersji.")??;
+    let mut can_export_doc = include_pandoc_exports && word_writer && first != Format::LegacyWord;
     let mut can_export_pdf = include_pdf && first != Format::Pdf;
     let mut can_export_word = include_pandoc_exports && first != Format::Word;
     let mut can_export_epub = include_pandoc_exports && first != Format::Epub;
@@ -235,6 +254,7 @@ fn common_document_targets<'a>(
         let format = format?;
         can_export_pdf &= format != Format::Pdf;
         can_export_word &= format != Format::Word;
+        can_export_doc &= format != Format::LegacyWord;
         can_export_epub &= format != Format::Epub;
         let allowed = format.conversion_targets();
         targets.retain(|target| allowed.contains(target));
@@ -244,6 +264,9 @@ fn common_document_targets<'a>(
     }
     if can_export_word {
         targets.push(ConversionTarget::Word);
+    }
+    if can_export_doc {
+        targets.push(ConversionTarget::LegacyWord);
     }
     if can_export_epub {
         targets.push(ConversionTarget::Epub);
@@ -572,16 +595,34 @@ fn convert_one(
             match settings.target {
                 ConversionTarget::PlainText if settings.clean_pdf=>pdf_import::clean_text(pages),
                 ConversionTarget::PlainText => pdf_import::into_text(&pages),
-                ConversionTarget::Html | ConversionTarget::Word | ConversionTarget::Epub => pdf_import::into_html(title, &pages),
+                ConversionTarget::Html | ConversionTarget::Word | ConversionTarget::LegacyWord | ConversionTarget::Epub => pdf_import::into_html(title, &pages),
                 ConversionTarget::Markdown => pdf_import::into_markdown(title, &pages)?,
                 _ => return Err(io::Error::other("Wybrany format docelowy jest niedostępny dla PDF.")),
             }
         }
-        Format::Word | Format::Epub => {
-            let document = if format == Format::Word {
-                document_preview::from_docx(file, title)
-            } else {
-                document_preview::from_epub(file, title)
+        Format::Word | Format::Epub | Format::LegacyWord | Format::OpenDocument | Format::RichText => {
+            let document = match format {
+                Format::Word => document_preview::from_docx(file, title),
+                Format::Epub => document_preview::from_epub(file, title),
+                _ => {
+                    let limit = document_preview::REMOTE_DOCX_LIMIT;
+                    let bytes = read_prefix(file, limit)?;
+                    if bytes.len() > limit {
+                        return Err(io::Error::other("Konwersja DOC, ODT lub RTF obsługuje dokumenty do 16 MiB."));
+                    }
+                    if let Some(reader) = format.pandoc_reader() {
+                        markdown_export::Engine::discover()
+                            .ok_or_else(|| io::Error::other("Odczyt dokumentu wymaga programu Pandoc."))?
+                            .preview(&bytes, title, reader, canceled)
+                    } else if office_filter::program().is_some() {
+                        let docx = office_filter::convert(&bytes, false, canceled)?;
+                        document_preview::from_docx(io::Cursor::new(docx), title)
+                    } else {
+                        legacy_word_preview::Engine::discover()
+                            .ok_or_else(|| io::Error::other(legacy_word_preview::ENGINE_REQUIRED))?
+                            .preview(&bytes, title, canceled)
+                    }
+                }
             }?;
             if !document.complete {
                 return Err(io::Error::other("Dokument przekracza rozmiar obsługiwany przez konwersję."));
@@ -946,6 +987,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn office_targets_match_available_readers_and_writers() {
+        use ConversionTarget::{Epub,Html,Markdown,PlainText,LegacyWord,Word,Pdf};
+        let doc = [Path::new("x.DOC")];
+        let mix = [Path::new("a.odt"),Path::new("b.RTF")];
+        assert!(document_targets(doc,true,true,false,false).is_err());
+        assert!(document_targets(mix,true,false,true,true).is_err());
+        assert_eq!(document_targets(doc,true,false,true,false), Ok(vec![Html,Markdown,PlainText,Pdf]));
+        assert_eq!(document_targets(doc,true,true,true,true), Ok(vec![Html,Markdown,PlainText,Pdf,Word,Epub]));
+        assert_eq!(document_targets(mix,true,true,true,true), Ok(vec![Html,Markdown,PlainText,Pdf,Word,LegacyWord,Epub]));
+        assert_eq!(document_targets([Path::new("x.epub"),Path::new("y.docx")],false,true,true,true), Ok(vec![Html,Markdown,PlainText,LegacyWord]));
+        assert_eq!(LegacyWord.extension(), "doc");
+        assert_eq!(LegacyWord.label(),"Word 97–2003 (DOC)");
+    }
+
+    #[test]
     fn offers_only_the_shared_targets_for_all_selected_documents() {
         use ConversionTarget::{Html, Markdown, Pdf, PlainText};
         assert_eq!(common_document_targets([Path::new("one.md"), Path::new("two.md")], false, false), Ok(vec![Html, PlainText]));
@@ -1246,4 +1302,43 @@ fn text_output_hidden_controls_follow_format_and_reopen() {
             DestroyWindow(hwnd);
         }
     }
+}
+
+#[test]
+#[ignore = "Wymaga programu Pandoc i filtra LibreOffice"]
+fn office_document_conversions_with_polish_text() {
+    use ConversionTarget::{PlainText,LegacyWord,Html,Word,Epub,Markdown};
+    let temp=tempfile::tempdir().unwrap();
+    let dir=temp.path();
+    let text="Zażółć gęślą jaźń";
+    let original=format!("# Łódź\n\n{text}\n\n- Jeden\n- Dwa\n");
+    fs::write(dir.join("test.md"), &original).unwrap();
+    let cancel=AtomicBool::new(false);
+    let convert=|input:&str, output:&str,target| {
+        let config=Conversion {clean_pdf:false,text:TextOutput::default(),target,folder:0,keep_both:false};
+        convert_one(&dir.join(input),input,&dir.join(output),config,&cancel,&mut None)
+            .unwrap_or_else(|e|panic!("{input} -> {output}: {e}"))
+    };
+    for ext in ["rtf","odt"]{
+        let source=format!("test.{ext}");
+        let ok=std::process::Command::new("pandoc.exe").current_dir(dir)
+            .args(["--sandbox","--standalone","test.md","-o",&source]).status().unwrap();
+        assert!(ok.success());
+        let txt=convert(&source,&format!("z-{ext}.txt"),PlainText);
+        assert!(fs::read_to_string(txt).unwrap().contains(text));
+    }
+    convert("test.md","test.html",Html);
+    convert("test.html","test.epub",Epub);
+    convert("test.epub","wynik.doc",LegacyWord);
+    let original_doc=fs::read(dir.join("wynik.doc")).unwrap();
+    assert!(original_doc.starts_with(&[0xd0,0xcf,0x11,0xe0]));
+    for target in [PlainText,Html,Markdown,Word,Epub] {
+        let path=format!("z-doc.{}",target.extension());
+        let p=convert("wynik.doc",&path,target);
+        let txt=if target==PlainText{p}else{convert(&path,&format!("{path}.txt"),PlainText)};
+        let output=fs::read_to_string(txt).unwrap();
+        assert!(output.contains(text),"{path}: {output}");
+    }
+    assert_eq!(fs::read_to_string(dir.join("test.md")).unwrap(),original);
+    assert_eq!(fs::read(dir.join("wynik.doc")).unwrap(),original_doc);
 }

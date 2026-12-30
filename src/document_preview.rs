@@ -38,6 +38,7 @@ pub(super) enum ConversionTarget {
     Audio(super::audio_conversion::AudioFormat),
     Image(super::image_conversion::ImageFormat),
     Word,
+    LegacyWord,
     Epub,
 }
 
@@ -49,6 +50,7 @@ impl ConversionTarget {
             Self::PlainText => "txt",
             Self::Pdf => "pdf",
             Self::Word => "docx",
+            Self::LegacyWord => "doc",
             Self::Epub => "epub",
             Self::Audio(format) => format.extension(),
             Self::Image(format) => format.extension(),
@@ -62,6 +64,7 @@ impl ConversionTarget {
             Self::PlainText => "Tekst (TXT)",
             Self::Pdf => "PDF z nawigacją",
             Self::Word => "Dokument programu Word (DOCX)",
+            Self::LegacyWord => "Word 97–2003 (DOC)",
             Self::Epub => "Książka elektroniczna (EPUB)",
             Self::Audio(format) => format.label(),
             Self::Image(format) => format.label(),
@@ -97,7 +100,7 @@ impl Format {
             Self::Html => &[PlainText, Markdown],
             Self::Markdown => &[Html, PlainText],
             Self::Pdf => &[PlainText, Html, Markdown],
-            Self::LegacyWord | Self::OpenDocument | Self::RichText => &[],
+            Self::LegacyWord | Self::OpenDocument | Self::RichText => &[Html, Markdown, PlainText],
         }
     }
 
@@ -963,7 +966,7 @@ mod tests {
         for (file, reader) in [("Dokument.ODT", "odt"), ("List.RTF", "rtf")] {
             let path = Path::new(file);
             assert_eq!(Format::for_path(path).and_then(Format::pandoc_reader), Some(reader));
-            assert!(Format::convertible(path).is_none());
+            assert_eq!(Format::convertible(path).and_then(Format::pandoc_reader), Some(reader));
             let view = from_rendered_html(file,
                 "<h1>Nagłówek</h1><ul><li>Punkt</li></ul><a href='https://example.test/'>Link</a><script>alert(1)</script>").unwrap();
             assert!(view.source.is_none());
@@ -1040,7 +1043,7 @@ mod tests {
         }
         let legacy = Path::new("Notatka.DOC");
         assert!(Format::for_path(legacy) == Some(Format::LegacyWord));
-        assert!(Format::convertible(legacy).is_none());
+        assert!(Format::convertible(legacy) == Some(Format::LegacyWord));
     }
 
     #[test]

@@ -34,6 +34,7 @@ mod detail_order;
 mod file_results;
 mod file_undo;
 mod legacy_word_preview;
+mod office_filter;
 mod media_window;
 mod markdown_export;
 mod name_jump;
