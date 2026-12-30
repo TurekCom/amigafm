@@ -1296,7 +1296,8 @@ fn loopback_ssh_lost_connection_ends_a_long_command_soon() {
     let server = resource.host.clone();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     resource.host = listener.local_addr().unwrap().to_string();
-    let cut = Instant::now() + Duration::from_secs(8);
+    // Longer than the limit, so the session lives until then only thanks to the pulse.
+    let cut = Instant::now() + SSH_IDLE_LIMIT + SSH_PULSE;
     thread::spawn(move || {
         let client = listener.accept().unwrap().0;
         let server = TcpStream::connect(server).unwrap();
@@ -1316,7 +1317,7 @@ fn loopback_ssh_lost_connection_ends_a_long_command_soon() {
     });
     let error = exec_long_remote_command(&resource, "sleep 40").unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
-    let late = Instant::now().saturating_duration_since(cut);
+    let late = Instant::now().checked_duration_since(cut).expect("the connection was given up too early");
     assert!(late < SSH_IDLE_LIMIT + SSH_PULSE, "{late:?}");
 }
 

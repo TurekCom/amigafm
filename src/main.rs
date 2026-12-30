@@ -443,6 +443,8 @@ const FTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
 // The SSH library closes a session that receives no data for this long.
 const SSH_IDLE_LIMIT: Duration = Duration::from_secs(12);
 const SSH_PULSE: Duration = Duration::from_secs(4);
+// A command stuck on the server, for example on a dead disk, must not hold the program forever.
+const SSH_PULSE_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 const MDNS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const SMB_SHARE_ENUM_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_MIN_RESULTS_BEFORE_FALLBACK: usize = 2;
@@ -19376,8 +19378,9 @@ fn exec_long_remote_command(resource: &NetworkResource, cmd: &str) -> io::Result
 /// The dots go to the error stream, which the SSH library leaves out of the output.
 fn with_pulse(cmd: &str) -> String {
     let script = format!(
-        "(while sleep {} </dev/null >/dev/null 2>&1 && printf . >&2; do :; done) >/dev/null & pulse=$!; \
+        "(left={}; while [ $left -gt 0 ] && sleep {} </dev/null >/dev/null 2>&1 && printf . >&2; do left=$((left-1)); done) >/dev/null & pulse=$!; \
          ({cmd}); code=$?; kill \"$pulse\" 2>/dev/null; exit $code",
+        SSH_PULSE_LIMIT.as_secs() / SSH_PULSE.as_secs(),
         SSH_PULSE.as_secs(),
     );
     format!("sh -c {}", shell_quote_posix(&script))
