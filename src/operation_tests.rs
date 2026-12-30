@@ -89,8 +89,9 @@ fn loopback_resource(protocol: NetworkProtocol) -> NetworkResource {
     NetworkResource {
         host,
         protocol,
-        username: "amigafm-lab".into(),
+        username: std::env::var("AMIGAFM_TEST_SSH_USER").unwrap_or_else(|_| "amigafm-lab".into()),
         password: "local-fixture".into(),
+        ssh_key: std::env::var("AMIGAFM_TEST_SSH_KEY").unwrap_or_default(),
         ..Default::default()
     }
 }
@@ -1269,8 +1270,11 @@ fn loopback_ssh_command_survives_silence_and_an_idle_session_stays_usable() {
     let pause = SSH_IDLE_LIMIT + Duration::from_secs(3);
     let command = format!("sleep {}; echo ok", pause.as_secs());
     let (code, output) =
-        exec_remote_command_with_limit(&resource, &command, SSH_COMMAND_LIMIT).unwrap();
+        exec_long_remote_command(&resource, &command).unwrap();
     assert_eq!((code, output.trim()), (0, "ok"));
+
+    let (code, output) = exec_long_remote_command(&resource, "printf 'a b\\n'; echo \"żółć O'Brian\"; exit 3").unwrap();
+    assert_eq!((code, output.as_str()), (3, "a b\nżółć O'Brian\n"));
 
     let error = exec_remote_command(&resource, &command).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
@@ -1283,6 +1287,37 @@ fn loopback_ssh_command_survives_silence_and_an_idle_session_stays_usable() {
         thread::sleep(wait);
     }
     client.disconnect();
+}
+
+#[test]
+#[ignore = "wymaga serwera SSH z poleceniami powłoki na pętli lokalnej"]
+fn loopback_ssh_lost_connection_ends_a_long_command_soon() {
+    let mut resource = loopback_resource(NetworkProtocol::Sftp);
+    let server = resource.host.clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    resource.host = listener.local_addr().unwrap().to_string();
+    let cut = Instant::now() + Duration::from_secs(8);
+    thread::spawn(move || {
+        let client = listener.accept().unwrap().0;
+        let server = TcpStream::connect(server).unwrap();
+        let pass = |mut from: TcpStream, mut to: TcpStream| {
+            thread::spawn(move || {
+                let mut buffer = [0; 16 * 1024];
+                while let Ok(count) = from.read(&mut buffer) {
+                    // Both ends stay open and hear nothing more, like after a dropped network.
+                    if count == 0 || Instant::now() >= cut { break; }
+                    to.write_all(&buffer[..count]).unwrap();
+                }
+                thread::sleep(Duration::from_secs(60));
+            });
+        };
+        pass(client.try_clone().unwrap(), server.try_clone().unwrap());
+        pass(server, client);
+    });
+    let error = exec_long_remote_command(&resource, "sleep 40").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    let late = Instant::now().saturating_duration_since(cut);
+    assert!(late < SSH_IDLE_LIMIT + SSH_PULSE, "{late:?}");
 }
 
 #[test]

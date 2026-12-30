@@ -195,7 +195,7 @@ pub(super) fn rename(remote: &RemoteLocation, source: &Path, destination: &Path)
     }
     // Its window waits for the result, so it keeps the short limit.
     let mut transfer = SudoTransfer::new(&remote.resource);
-    transfer.idle_limit = SSH_IDLE_LIMIT;
+    transfer.long_commands = false;
     transfer.rename_new(source, destination)
 }
 
@@ -247,7 +247,7 @@ fn an_existing_version_is_read_from_the_stat_identity() {
 struct SudoTransfer<'a> {
     resource: &'a NetworkResource,
     client: Option<RemoteClient>,
-    idle_limit: Duration,
+    long_commands: bool,
 }
 
 impl Drop for SudoTransfer<'_> {
@@ -261,13 +261,13 @@ impl<'a> SudoTransfer<'a> {
         Self {
             resource,
             client: None,
-            idle_limit: SSH_COMMAND_LIMIT,
+            long_commands: true,
         }
     }
 
     fn client(&mut self) -> io::Result<&mut RemoteClient> {
         if self.client.is_none() {
-            self.client = Some(connect_remote_client_with_limit(self.resource, self.idle_limit)?);
+            self.client = Some(connect_remote_client(self.resource)?);
         }
         Ok(self.client.as_mut().expect("connected SFTP client"))
     }
@@ -288,7 +288,9 @@ impl<'a> SudoTransfer<'a> {
     }
 
     fn sudo(&mut self, command: &str) -> io::Result<String> {
-        exec_sftp_sudo_command_with(self.resource, command, |command| self.exec(command))
+        exec_sftp_sudo_command_with(self.resource, command, |command| {
+            if self.long_commands { self.exec(&with_pulse(command)) } else { self.exec(command) }
+        })
     }
 
     fn workspace(

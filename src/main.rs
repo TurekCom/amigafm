@@ -442,8 +442,7 @@ const DISCOVERY_IO_TIMEOUT: Duration = Duration::from_millis(900);
 const FTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
 // The SSH library closes a session that receives no data for this long.
 const SSH_IDLE_LIMIT: Duration = Duration::from_secs(12);
-// Commands such as cp or rm print nothing until they finish.
-const SSH_COMMAND_LIMIT: Duration = Duration::from_secs(10 * 60);
+const SSH_PULSE: Duration = Duration::from_secs(4);
 const MDNS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const SMB_SHARE_ENUM_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_MIN_RESULTS_BEFORE_FALLBACK: usize = 2;
@@ -1761,6 +1760,11 @@ impl RemoteClient {
             Self::Http(client) => client.create_file(path, metadata, reader),
             Self::Nfs(client) => client.create_file(path, metadata, reader),
         }
+    }
+
+    // For commands such as cp or rm, which print nothing until they finish.
+    fn exec_long(&mut self, cmd: &str) -> io::Result<(u32, String)> {
+        self.exec(&with_pulse(cmd))
     }
 
     fn exec(&mut self, cmd: &str) -> io::Result<(u32, String)> {
@@ -19330,7 +19334,7 @@ fn run_sftp_permission_command(remote: &RemoteLocation, cmd: &str) -> io::Result
     }
 
     let (code, output) =
-        exec_remote_command_with_limit(&remote.resource, &format!("{cmd} 2>&1"), SSH_COMMAND_LIMIT)?;
+        exec_long_remote_command(&remote.resource, &format!("{cmd} 2>&1"))?;
     if code == 0 {
         return Ok(());
     }
@@ -19354,18 +19358,29 @@ fn is_sftp_sudo_location(remote: &RemoteLocation) -> bool {
 }
 
 fn exec_remote_command(resource: &NetworkResource, cmd: &str) -> io::Result<(u32, String)> {
-    exec_remote_command_with_limit(resource, cmd, SSH_IDLE_LIMIT)
-}
-
-fn exec_remote_command_with_limit(
-    resource: &NetworkResource,
-    cmd: &str,
-    idle_limit: Duration,
-) -> io::Result<(u32, String)> {
-    let mut client = connect_remote_client_with_limit(resource, idle_limit)?;
+    let mut client = connect_remote_client(resource)?;
     let result = client.exec(cmd);
     client.disconnect();
     result
+}
+
+fn exec_long_remote_command(resource: &NetworkResource, cmd: &str) -> io::Result<(u32, String)> {
+    let mut client = connect_remote_client(resource)?;
+    let result = client.exec_long(cmd);
+    client.disconnect();
+    result
+}
+
+/// Lets the server send a sign of life every few seconds while a silent command runs.
+/// A long command can then finish, and a lost connection still shows after SSH_IDLE_LIMIT.
+/// The dots go to the error stream, which the SSH library leaves out of the output.
+fn with_pulse(cmd: &str) -> String {
+    let script = format!(
+        "(while sleep {} </dev/null >/dev/null 2>&1 && printf . >&2; do :; done) >/dev/null & pulse=$!; \
+         ({cmd}); code=$?; kill \"$pulse\" 2>/dev/null; exit $code",
+        SSH_PULSE.as_secs(),
+    );
+    format!("sh -c {}", shell_quote_posix(&script))
 }
 
 fn exec_sftp_sudo_command(resource: &NetworkResource, cmd: &str) -> io::Result<String> {
@@ -19374,7 +19389,7 @@ fn exec_sftp_sudo_command(resource: &NetworkResource, cmd: &str) -> io::Result<S
 
 fn exec_long_sftp_sudo_command(resource: &NetworkResource, cmd: &str) -> io::Result<String> {
     exec_sftp_sudo_command_with(resource, cmd, |command| {
-        exec_remote_command_with_limit(resource, command, SSH_COMMAND_LIMIT)
+        exec_long_remote_command(resource, command)
     })
 }
 
@@ -20288,10 +20303,6 @@ fn set_ftp_socket_timeout(stream: &TcpStream) -> io::Result<()> {
     stream.set_write_timeout(Some(FTP_IO_TIMEOUT))
 }
 
-fn connect_remote_client(resource: &NetworkResource) -> io::Result<RemoteClient> {
-    connect_remote_client_with_limit(resource, SSH_IDLE_LIMIT)
-}
-
 fn connect_remote_client_unless_canceled(
     resource: &NetworkResource,
     cancel: &AtomicBool,
@@ -20301,10 +20312,7 @@ fn connect_remote_client_unless_canceled(
     client
 }
 
-fn connect_remote_client_with_limit(
-    resource: &NetworkResource,
-    ssh_idle_limit: Duration,
-) -> io::Result<RemoteClient> {
+fn connect_remote_client(resource: &NetworkResource) -> io::Result<RemoteClient> {
     match resource.protocol {
         NetworkProtocol::Ftp | NetworkProtocol::Ftps => {
             // Explicit FTPS upgrades an FTP control connection with AUTH TLS.
@@ -20339,7 +20347,7 @@ fn connect_remote_client_with_limit(
             );
             let mut opts = SshOpts::new(&host)
                 .port(port)
-                .connection_timeout(ssh_idle_limit);
+                .connection_timeout(SSH_IDLE_LIMIT);
             if !resource.username.trim().is_empty() {
                 opts = opts.username(resource.username.trim());
             }
