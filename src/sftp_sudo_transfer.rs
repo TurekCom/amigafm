@@ -73,8 +73,12 @@ pub(super) fn decode_complete_listing(output: &str, end: &[u8]) -> Option<Vec<u8
     Some(bytes)
 }
 
-pub(super) fn capture_source_tree(remote: &RemoteLocation, source: &Path) -> io::Result<SourceTree> {
-    let tree = SudoTransfer::new(&remote.resource).source_tree(source)?;
+pub(super) fn capture_source_tree(
+    remote: &RemoteLocation,
+    source: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> io::Result<SourceTree> {
+    let tree = SudoTransfer::new(&remote.resource, cancel).source_tree(source)?;
     tree.check_cross_location_links(source)?;
     Ok(tree)
 }
@@ -86,7 +90,7 @@ pub(super) fn remove_copied_source(
     expected: &SourceTree,
     progress: &mut ProgressReporter,
 ) -> io::Result<()> {
-    SudoTransfer::new(&remote.resource).finish_copy(source, destination, expected, progress)
+    SudoTransfer::new(&remote.resource, &progress.cancel_flag).finish_copy(source, destination, expected, progress)
 }
 
 pub(super) fn copy_local_to_remote(
@@ -98,7 +102,7 @@ pub(super) fn copy_local_to_remote(
     if progress.is_canceled() {
         return Ok(OperationResult::Canceled);
     }
-    let mut transfer = SudoTransfer::new(&remote.resource);
+    let mut transfer = SudoTransfer::new(&remote.resource, &progress.cancel_flag);
     let previous = transfer.identity(destination)?;
     let approved = match confirm_destination(destination, previous, progress)? {
         DestinationChoice::Write(approved) => approved,
@@ -131,7 +135,7 @@ pub(super) fn move_on_server(
     if progress.is_canceled() {
         return Ok(OperationResult::Canceled);
     }
-    let mut transfer = SudoTransfer::new(&remote.resource);
+    let mut transfer = SudoTransfer::new(&remote.resource, &progress.cancel_flag);
     let original = transfer.identity(source)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -194,7 +198,7 @@ pub(super) fn rename(remote: &RemoteLocation, source: &Path, destination: &Path)
         return Ok(());
     }
     // Its window waits for the result, so it keeps the short limit.
-    let mut transfer = SudoTransfer::new(&remote.resource);
+    let mut transfer = SudoTransfer::new(&remote.resource, &Arc::default());
     transfer.long_commands = false;
     transfer.rename_new(source, destination)
 }
@@ -248,6 +252,11 @@ struct SudoTransfer<'a> {
     resource: &'a NetworkResource,
     client: Option<RemoteClient>,
     long_commands: bool,
+    cancel: Arc<AtomicBool>,
+    // Commands that the server may still be running after cancellation.
+    running: Vec<RunningCommand>,
+    // After cancellation the server did not answer a quick command either.
+    stuck: bool,
 }
 
 impl Drop for SudoTransfer<'_> {
@@ -257,11 +266,14 @@ impl Drop for SudoTransfer<'_> {
 }
 
 impl<'a> SudoTransfer<'a> {
-    fn new(resource: &'a NetworkResource) -> Self {
+    fn new(resource: &'a NetworkResource, cancel: &Arc<AtomicBool>) -> Self {
         Self {
             resource,
             client: None,
             long_commands: true,
+            cancel: cancel.clone(),
+            running: Vec::new(),
+            stuck: false,
         }
     }
 
@@ -278,18 +290,41 @@ impl<'a> SudoTransfer<'a> {
         }
     }
 
-    fn exec(&mut self, command: &str) -> io::Result<(u32, String)> {
-        let result = self.client()?.exec(command);
-        if result.is_err() {
-            // Reconnect on the next command without retrying an ambiguous mutation.
-            self.disconnect();
+    /// Runs a quick command. It may leave the server in need of a next step, so after
+    /// cancellation it still gets a moment to give its answer.
+    fn exec(&mut self, command: String) -> io::Result<(u32, String)> {
+        self.exec_with_grace(command, SSH_CANCEL_GRACE)
+    }
+
+    fn exec_with_grace(&mut self, command: String, grace: Duration) -> io::Result<(u32, String)> {
+        if self.stuck {
+            return Err(io::ErrorKind::Interrupted.into());
         }
-        result
+        // A lost connection is opened again by the next command. An ambiguous change is not retried.
+        match exec_until_canceled(self.client.take(), self.resource, command, &self.cancel, grace) {
+            Ok((client, result)) => {
+                self.client = client;
+                result
+            }
+            Err(running) => {
+                self.running.push(running);
+                self.stuck = !grace.is_zero();
+                Err(io::ErrorKind::Interrupted.into())
+            }
+        }
     }
 
     fn sudo(&mut self, command: &str) -> io::Result<String> {
         exec_sftp_sudo_command_with(self.resource, command, |command| {
-            if self.long_commands { self.exec(&with_pulse(command)) } else { self.exec(command) }
+            self.exec(if self.long_commands { with_pulse(command) } else { command.to_owned() })
+        })
+    }
+
+    /// Runs a command whose time depends on the amount of data. Canceling ends the wait at once.
+    fn long_sudo(&mut self, command: &str) -> io::Result<String> {
+        exec_sftp_sudo_command_with(self.resource, command, |command| {
+            ensure_not_canceled(&self.cancel)?;
+            self.exec_with_grace(with_pulse(command), Duration::ZERO)
         })
     }
 
@@ -320,11 +355,25 @@ impl<'a> SudoTransfer<'a> {
         backup: &Path,
         progress: &mut ProgressReporter,
     ) {
-        if !self.identity(backup).is_ok_and(|value| value.is_none())
-            || self.remove_privileged(workspace).is_err()
-        {
-            progress.record_remote_staging_path(workspace);
+        if self.running.is_empty() && self.remove_workspace(workspace, backup) {
+            return;
         }
+        progress.record_remote_staging_path(workspace);
+        if self.running.is_empty() {
+            return;
+        }
+        let running = std::mem::take(&mut self.running);
+        let (resource, workspace, backup) = (self.resource.clone(), workspace.to_owned(), backup.to_owned());
+        let _ = thread::Builder::new().spawn(move || {
+            // After a lost connection it is not known whether the command has ended.
+            if running.into_iter().all(|command| command.recv().is_ok_and(|(_, result)| result.is_ok())) {
+                SudoTransfer::new(&resource, &Arc::default()).remove_workspace(&workspace, &backup);
+            }
+        });
+    }
+
+    fn remove_workspace(&mut self, workspace: &Path, backup: &Path) -> bool {
+        self.identity(backup).is_ok_and(|value| value.is_none()) && self.remove_privileged(workspace).is_ok()
     }
 
     fn parent_mount(&mut self, path: &Path) -> io::Result<String> {
@@ -360,7 +409,7 @@ impl<'a> SudoTransfer<'a> {
             "{{ LC_ALL=C find -P {} -printf '%P\\0%D:%i:%m:%s:%T@:%y\\0%l\\0' && printf 'AMIGAFM_TREE_END\\0'; }} | od -An -v -tx1",
             quoted(path),
         );
-        SourceTree::read_hex(&self.sudo(&command)?)
+        SourceTree::read_hex(&self.long_sudo(&command)?)
     }
 
     fn check_source_tree(&mut self, source: &Path, expected: &SourceTree) -> io::Result<()> {
@@ -388,7 +437,7 @@ impl<'a> SudoTransfer<'a> {
         if progress.is_canceled() {
             return Ok(OperationResult::Canceled);
         }
-        self.sudo(&format!(
+        self.long_sudo(&format!(
             "cp -a -T -- {} {}",
             quoted(source),
             quoted(payload)
@@ -449,7 +498,12 @@ impl<'a> SudoTransfer<'a> {
                 self.rename_new(&moved, source)?;
                 return Err(error);
             }
-            self.sudo(&format!("rm -rf --one-file-system -- {}", quoted(&moved)))?;
+            // From here on the source only goes away. A check between sudo and su would leave it hidden.
+            exec_sftp_sudo_command_with(
+                self.resource,
+                &format!("rm -rf --one-file-system -- {}", quoted(&moved)),
+                |command| self.exec_with_grace(with_pulse(command), Duration::ZERO),
+            )?;
             Ok(())
         })();
         self.clean_workspace(&workspace, &moved, progress);
@@ -475,7 +529,7 @@ impl<'a> SudoTransfer<'a> {
             let upload = self.prepare_upload()?;
             let result = self.upload_to_stage(&upload, target, input, &metadata, progress);
             if !self
-                .exec(&format!("rm -f -- {}", quoted(&upload)))
+                .exec(format!("rm -f -- {}", quoted(&upload)))
                 .is_ok_and(|(status, _)| status == 0)
             {
                 progress.record_remote_staging_path(&upload);
@@ -537,7 +591,7 @@ impl<'a> SudoTransfer<'a> {
     }
 
     fn prepare_upload(&mut self) -> io::Result<PathBuf> {
-        let (status, output) = self.exec("mktemp")?;
+        let (status, output) = self.exec("mktemp".to_owned())?;
         let path = output.trim();
         if status != 0 || !path.starts_with('/') || path.contains(['\n', '\r', '\0']) {
             return Err(io::Error::other(
@@ -574,7 +628,7 @@ impl<'a> SudoTransfer<'a> {
                 "anulowano transfer",
             ));
         }
-        self.sudo(&format!(
+        self.long_sudo(&format!(
             "cp -P -T -- {} {}",
             quoted(upload),
             quoted(target)
@@ -657,6 +711,15 @@ impl<'a> SudoTransfer<'a> {
                 "Serwer zachował istniejącą pozycję docelową",
             ));
         }
+        if [outcome.as_ref().err(), source_remains.as_ref().err(), destination_exists.as_ref().err()]
+            .into_iter().flatten().any(is_canceled_io_error)
+        {
+            // Not a plain cancellation: the item may already be under the other name.
+            return Err(io::Error::other(format!(
+                "Serwer nie potwierdził, czy przeniósł {} do {}",
+                remote_shell_path(source), remote_shell_path(destination),
+            )));
+        }
         outcome?;
         if source_remains?.is_some() || destination_exists?.is_none() {
             return Err(io::Error::other("Serwer nie potwierdził zmiany nazwy"));
@@ -665,8 +728,10 @@ impl<'a> SudoTransfer<'a> {
     }
 
     fn remove_privileged(&mut self, path: &Path) -> io::Result<()> {
-        self.sudo(&format!("rm -rf -- {}", quoted(path)))
-            .map(|_| ())
+        exec_sftp_sudo_command_with(self.resource, &format!("rm -rf -- {}", quoted(path)), |command| {
+            self.exec_with_grace(with_pulse(command), SSH_CLEANUP_GRACE)
+        })
+        .map(|_| ())
     }
 }
 

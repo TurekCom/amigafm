@@ -1322,7 +1322,7 @@ pub(super) struct MoveSourceSnapshot(MoveSourceState);
 impl MoveSourceSnapshot {
     pub(super) fn capture(remote: Option<&RemoteLocation>, path: &Path) -> io::Result<Self> {
         if let Some(remote) = remote {
-            Self::capture_remote(remote, path, &mut RemoteConnections::default())
+            Self::capture_remote(remote, path, &mut RemoteConnections::default(), &Arc::default())
         } else {
             let mut entries = HashMap::new();
             read_local_move_source(path, Path::new(""), &mut entries)?;
@@ -1334,11 +1334,12 @@ impl MoveSourceSnapshot {
         remote: &RemoteLocation,
         path: &Path,
         connections: &mut RemoteConnections,
+        cancel: &Arc<AtomicBool>,
     ) -> io::Result<Self> {
         let source = if remote.uses_sftp_sudo() {
-            sftp_sudo_transfer::capture_source_tree(remote, path).map(MoveSourceState::Sudo)
+            sftp_sudo_transfer::capture_source_tree(remote, path, cancel).map(MoveSourceState::Sudo)
         } else {
-            RemoteMoveSource::capture(remote, path, connections).map(MoveSourceState::Remote)
+            RemoteMoveSource::capture(remote, path, connections, cancel).map(MoveSourceState::Remote)
         };
         let source = source.map_err(|error| {
             if remote.resource.protocol == NetworkProtocol::Sftp {
@@ -1455,13 +1456,14 @@ impl RemoteMoveSource {
         remote: &RemoteLocation,
         path: &Path,
         connections: &mut RemoteConnections,
+        cancel: &AtomicBool,
     ) -> io::Result<Self> {
         let mut client = connections.take(&remote.resource)?;
         // Only the listing can tell a file from a link to it.
         let listed_file = connections.listings.source_entry(path).is_some_and(|entry| entry.is_file() && !entry.is_symlink());
         let result = match listed_file.then(|| Self::read_direct(&mut client, path)).transpose() {
             Ok(Some(Some(file))) => Ok(file),
-            Ok(_) => Self::read(&mut client, path),
+            Ok(_) => Self::read(&mut client, path, cancel),
             Err(error) => Err(error),
         };
         connections.give_back(&remote.resource, client, result.is_ok());
@@ -1475,12 +1477,12 @@ impl RemoteMoveSource {
         }))
     }
 
-    fn read(client: &mut RemoteClient, path: &Path) -> io::Result<Self> {
+    fn read(client: &mut RemoteClient, path: &Path, cancel: &AtomicBool) -> io::Result<Self> {
         let entry = client.stat_for_tree(path)?;
-        Self::read_entry(client, path, entry)
+        Self::read_entry(client, path, entry, cancel)
     }
 
-    fn read_entry(client: &mut RemoteClient, path: &Path, entry: RemoteFile) -> io::Result<Self> {
+    fn read_entry(client: &mut RemoteClient, path: &Path, entry: RemoteFile, cancel: &AtomicBool) -> io::Result<Self> {
         if entry.is_symlink() {
             return Err(remote_move_link(path));
         }
@@ -1489,6 +1491,7 @@ impl RemoteMoveSource {
             return Ok(tree);
         }
         let mut children = BTreeMap::new();
+        ensure_not_canceled(cancel)?;
         for child in client.list_dir(path)? {
             let name = child.name();
             if name == "." || name == ".." {
@@ -1504,14 +1507,14 @@ impl RemoteMoveSource {
             } else {
                 client.stat(&child_path)?
             };
-            children.insert(name, Self::read_entry(client, &child_path, entry)?);
+            children.insert(name, Self::read_entry(client, &child_path, entry, cancel)?);
         }
         tree.children = Some(children);
         Ok(tree)
     }
 
     fn verify(&self, client: &mut RemoteClient, path: &Path) -> io::Result<()> {
-        let current = if self.direct { Self::read_direct(client, path)? } else { Some(Self::read(client, path)?) };
+        let current = if self.direct { Self::read_direct(client, path)? } else { Some(Self::read(client, path, &AtomicBool::new(false))?) };
         if current.as_ref() != Some(self) {
             return Err(remote_source_changed());
         }

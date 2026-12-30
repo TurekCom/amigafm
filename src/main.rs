@@ -443,8 +443,10 @@ const FTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
 // The SSH library closes a session that receives no data for this long.
 const SSH_IDLE_LIMIT: Duration = Duration::from_secs(12);
 const SSH_PULSE: Duration = Duration::from_secs(4);
-// A command stuck on the server, for example on a dead disk, must not hold the program forever.
-const SSH_PULSE_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+// Renaming must not stop halfway, so after cancellation a quick command may still answer
+// for as long as a silent connection counts as alive.
+const SSH_CANCEL_GRACE: Duration = SSH_IDLE_LIMIT;
+const SSH_CLEANUP_GRACE: Duration = Duration::from_secs(3);
 const MDNS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const SMB_SHARE_ENUM_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_MIN_RESULTS_BEFORE_FALLBACK: usize = 2;
@@ -1762,11 +1764,6 @@ impl RemoteClient {
             Self::Http(client) => client.create_file(path, metadata, reader),
             Self::Nfs(client) => client.create_file(path, metadata, reader),
         }
-    }
-
-    // For commands such as cp or rm, which print nothing until they finish.
-    fn exec_long(&mut self, cmd: &str) -> io::Result<(u32, String)> {
-        self.exec(&with_pulse(cmd))
     }
 
     fn exec(&mut self, cmd: &str) -> io::Result<(u32, String)> {
@@ -7594,7 +7591,7 @@ impl AppState {
                                 );
                                 Some(match verification_remote {
                                     Some(remote) => transfer_io::MoveSourceSnapshot::capture_remote(
-                                        remote, target, &mut progress.connections,
+                                        remote, target, &mut progress.connections, &progress.cancel_flag,
                                     )?,
                                     None => transfer_io::MoveSourceSnapshot::capture(None, target)?,
                                 })
@@ -10038,7 +10035,7 @@ impl AppState {
                         if progress.is_canceled() {
                             progress.finish(
                                 "Zmiana uprawnień anulowana.",
-                                "zmiana uprawnień anulowana".to_string(),
+                                String::new(),
                                 WorkerOutcome::Canceled,
                             );
                             return;
@@ -10048,6 +10045,7 @@ impl AppState {
                             &worker_remote,
                             target,
                             &worker_change,
+                            &progress.cancel_flag,
                         ) {
                             Ok(()) => progress.add_counts(
                                 ItemCounts {
@@ -10059,6 +10057,10 @@ impl AppState {
                                 Some(target),
                                 None,
                             ),
+                            Err(error) if is_canceled_io_error(&error) => {
+                                progress.finish("Zmiana uprawnień anulowana.", String::new(), WorkerOutcome::Canceled);
+                                return;
+                            }
                             Err(error) => {
                                 progress.finish(
                                     &format!("Błąd: {error}"),
@@ -10093,7 +10095,7 @@ impl AppState {
                     return;
                 }
                 WorkerOutcome::Canceled => {
-                    self.notify("anulowano");
+                    self.notify("Anulowano. Serwer mógł już zmienić część uprawnień");
                     return;
                 }
                 WorkerOutcome::Error(message) => {
@@ -11002,12 +11004,12 @@ impl AppState {
         }
         match result {
             Ok(()) => self.notify_extra_result("Usunięto z serwera"),
+            // The program no longer waits for the command, but cannot stop it.
+            Err(error) if is_canceled_io_error(&error) && deleted.uncertain => {
+                self.notify_result("Anulowano. Serwer może jeszcze kończyć usuwanie. Odśwież folder, żeby zobaczyć, co zostało");
+            }
             Err(error) if is_canceled_io_error(&error) && deleted.changed => {
                 self.notify_result("Anulowano. Część pozycji usunięto z serwera");
-            }
-            // A command stopped halfway does not say what it has removed.
-            Err(error) if is_canceled_io_error(&error) && deleted.uncertain => {
-                self.notify_result("Anulowano. Część pozycji mogła zostać usunięta z serwera");
             }
             Err(error) if is_canceled_io_error(&error) => self.notify("anulowano"),
             Err(error) if deleted.changed => self.report_error(format!("Część pozycji usunięto z serwera. {error}")),
@@ -16801,8 +16803,8 @@ unsafe fn run_read_only_worker<T: Send + 'static>(
     }
 }
 
-// Runs an operation that changes a server. Unlike run_read_only_worker it waits for the
-// real result even after cancellation. The caller reports the result, so the window closes
+// Runs an operation that changes a server. Unlike run_read_only_worker it waits until the
+// operation itself reports how the cancellation ended. The caller reports the result, so the window closes
 // without speech.
 unsafe fn run_server_worker(
     owner: HWND,
@@ -19308,6 +19310,7 @@ fn apply_sftp_permissions_to_target(
     remote: &RemoteLocation,
     target: &Path,
     change: &SftpPermissionChange,
+    cancel: &AtomicBool,
 ) -> io::Result<()> {
     if remote.resource.protocol != NetworkProtocol::Sftp {
         return Err(io::Error::other(
@@ -19318,25 +19321,26 @@ fn apply_sftp_permissions_to_target(
     let recursive = if change.recursive { " -R" } else { "" };
     let target = shell_quote_posix(&remote_shell_path(target));
     if let Some(mode) = &change.mode {
-        run_sftp_permission_command(remote, &format!("chmod{recursive} -- {mode} {target}"))?;
+        run_sftp_permission_command(remote, &format!("chmod{recursive} -- {mode} {target}"), cancel)?;
     }
     if let Some(owner) = &change.owner {
         run_sftp_permission_command(
             remote,
             &format!("chown{recursive} -- {} {target}", shell_quote_posix(owner)),
+            cancel,
         )?;
     }
     Ok(())
 }
 
-fn run_sftp_permission_command(remote: &RemoteLocation, cmd: &str) -> io::Result<()> {
+fn run_sftp_permission_command(remote: &RemoteLocation, cmd: &str, cancel: &AtomicBool) -> io::Result<()> {
     if remote.uses_sftp_sudo() {
-        exec_long_sftp_sudo_command(&remote.resource, cmd)?;
+        exec_long_sftp_sudo_command(&remote.resource, cmd, cancel)?;
         return Ok(());
     }
 
     let (code, output) =
-        exec_long_remote_command(&remote.resource, &format!("{cmd} 2>&1"))?;
+        exec_long_remote_command(&remote.resource, &format!("{cmd} 2>&1"), cancel)?;
     if code == 0 {
         return Ok(());
     }
@@ -19366,11 +19370,69 @@ fn exec_remote_command(resource: &NetworkResource, cmd: &str) -> io::Result<(u32
     result
 }
 
-fn exec_long_remote_command(resource: &NetworkResource, cmd: &str) -> io::Result<(u32, String)> {
-    let mut client = connect_remote_client(resource)?;
-    let result = client.exec_long(cmd);
-    client.disconnect();
-    result
+type CommandResult = io::Result<(u32, String)>;
+type RunningCommand = Receiver<(Option<RemoteClient>, CommandResult)>;
+
+/// Waits for a server command until it ends or the user cancels. Canceling cannot stop the
+/// command itself, so the caller gets it back as Err and may clean up after it ends.
+fn exec_until_canceled(
+    client: Option<RemoteClient>,
+    resource: &NetworkResource,
+    cmd: String,
+    cancel: &AtomicBool,
+    grace: Duration,
+) -> Result<(Option<RemoteClient>, CommandResult), RunningCommand> {
+    let (sender, receiver) = mpsc::channel();
+    let resource = resource.clone();
+    let spawned = thread::Builder::new().spawn(move || {
+        let mut client = match client.map_or_else(|| connect_remote_client(&resource), Ok) {
+            Ok(client) => client,
+            Err(error) => {
+                let _ = sender.send((None, Err(error)));
+                return;
+            }
+        };
+        let result = client.exec(&cmd);
+        let client = if result.is_ok() {
+            Some(client)
+        } else {
+            client.disconnect();
+            None
+        };
+        let _ = sender.send((client, result));
+    });
+    if let Err(error) = spawned {
+        return Ok((None, Err(error)));
+    }
+    let mut give_up = None;
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(finished) => return Ok(finished),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Ok((None, Err(io::Error::other("Nie udało się dokończyć polecenia na serwerze"))));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if cancel.load(Ordering::Relaxed)
+            && Instant::now() >= *give_up.get_or_insert_with(|| Instant::now() + grace)
+        {
+            return Err(receiver);
+        }
+    }
+}
+
+/// For commands such as cp or rm, which print nothing until they finish.
+fn exec_long_remote_command(resource: &NetworkResource, cmd: &str, cancel: &AtomicBool) -> CommandResult {
+    ensure_not_canceled(cancel)?;
+    match exec_until_canceled(None, resource, with_pulse(cmd), cancel, Duration::ZERO) {
+        Ok((client, result)) => {
+            if let Some(mut client) = client {
+                client.disconnect();
+            }
+            result
+        }
+        Err(_) => Err(io::ErrorKind::Interrupted.into()),
+    }
 }
 
 /// Lets the server send a sign of life every few seconds while a silent command runs.
@@ -19378,9 +19440,8 @@ fn exec_long_remote_command(resource: &NetworkResource, cmd: &str) -> io::Result
 /// The dots go to the error stream, which the SSH library leaves out of the output.
 fn with_pulse(cmd: &str) -> String {
     let script = format!(
-        "(left={}; while [ $left -gt 0 ] && sleep {} </dev/null >/dev/null 2>&1 && printf . >&2; do left=$((left-1)); done) >/dev/null & pulse=$!; \
+        "(while kill -0 $$ && sleep {} </dev/null >/dev/null 2>&1 && printf . >&2; do :; done) >/dev/null & pulse=$!; \
          ({cmd}); code=$?; kill \"$pulse\" 2>/dev/null; exit $code",
-        SSH_PULSE_LIMIT.as_secs() / SSH_PULSE.as_secs(),
         SSH_PULSE.as_secs(),
     );
     format!("sh -c {}", shell_quote_posix(&script))
@@ -19390,10 +19451,51 @@ fn exec_sftp_sudo_command(resource: &NetworkResource, cmd: &str) -> io::Result<S
     exec_sftp_sudo_command_with(resource, cmd, |command| exec_remote_command(resource, command))
 }
 
-fn exec_long_sftp_sudo_command(resource: &NetworkResource, cmd: &str) -> io::Result<String> {
+fn exec_long_sftp_sudo_command(resource: &NetworkResource, cmd: &str, cancel: &AtomicBool) -> io::Result<String> {
     exec_sftp_sudo_command_with(resource, cmd, |command| {
-        exec_long_remote_command(resource, command)
+        exec_long_remote_command(resource, command, cancel)
     })
+}
+
+/// Copies a protected file to a working file that the logged-in user can download.
+fn copy_via_sudo_for_download(
+    resource: &NetworkResource,
+    source: &Path,
+    working: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let source = shell_quote_posix(&remote_shell_path(source));
+    let working = shell_quote_posix(&remote_shell_path(working));
+    let remove = format!("rm -f -- {working}");
+    let mut left_running = false;
+    let result = exec_sftp_sudo_command_with(
+        resource,
+        &format!("cp -- {source} {working} && chmod 0600 {working}"),
+        |command| {
+            ensure_not_canceled(cancel)?;
+            match exec_until_canceled(None, resource, with_pulse(command), cancel, Duration::ZERO) {
+                Ok((client, result)) => {
+                    if let Some(mut client) = client {
+                        client.disconnect();
+                    }
+                    result
+                }
+                Err(running) => {
+                    left_running = true;
+                    let (resource, remove) = (resource.clone(), remove.clone());
+                    let _ = thread::Builder::new().spawn(move || {
+                        let _ = running.recv();
+                        let _ = exec_remote_command(&resource, &remove);
+                    });
+                    Err(io::ErrorKind::Interrupted.into())
+                }
+            }
+        },
+    );
+    if result.is_err() && !left_running {
+        let _ = exec_remote_command(resource, &remove);
+    }
+    result.map(|_| ())
 }
 
 fn exec_sftp_sudo_command_with(
@@ -19672,12 +19774,7 @@ fn download_sftp_file_via_sudo_to_temp(
         Some(path),
         Some(&local_path),
     );
-    let source = shell_quote_posix(&remote_shell_path(path));
-    let temp = shell_quote_posix(&remote_shell_path(&remote_temp));
-    exec_long_sftp_sudo_command(
-        &remote.resource,
-        &format!("cp -- {source} {temp} && chmod 0600 {temp}"),
-    )?;
+    copy_via_sudo_for_download(&remote.resource, path, &remote_temp, &progress.cancel_flag)?;
 
     let mut client = connect_remote_client(&remote.resource)?;
     let result = client.download_to(
@@ -22138,12 +22235,7 @@ fn download_sftp_file_via_sudo_to_temp_for_preview(
             }
         })?;
 
-    let source = shell_quote_posix(&remote_shell_path(path));
-    let temp = shell_quote_posix(&remote_shell_path(&remote_temp));
-    exec_long_sftp_sudo_command(
-        &remote.resource,
-        &format!("cp -- {source} {temp} && chmod 0644 {temp}"),
-    )?;
+    copy_via_sudo_for_download(&remote.resource, path, &remote_temp, &cancel_flag)?;
 
     if cancel_flag.load(Ordering::Relaxed) {
         let _ = exec_remote_command(
@@ -22211,10 +22303,13 @@ fn delete_target_via_sftp_sudo(
     remote: &RemoteLocation,
     path: &Path,
     deleted: &mut PermanentDeletion,
+    cancel: &AtomicBool,
 ) -> io::Result<()> {
+    ensure_not_canceled(cancel)?;
     let result = exec_long_sftp_sudo_command(
         &remote.resource,
         &format!("rm -rf -- {}", shell_quote_posix(&remote_shell_path(path))),
+        cancel,
     );
     if result.is_err() {
         deleted.uncertain = true;
@@ -22234,8 +22329,7 @@ fn remote_delete_targets_with_sftp_fallback(
     if remote.uses_sftp_sudo() {
         for (target, _) in targets {
             if !deleted.removed.contains(target) {
-                ensure_not_canceled(cancel)?;
-                delete_target_via_sftp_sudo(remote, target, deleted)?;
+                delete_target_via_sftp_sudo(remote, target, deleted, cancel)?;
                 deleted.removed.insert(target.clone());
             }
         }
@@ -22255,8 +22349,7 @@ fn remote_delete_targets_with_sftp_fallback(
             };
             if let Err(error) = result {
                 if is_sftp_retry_error(&error) && let Some(fallback) = fallback {
-                    ensure_not_canceled(cancel)?;
-                    delete_target_via_sftp_sudo(fallback, target, deleted)?;
+                    delete_target_via_sftp_sudo(fallback, target, deleted, cancel)?;
                 } else {
                     return Err(error);
                 }
@@ -24203,7 +24296,7 @@ fn summarize_sudo_path_with_cancel(
         "f={}; if [ -e \"$f\" ] || [ -L \"$f\" ]; then find \"$f\" -exec sh -c {} sh {{}} + || exit 1; \
          else echo 'M 0'; fi; echo AMIGAFM_END",
         shell_quote_posix(&remote_shell_path(path)), shell_quote_posix(&each),
-    ))?;
+    ), canceled)?;
     check_summary_canceled(canceled)?;
     parse_sudo_counts(path, &output)
 }
@@ -24531,7 +24624,9 @@ unsafe fn verify_network_move_source(
             Some(source),
             Some(destination),
         );
-        match transfer_io::MoveSourceSnapshot::capture(Some(remote), source) {
+        match transfer_io::MoveSourceSnapshot::capture_remote(
+            remote, source, &mut Default::default(), &progress.cancel_flag,
+        ) {
             Ok(current) if before == &current => None,
             Ok(_) => Some("Źródło zmieniło się podczas przenoszenia"),
             Err(_) => Some("Nie udało się potwierdzić stanu źródła"),

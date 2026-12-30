@@ -435,6 +435,61 @@ fn sudo_directory_listing_preserves_names_and_rejects_an_incomplete_listing() {
 }
 
 #[test]
+#[ignore = "wymaga odizolowanego serwera SSH z symulacją sudo i drugiego woluminu"]
+fn sudo_sftp_canceling_a_slow_server_copy_returns_at_once_and_cleans_up_later() {
+    let fixture = SudoTransferFixture::new("anulowane przenoszenie");
+    let (source, server_source) = sudo_sftp_source_on_other_mount(&fixture, "wolny plik");
+    fs::write(&server_source, b"source").unwrap();
+    fs::write(&fixture.server_target, b"old data").unwrap();
+    let marker = fixture.server.parent().unwrap().join("slow-next-sudo-stage-copy");
+    // Cancels as soon as the server has started the copy.
+    let cancel_when_started = |progress: &ProgressReporter| {
+        let (marker, cancel) = (marker.clone(), progress.cancel_flag.clone());
+        thread::spawn(move || {
+            while marker.exists() { thread::sleep(Duration::from_millis(20)); }
+            cancel.store(true, Ordering::Relaxed);
+            Instant::now()
+        })
+    };
+
+    fixture.mark("slow-next-sudo-stage-copy", b"");
+    let (mut progress, summary) = network_transfer_progress(Some(ConflictChoice::Replace), 10);
+    let canceled = cancel_when_started(&progress);
+    let result = unsafe {
+        move_remote_with_sftp_fallback(
+            &fixture.remote, None, &source, &fixture.remote.path, summary, &mut progress, &mut None,
+        )
+    };
+    assert!(canceled.join().unwrap().elapsed() < Duration::from_secs(1));
+    assert!(is_canceled_io_error(&result.err().expect("canceled move")));
+    assert_eq!(fs::read(&server_source).unwrap(), b"source");
+    assert_eq!(fs::read(&fixture.server_target).unwrap(), b"old data");
+    assert_eq!(progress.remote_staging_paths.len(), 1);
+
+    fixture.mark("slow-next-sudo-stage-copy", b"");
+    let (mut progress, _) = network_transfer_progress(None, 10);
+    let canceled = cancel_when_started(&progress);
+    let remote = RemoteLocation { path: source.clone(), ..fixture.remote.clone() };
+    let result = download_sftp_file_via_sudo_to_temp(&remote, &source, &mut progress);
+    assert!(canceled.join().unwrap().elapsed() < Duration::from_secs(1));
+    assert!(is_canceled_io_error(&result.unwrap_err()));
+
+    // The copies end on the server after a few seconds and their working files disappear.
+    let start = Instant::now();
+    let left = || {
+        fs::read_dir(fixture.server_target.parent().unwrap()).unwrap().count() - 1
+            + fs::read_dir(fixture.server.join("tmp")).unwrap().count()
+    };
+    assert!(left() > 0);
+    while left() > 0 {
+        assert!(start.elapsed() < Duration::from_secs(20), "{} left", left());
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(fs::read(&server_source).unwrap(), b"source");
+    assert_eq!(fs::read(&fixture.server_target).unwrap(), b"old data");
+}
+
+#[test]
 #[ignore = "wymaga odizolowanego SFTP z sudo i symulacją dwóch woluminów"]
 fn sudo_sftp_move_across_mounts_preserves_a_file_changed_inside_the_source_folder() {
     let fixture = SudoTransferFixture::new("zmieniona zawartość folderu");
@@ -827,7 +882,7 @@ fn joining_lists_each_ftp_folder_once() {
     let counts = ItemCounts { files: 20, directories: 1, bytes: 100 };
     let result = transfer_merge::Job { source: place, destination: Place::Local, move_mode: false, state: &state }
         .run(Path::new("/"), &local, counts, &mut progress, &mut |source, destination, counts, progress| {
-            let before = transfer_io::MoveSourceSnapshot::capture_remote(&remote, source, &mut progress.connections)?;
+            let before = transfer_io::MoveSourceSnapshot::capture_remote(&remote, source, &mut progress.connections, &progress.cancel_flag)?;
             let result = unsafe { copy_remote_to_local_with_sftp_fallback(&remote, None, source, destination, counts, progress) }?;
             finish_remote_move_from_copy(&remote, source, destination, &before, progress)?;
             Ok(result)
@@ -867,10 +922,10 @@ fn ftp_move_source_reads_each_folder_listing_once() {
         server.files.lock().unwrap().insert(name.into(), name.into());
     }
     let location = server.location();
-    let source = transfer_io::RemoteMoveSource::capture(&location, Path::new("/"), &mut Default::default()).unwrap();
+    let source = transfer_io::RemoteMoveSource::capture(&location, Path::new("/"), &mut Default::default(), &AtomicBool::new(false)).unwrap();
     assert_eq!(server.count("LIST"), 1);
     server.files.lock().unwrap().insert("c".into(), b"longer".to_vec());
-    assert!(source != transfer_io::RemoteMoveSource::capture(&location, Path::new("/"), &mut Default::default()).unwrap());
+    assert!(source != transfer_io::RemoteMoveSource::capture(&location, Path::new("/"), &mut Default::default(), &AtomicBool::new(false)).unwrap());
 }
 
 #[test]
@@ -1270,10 +1325,10 @@ fn loopback_ssh_command_survives_silence_and_an_idle_session_stays_usable() {
     let pause = SSH_IDLE_LIMIT + Duration::from_secs(3);
     let command = format!("sleep {}; echo ok", pause.as_secs());
     let (code, output) =
-        exec_long_remote_command(&resource, &command).unwrap();
+        exec_long_remote_command(&resource, &command, &AtomicBool::new(false)).unwrap();
     assert_eq!((code, output.trim()), (0, "ok"));
 
-    let (code, output) = exec_long_remote_command(&resource, "printf 'a b\\n'; echo \"żółć O'Brian\"; exit 3").unwrap();
+    let (code, output) = exec_long_remote_command(&resource, "printf 'a b\\n'; echo \"żółć O'Brian\"; exit 3", &AtomicBool::new(false)).unwrap();
     assert_eq!((code, output.as_str()), (3, "a b\nżółć O'Brian\n"));
 
     let error = exec_remote_command(&resource, &command).unwrap_err();
@@ -1287,6 +1342,32 @@ fn loopback_ssh_command_survives_silence_and_an_idle_session_stays_usable() {
         thread::sleep(wait);
     }
     client.disconnect();
+}
+
+#[test]
+#[ignore = "wymaga serwera SSH z poleceniami powłoki na pętli lokalnej"]
+fn loopback_ssh_canceling_a_long_command_returns_at_once() {
+    let resource = loopback_resource(NetworkProtocol::Sftp);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let press = cancel.clone();
+    let start = Instant::now();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(2));
+        press.store(true, Ordering::Relaxed);
+    });
+    let error = exec_long_remote_command(&resource, "sleep 30", &cancel).unwrap_err();
+    assert!(is_canceled_io_error(&error) && !is_sftp_retry_error(&error));
+    assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+
+    // A quick command that began just before cancellation still gives its answer.
+    let quick = exec_until_canceled(None, &resource, "sleep 1; echo ok".into(), &cancel, SSH_CANCEL_GRACE);
+    assert_eq!(quick.ok().unwrap().1.unwrap().1.trim(), "ok");
+
+    let start = Instant::now();
+    let running = exec_until_canceled(None, &resource, "sleep 6; echo ok".into(), &cancel, SSH_CLEANUP_GRACE).err().unwrap();
+    assert!(start.elapsed() < SSH_CLEANUP_GRACE + Duration::from_secs(1));
+    // The command itself runs to its end, so cleaning up can wait for it.
+    assert_eq!(running.recv().unwrap().1.unwrap().1.trim(), "ok");
 }
 
 #[test]
@@ -1315,7 +1396,7 @@ fn loopback_ssh_lost_connection_ends_a_long_command_soon() {
         pass(client.try_clone().unwrap(), server.try_clone().unwrap());
         pass(server, client);
     });
-    let error = exec_long_remote_command(&resource, "sleep 40").unwrap_err();
+    let error = exec_long_remote_command(&resource, "sleep 40", &AtomicBool::new(false)).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
     let late = Instant::now().checked_duration_since(cut).expect("the connection was given up too early");
     assert!(late < SSH_IDLE_LIMIT + SSH_PULSE, "{late:?}");
@@ -1691,10 +1772,10 @@ fn loopback_remote_move_source_records_nested_changes() {
         client.create_file(&child, &metadata, Box::new(io::Cursor::new(data))).unwrap();
     };
     write(&mut client, b"pierwotne dane");
-    let before = transfer_io::RemoteMoveSource::capture(&location, &source, &mut Default::default()).unwrap();
-    assert!(transfer_io::RemoteMoveSource::capture(&location, &source, &mut Default::default()).unwrap() == before);
+    let before = transfer_io::RemoteMoveSource::capture(&location, &source, &mut Default::default(), &AtomicBool::new(false)).unwrap();
+    assert!(transfer_io::RemoteMoveSource::capture(&location, &source, &mut Default::default(), &AtomicBool::new(false)).unwrap() == before);
     write(&mut client, b"zmieniona i dluzsza zawartosc");
-    assert!(transfer_io::RemoteMoveSource::capture(&location, &source, &mut Default::default()).unwrap() != before);
+    assert!(transfer_io::RemoteMoveSource::capture(&location, &source, &mut Default::default(), &AtomicBool::new(false)).unwrap() != before);
     client.remove_file(&child).unwrap();
     client.remove_dir(&source).unwrap();
     client.disconnect();
