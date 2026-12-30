@@ -365,13 +365,17 @@ impl AppState {
             .as_deref()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let mut reason: Option<String> = None;
         loop {
-            let Some(value) = show_input_dialog(
+            let Some(value) = show_input_dialog_again(
                 self.hwnd,
-                "Przejdź do ścieżki",
-                "Ścieżka pliku lub folderu",
+                InputDialogLabels {
+                    title: "Przejdź do ścieżki", field: "Ścieżka pliku lub folderu",
+                    instructions: None, accept: "OK", cancel: "Anuluj",
+                },
                 &initial,
                 Some(&self.nvda),
+                reason.as_deref(),
             ) else {
                 return;
             };
@@ -407,8 +411,10 @@ impl AppState {
                     return;
                 }
                 Err(error) => {
-                    // Report the problem before reopening with the same text selected.
-                    self.notify(error);
+                    // The dialog reports the problem and returns with the same text selected.
+                    let error = error_text::for_display(error);
+                    self.set_status(error.clone());
+                    reason = Some(error);
                     initial = value;
                 }
             }

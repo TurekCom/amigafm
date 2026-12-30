@@ -576,12 +576,14 @@ impl AppState {
         let mut refresh = true;
         let mut preferred = None;
         loop {
+            let announcement = self.take_window_speech();
             let result = command_picker::show_indexed_recent(
                 self.hwnd, &mut self.indexed_recent, refresh, preferred, &self.nvda,
                 self.view_options,
                 &self.settings.keyboard_shortcuts,
                 &self.settings.quick_filters,
                 self.file_undo.unavailable(),
+                announcement.as_deref(),
             );
             refresh = self.indexed_recent.files.is_none();
             let (mut selection, position) = match result {
@@ -614,14 +616,14 @@ impl AppState {
                     if let Some(filter) = self.choose_file_result_filter(
                         path.as_deref(), self.indexed_recent.view.filter.is_some(), Mode::FileResultFilters { search: false },
                     ) {
-                        let message = self.indexed_recent.view.apply_filter(filter);
-                        self.nvda.speak_non_interrupting(message);
+                        let message = self.indexed_recent.view.apply_filter(filter).to_owned();
+                        self.notify_in_next_window(message);
                     }
                     preferred = index.map(|index| Target::IndexedFile { index, action: HistoryAction::Open });
                 }
                 Some(Target::IndexedUnavailable) => {
                     if self.view_options.announce_history_views {
-                        self.notify_non_interrupting("Indeks Windows niedostępny. Otwieram obserwowane foldery.");
+                        self.notify_in_next_window("Indeks Windows niedostępny. Otwieram obserwowane foldery.");
                     }
                     self.show_watched_changes(panel);
                     return;
@@ -671,7 +673,7 @@ impl AppState {
                             return;
                         }
                         _ => {
-                            self.notify_non_interrupting("Plik lub jego folder jest niedostępny.");
+                            self.notify_in_next_window("Plik lub jego folder jest niedostępny.");
                             preferred = Some(Target::IndexedFile { index, action: HistoryAction::Open });
                         }
                     }

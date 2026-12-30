@@ -849,7 +849,8 @@ impl AppState {
     }
 
     unsafe fn choose_application_row(&mut self, mode: Mode, rows: &[Entry]) -> Option<usize> {
-        match command_picker::show(self.hwnd, mode, rows, &self.nvda) {
+        let announcement = self.take_window_speech();
+        match command_picker::show_again_at(self.hwnd, mode, rows, None, &self.nvda, announcement.as_deref()) {
             Ok(Some(Target::Choice(index))) => Some(index),
             Ok(_) => None,
             Err(error) => {
@@ -1030,7 +1031,7 @@ impl AppState {
                 executable: executable.clone(),
             };
             if target.already_listed(&rule.apps) {
-                self.notify("Ta aplikacja jest już na liście");
+                self.notify_in_next_window("Ta aplikacja jest już na liście");
                 return false;
             }
             let default = executable.file_stem().unwrap_or_default().to_string_lossy();

@@ -31,7 +31,7 @@ use super::search_pattern::{Pattern, Scope};
 use super::{
     ComApartment, Modifiers, NvdaController, PanelAction, focus_in_order, hiword, last_error_message, loword,
     is_repeated_dialog_action, numbered_choices, panel_key_modifiers, read_window_text, register_class, shift_pressed, wide,
-    shortcut_bindings::Bindings, show_info_prompt, speak_mark_change, ViewOptions,
+    shortcut_bindings::Bindings, show_info_prompt, speak_after_opening, speak_mark_change, ViewOptions,
 };
 
 const CLASS: &str = "AmigaFmCommandPicker";
@@ -523,11 +523,13 @@ pub(super) unsafe fn show_indexed_recent(
     bindings: &Bindings,
     filters: &Slots,
     undo_unavailable: Option<&'static str>,
+    announcement: Option<&str>,
 ) -> Result<(Option<Target>, ResultPosition), String> {
     let entries = snapshot.entries(refresh, options.announce_collection_folder);
     let mut position = ResultPosition::default();
     let target = show_dialog(owner, Mode::IndexedRecent, Cow::Owned(entries), preferred, nvda, PickerOptions {
         quiet_history: !options.announce_history_views,
+        announcement,
         index: Some(IndexList { snapshot, request: None, filters, position: &mut position }),
         refresh_index: refresh,
         files: Some(FileList { paths: Cow::Borrowed(&[]), bindings, options, undo_unavailable }),
@@ -541,10 +543,12 @@ pub(super) unsafe fn show_file_results(
     nvda: &NvdaController, options: ViewOptions, bindings: &Bindings, filters: &Slots,
     view: &mut ResultView,
     undo_unavailable: Option<&'static str>,
+    announcement: Option<&str>,
 ) -> Result<(Option<Target>, ResultPosition), String> {
     let mut position = ResultPosition::default();
     let target = show_dialog(owner, mode, Cow::Borrowed(entries), preferred, nvda, PickerOptions {
         quiet_history: !options.announce_history_views,
+        announcement,
         watched: Some(WatchedList { view, filters, position: &mut position }),
         files: Some(FileList { paths: Cow::Borrowed(paths), bindings, options, undo_unavailable }),
         ..Default::default()
@@ -556,12 +560,14 @@ pub(super) unsafe fn show_watched_changes(
     owner: HWND, history: &mut WatchSession, preferred: Option<Target>, nvda: &NvdaController,
     options: ViewOptions, bindings: &Bindings, filters: &Slots, view: &mut ResultView,
     undo_unavailable: Option<&'static str>,
+    announcement: Option<&str>,
 ) -> Result<(Option<Target>, ResultPosition), String> {
     let entries = history.entries(options.announce_collection_folder);
     let paths = Cow::Owned(history.paths());
     let mut position = ResultPosition::default();
     let target = show_dialog(owner, Mode::ChangedFiles, Cow::Owned(entries), preferred, nvda, PickerOptions {
         quiet_history: !options.announce_history_views,
+        announcement,
         watched: Some(WatchedList { view, filters, position: &mut position }),
         watch_scan: Some(history),
         files: Some(FileList { paths, bindings, options, undo_unavailable }),
@@ -716,7 +722,9 @@ unsafe fn show_dialog<'a>(
             || matches!(mode, Mode::WatchedFolders | Mode::WideSearchScope) || mode.selection_help().is_some())
     {
         SetFocus(state.list);
-        if mode.numbered() && !matches!(mode, Mode::TransferDestinations { .. }) {
+        if options.announcement.is_some() {
+            // The keys were given when the list opened for the first time.
+        } else if mode.numbered() && !matches!(mode, Mode::TransferDestinations { .. }) {
             state.nvda.speak_non_interrupting(&format!(
                 "{} Alt+S lub Shift+Tab przechodzi do pola szukania.",
                 numbered_choices::instruction(state.entries.len(), state.require_enter),
@@ -737,10 +745,10 @@ unsafe fn show_dialog<'a>(
     }
 
     if let Some(announcement) = state.favorite_list.as_mut().and_then(|list| list.position.announcement.take()) {
-        state.nvda.speak_non_interrupting(&announcement);
+        speak_after_opening(hwnd, state.nvda, &announcement);
     }
     if let Some(announcement) = options.announcement {
-        state.nvda.speak_non_interrupting(announcement);
+        speak_after_opening(hwnd, state.nvda, announcement);
     }
     if options.refresh_index {
         state.start_index_refresh(hwnd);

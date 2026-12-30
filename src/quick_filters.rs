@@ -401,7 +401,7 @@ impl AppState {
                     .quick_filters
                     .label(digit)
                     .unwrap_or("brak filtru");
-                self.notify_non_interrupting(format!("Cyfra {digit}, {label}"));
+                self.notify_in_next_window(format!("Cyfra {digit}, {label}"));
             }
         }
     }
@@ -413,17 +413,22 @@ impl AppState {
         } else {
             ("", "")
         };
-        let name = show_input_dialog(
-            self.hwnd,
-            "Własny filtr",
-            "Nazwa filtru",
-            initial_name,
-            Some(&self.nvda),
-        )?;
-        if name.trim().is_empty() {
-            self.notify("Wpisz nazwę filtru.");
-            return None;
-        }
+        let mut reason = None;
+        let name = loop {
+            let name = show_input_dialog_again(
+                self.hwnd,
+                InputDialogLabels {
+                    title: "Własny filtr", field: "Nazwa filtru", instructions: None, accept: "OK", cancel: "Anuluj",
+                },
+                initial_name,
+                Some(&self.nvda),
+                reason,
+            )?;
+            if !name.trim().is_empty() {
+                break name;
+            }
+            reason = Some("Wpisz nazwę filtru.");
+        };
         let mut initial = initial_query.to_owned();
         let mut reason = None;
         loop {
@@ -460,7 +465,8 @@ impl AppState {
         rows: &[Entry],
         preferred: Option<Target>,
     ) -> Option<usize> {
-        match command_picker::show_at(self.hwnd, mode, rows, preferred, &self.nvda) {
+        let announcement = self.take_window_speech();
+        match command_picker::show_again_at(self.hwnd, mode, rows, preferred, &self.nvda, announcement.as_deref()) {
             Ok(Some(Target::Choice(index))) => Some(index),
             Ok(_) => None,
             Err(error) => {

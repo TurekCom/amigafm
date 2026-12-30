@@ -121,12 +121,13 @@ impl AppState {
         let mut preferred = None;
         let mut view = ResultView::default();
         loop {
+            let announcement = self.take_window_speech();
             let paths = &self.settings.recent_files.0;
             let rows = self.settings.recent_files.entries(self.view_options.announce_collection_folder);
             let (mut result, position) = match command_picker::show_file_results(
                 self.hwnd, Mode::RecentFiles, &rows, paths, preferred,
                 &self.nvda, self.view_options, &self.settings.keyboard_shortcuts, &self.settings.quick_filters, &mut view,
-                self.file_undo.unavailable(),
+                self.file_undo.unavailable(), announcement.as_deref(),
             ) {
                 Ok(result) => result,
                 Err(error) => {
@@ -187,7 +188,7 @@ impl AppState {
                     if let Some(filter) = self.choose_file_result_filter(
                         path.as_deref(), view.filter.is_some(), Mode::FileResultFilters { search: false },
                     ) {
-                        self.nvda.speak_non_interrupting(view.apply_filter(filter));
+                        self.notify_in_next_window(view.apply_filter(filter));
                     }
                 }
                 Some(Target::RecentFile { index, action }) => {
@@ -202,14 +203,14 @@ impl AppState {
                             return;
                         }
                         HistoryAction::Open => {
-                            self.notify("Plik jest niedostępny. Delete usuwa jego wpis z historii.");
+                            self.notify_in_next_window("Plik jest niedostępny. Delete usuwa jego wpis z historii.");
                         }
                         HistoryAction::ShowFolder => {
                             if let Some(folder) = path.parent().filter(|folder| folder.is_dir()) {
                                 self.open_local_location(panel_index, folder.to_path_buf(), Some(path));
                                 return;
                             }
-                            self.notify("Folder pliku jest niedostępny.");
+                            self.notify_in_next_window("Folder pliku jest niedostępny.");
                         }
                         HistoryAction::Remove => {
                             let before = self.settings.recent_files.clone();
@@ -217,7 +218,7 @@ impl AppState {
                             if self.save_recent_files(before) {
                                 preferred = row_after_removal(index, &position.visible);
                                 view.marked.remove(&path);
-                                self.notify("Usunięto wpis z historii.");
+                                self.notify_in_next_window("Usunięto wpis z historii.");
                             }
                         }
                     }
@@ -232,7 +233,7 @@ impl AppState {
                         let before = std::mem::take(&mut self.settings.recent_files);
                         if self.save_recent_files(before) {
                             view.marked.clear();
-                            self.notify("Wyczyszczono historię otwieranych plików.");
+                            self.notify_in_next_window("Wyczyszczono historię otwieranych plików.");
                         }
                     }
                     preferred = Some(Target::ClearRecentFiles);

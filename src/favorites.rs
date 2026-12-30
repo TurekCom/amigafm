@@ -983,7 +983,9 @@ impl AppState {
                     };
                     if let Some((selected_view, action)) = action {
                         view = selected_view;
-                        last_managed = self.manage_favorite(favorite, &descriptions[index], action, &mut position.announcement);
+                        self.window_speech = None;
+                        last_managed = self.manage_favorite(favorite, &descriptions[index], action);
+                        position.announcement = self.take_window_speech();
                     } else {
                         self.navigate_favorite(panel_index, favorite, false);
                         break;
@@ -1007,7 +1009,6 @@ impl AppState {
         favorite: &Favorite,
         description: &str,
         action: FavoriteAction,
-        announcement: &mut Option<String>,
     ) -> Option<Favorite> {
         const ASSIGN: i32 = 3601;
         const RENAME: i32 = 3602;
@@ -1081,7 +1082,7 @@ impl AppState {
                     if !value.is_empty()
                         && self.save_favorites(|favorites| favorites.name(favorite, value))
                     {
-                        self.notify("Zmieniono nazwę ulubionego");
+                        self.notify_in_next_window("Zmieniono nazwę ulubionego");
                     }
                 }
             }
@@ -1111,23 +1112,22 @@ impl AppState {
                         Ok(None) => {}
                         Ok(Some(new)) if new == *favorite => {}
                         Ok(Some(new)) if self.settings.favorites.entries().any(|entry| entry == new) => {
-                            self.notify("Ta ścieżka jest już w ulubionych");
+                            self.notify_in_next_window("Ta ścieżka jest już w ulubionych");
                         }
                         Ok(Some(new)) if new.kind == favorite.kind => {
                             if self.save_favorites(|favorites| favorites.relocate(favorite, &new)) {
-                                self.notify("Zmieniono ścieżkę ulubionego");
+                                self.notify_in_next_window("Zmieniono ścieżkę ulubionego");
                                 return Some(new);
                             }
                         }
-                        Ok(_) => self.notify("Wskaż element tego samego rodzaju"),
+                        Ok(_) => self.notify_in_next_window("Wskaż element tego samego rodzaju"),
                         Err(error) => self.report_error(error),
                     }
                 }
             }
             REMOVE => {
                 if let Some(message) = self.remove_favorite_from(self.hwnd, favorite) {
-                    self.set_status(message.clone());
-                    *announcement = Some(message);
+                    self.notify_in_next_window(message);
                     return None;
                 }
             }
@@ -1168,7 +1168,7 @@ impl AppState {
         {
             Ok(Some(Target::Choice(index))) if index == remove_index => {
                 if self.save_favorites(|favorites| favorites.unassign(favorite)) {
-                    self.notify("Usunięto przypisanie skrótu");
+                    self.notify_in_next_window("Usunięto przypisanie skrótu");
                 }
             }
             Ok(Some(Target::Choice(index))) => self.assign_favorite(index as u8, favorite),

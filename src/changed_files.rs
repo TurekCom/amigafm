@@ -596,6 +596,7 @@ impl AppState {
         loop {
             let paths = history.paths();
             view.marked.retain(|path| paths.contains(path));
+            let announcement = self.take_window_speech();
             let selection = command_picker::show_watched_changes(
                 self.hwnd,
                 &mut history,
@@ -606,6 +607,7 @@ impl AppState {
                 &self.settings.quick_filters,
                 &mut view,
                 self.file_undo.unavailable(),
+                announcement.as_deref(),
             );
             let (mut selection, position) = match selection {
                 Ok(result) => result,
@@ -671,7 +673,7 @@ impl AppState {
                     if let Some(filter) = self.choose_file_result_filter(
                         path.map(PathBuf::as_path), view.filter.is_some(), Mode::FileResultFilters { search: false },
                     ) {
-                        self.nvda.speak_non_interrupting(view.apply_filter(filter));
+                        self.notify_in_next_window(view.apply_filter(filter));
                     }
                 }
                 Some(Target::AddWatchedFolder) => {
@@ -721,7 +723,7 @@ impl AppState {
                             if self.save_changed_files(&mut history.store, &mut history.list, next) {
                                 history.invalidate_scan();
                                 view.marked.remove(&path);
-                                self.notify_non_interrupting(
+                                self.notify_in_next_window(
                                     "Ukryto wpis do następnej zmiany pliku.",
                                 );
                                 let next = neighboring_file(&paths, &position.visible, index, |_| true);
@@ -729,7 +731,7 @@ impl AppState {
                             }
                         }
                         _ => {
-                            self.notify_non_interrupting("Plik lub jego folder jest niedostępny.");
+                            self.notify_in_next_window("Plik lub jego folder jest niedostępny.");
                             preferred = Some(Target::ChangedFile {
                                 index,
                                 action: HistoryAction::Open,
@@ -775,7 +777,7 @@ impl AppState {
                     .iter()
                     .any(|folder| path.starts_with(&folder.path) || folder.path.starts_with(&path))
                 {
-                    self.notify("Ten folder lub część jego drzewa już jest obserwowana.");
+                    self.notify_in_next_window("Ten folder lub część jego drzewa już jest obserwowana.");
                     return false;
                 }
                 let mut next = (**list).clone();

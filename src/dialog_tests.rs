@@ -451,3 +451,32 @@ fn a_rejected_name_or_pattern_returns_with_the_text_and_the_reason() {
     assert_eq!(shown[6].1, "re:(");
     assert_ne!(shown[6].0, shown[5].0);
 }
+
+#[test]
+fn a_wrong_path_returns_with_the_reason() {
+    let folder = tempfile::tempdir().unwrap();
+    let missing = folder.path().join("brak").display().to_string();
+    let target = folder.path().display().to_string();
+    let answers = vec![&*Box::leak(missing.clone().into_boxed_str()), &*Box::leak(target.into_boxed_str())];
+    let shown = answer_in_turn(answers, || unsafe {
+        let _ = register_class(INPUT_DIALOG_CLASS, Some(input_dialog_proc));
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.go_to_path(0);
+        app.panels[0].load_cancel.cancel();
+    });
+    assert!(shown[1].0.starts_with("Nie można odczytać ścieżki."), "{}", shown[1].0);
+    assert_eq!(shown[1].1, missing);
+}
+
+#[test]
+fn a_message_waits_for_the_window_that_would_cut_it_off() {
+    let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+    app.notify_in_next_window("Usunięto wpis z historii.");
+    assert_eq!(app.status_line, "Usunięto wpis z historii.");
+    assert_eq!(app.take_window_speech().as_deref(), Some("Usunięto wpis z historii."));
+    assert_eq!(app.take_window_speech(), None);
+    app.notify("Skopiowano");
+    assert_eq!(app.take_window_speech().as_deref(), Some("Skopiowano"));
+    app.window_speech = Instant::now().checked_sub(WINDOW_SPEECH_LIMIT).map(|at| ("Dawno".into(), at));
+    assert_eq!(app.take_window_speech(), None);
+}

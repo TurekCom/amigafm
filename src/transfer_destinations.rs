@@ -163,12 +163,14 @@ impl AppState {
                 }
             }
             distinguish_folder_names(&mut rows);
-            let target = match command_picker::show_at(
+            let announcement = self.take_window_speech();
+            let target = match command_picker::show_again_at(
                 self.hwnd,
                 Mode::TransferDestinations { frequent: show_frequent, moving },
                 &rows,
                 preferred,
                 &self.nvda,
+                announcement.as_deref(),
             ) {
                 Ok(Some(target)) => target,
                 Ok(None) if show_frequent => {
@@ -222,7 +224,7 @@ impl AppState {
                             self.report_error(error);
                         } else {
                             preferred = None;
-                            self.notify("Wyczyszczono historię celów transferów");
+                            self.notify_in_next_window("Wyczyszczono historię celów transferów");
                         }
                     }
                 }

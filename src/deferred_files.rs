@@ -179,12 +179,13 @@ impl AppState {
         let mut preferred = None;
         let mut undo = file_undo::Changes::default();
         loop {
+            let announcement = self.take_window_speech();
             let paths = &self.settings.deferred_files.0;
             let rows = self.settings.deferred_files.entries(self.view_options.announce_collection_folder);
             let (mut selection, position) = match command_picker::show_file_results(
                 self.hwnd, Mode::DeferredFiles, &rows, paths, preferred, &self.nvda,
                 self.view_options, &self.settings.keyboard_shortcuts, &self.settings.quick_filters, &mut view,
-                self.file_undo.unavailable(),
+                self.file_undo.unavailable(), announcement.as_deref(),
             ) {
                 Ok(result) => result,
                 Err(error) => {
@@ -207,7 +208,7 @@ impl AppState {
                     if let Some(filter) = self.choose_file_result_filter(
                         path.as_deref(), view.filter.is_some(), Mode::QuickFilters,
                     ) {
-                        self.nvda.speak_non_interrupting(view.apply_filter(filter));
+                        self.notify_in_next_window(view.apply_filter(filter));
                     }
                 }
                 Some(Target::FileResultCommand(command)) => {
@@ -246,7 +247,7 @@ impl AppState {
                             self.open_local_location(panel, folder.to_path_buf(), Some(path));
                             return undo;
                         }
-                        _ => self.notify("Plik lub jego folder jest niedostępny."),
+                        _ => self.notify_in_next_window("Plik lub jego folder jest niedostępny."),
                     }
                 }
                 _ => return undo,

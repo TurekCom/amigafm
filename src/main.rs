@@ -407,6 +407,9 @@ const PROGRESS_SHOW_TIMER: usize = 1;
 const PROGRESS_OPEN_DELAY_MS: u32 = 700;
 // An outcome is heard before a slow listing arrives and must not be repeated then.
 const RESULT_SPEECH_LIMIT: Duration = Duration::from_secs(3);
+const WINDOW_SPEECH_LIMIT: Duration = Duration::from_secs(1);
+const WINDOW_SPEECH_TIMER: usize = 1412;
+const WINDOW_SPEECH_DELAY_MS: u32 = 400;
 const RESULT_SPEECH_PER_CHAR: Duration = Duration::from_millis(60);
 const WM_CUT_MSG: u32 = 0x0300;
 const WM_COPY_MSG: u32 = 0x0301;
@@ -3401,6 +3404,7 @@ struct AppState {
     remote_edits: remote_edit::Sessions,
     // The outcome of the last operation, until the list it changed is read again.
     result_speech: Option<(String, Instant)>,
+    window_speech: Option<(String, Instant)>,
 }
 
 struct ProgressReporter {
@@ -4600,6 +4604,7 @@ impl AppState {
             file_undo: file_undo::History::default(),
             remote_edits: remote_edit::Sessions::default(),
             result_speech: None,
+            window_speech: None,
         })
     }
 
@@ -5073,12 +5078,27 @@ impl AppState {
         let message = error_text::for_display(message);
         self.set_status(message.clone());
         self.nvda.speak(&message);
+        self.window_speech = Some((message, Instant::now()));
     }
 
     fn notify_non_interrupting(&mut self, message: impl Into<String>) {
         let message = error_text::for_display(message);
         self.set_status(message.clone());
         self.nvda.speak_non_interrupting(&message);
+        self.window_speech = Some((message, Instant::now()));
+    }
+
+    // Leaves the message for the list that is about to open again.
+    // Spoken now, it would be cut off by the opening window.
+    fn notify_in_next_window(&mut self, message: impl Into<String>) {
+        let message = error_text::for_display(message);
+        self.set_status(message.clone());
+        self.window_speech = Some((message, Instant::now()));
+    }
+
+    // The message that the opening window would cut off.
+    fn take_window_speech(&mut self) -> Option<String> {
+        self.window_speech.take().filter(|(_, at)| at.elapsed() < WINDOW_SPEECH_LIMIT).map(|(text, _)| text)
     }
 
     // Reports the outcome of an operation that has just requested a new listing.
@@ -5130,6 +5150,8 @@ impl AppState {
                 MB_OK | MB_ICONERROR,
             );
         }
+        // The message box has already presented it.
+        self.window_speech = None;
     }
 
     fn announce_panel_for(&mut self, panel_index: usize) {
@@ -5684,6 +5706,7 @@ impl AppState {
 
     unsafe fn handle_panel_action(&mut self, panel_index: usize, action: PanelAction) {
         self.result_speech = None;
+        self.window_speech = None;
         self.commit_name_jump(panel_index, false);
         self.panels[panel_index].name_jump.reset();
         self.activate_panel(panel_index, matches!(action, PanelAction::SwitchPanel));
@@ -14927,6 +14950,26 @@ unsafe fn show_rename_dialog(
     run_input_dialog(owner, RENAME_DIALOG, name, nvda, true, false, reason)
 }
 
+thread_local! {
+    static WINDOW_SPEECH: std::cell::RefCell<Option<(HWND, NvdaController, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+// NVDA drops pending speech when it notices a new window, which happens after
+// the window opens. Speak once it has started to read the window.
+unsafe fn speak_after_opening(window: HWND, nvda: &NvdaController, text: &str) {
+    WINDOW_SPEECH.set(Some((window, nvda.clone(), text.to_owned())));
+    if SetTimer(window, WINDOW_SPEECH_TIMER, WINDOW_SPEECH_DELAY_MS, Some(speak_in_window)) == 0 {
+        speak_in_window(window, 0, WINDOW_SPEECH_TIMER, 0);
+    }
+}
+
+unsafe extern "system" fn speak_in_window(window: HWND, _: u32, timer: usize, _: u32) {
+    KillTimer(window, timer);
+    if let Some((_, nvda, text)) = WINDOW_SPEECH.take().filter(|(owner, ..)| *owner == window) {
+        nvda.speak_non_interrupting(&text);
+    }
+}
+
 unsafe fn run_input_dialog(
     owner: HWND,
     labels: InputDialogLabels<'_>,
@@ -14988,9 +15031,8 @@ unsafe fn run_input_dialog(
     }
 
     SetFocus(state.edit_hwnd);
-    // NVDA drops pending speech when a window opens.
     if let (Some(nvda), Some(reason)) = (nvda, reason) {
-        nvda.speak_non_interrupting(reason);
+        speak_after_opening(hwnd, nvda, reason);
     }
     let mut message: MSG = std::mem::zeroed();
     while !state.done && GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
@@ -15098,7 +15140,7 @@ unsafe fn show_search_dialog(
         return None;
     }
     if let (Some(nvda), Some(reason)) = (nvda, reason) {
-        nvda.speak_non_interrupting(reason);
+        speak_after_opening(hwnd, nvda, reason);
     }
 
     let mut message: MSG = std::mem::zeroed();
