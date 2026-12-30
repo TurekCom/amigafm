@@ -858,6 +858,7 @@ mod tests {
         let setup = include_str!("../installer/amigafm.iss");
         assert!(setup.contains(&format!("SetupMutex={SETUP_MUTEX}")));
         assert!(setup.contains("not WizardSilent"));
+        assert!(setup.contains("CloseApplications=no"));
         assert!(setup.contains("{param:AMIGAPID|0}"));
         assert!(!needs_confirmation(false, false));
         assert!(needs_confirmation(true, false));

@@ -480,3 +480,22 @@ fn a_message_waits_for_the_window_that_would_cut_it_off() {
     app.window_speech = Instant::now().checked_sub(WINDOW_SPEECH_LIMIT).map(|at| ("Dawno".into(), at));
     assert_eq!(app.take_window_speech(), None);
 }
+
+#[test]
+fn an_installer_closes_the_program_without_a_question_unless_a_dialog_is_open() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+    unsafe {
+        let window = CreateWindowExW(0, wide("STATIC").as_ptr(), null(), 0, 0, 0, 1, 1, null_mut(), null_mut(), null_mut(), null());
+        let ask = |message, ending| main_window_proc(window, message, ending, ENDSESSION_CLOSEAPP as LPARAM);
+        EnableWindow(window, 0);
+        assert_eq!(ask(WM_QUERYENDSESSION, 0), 0);
+        ask(WM_ENDSESSION, 1);
+        assert_ne!(IsWindow(window), 0);
+        EnableWindow(window, 1);
+        assert_eq!(ask(WM_QUERYENDSESSION, 0), 1);
+        ask(WM_ENDSESSION, 0);
+        assert_ne!(IsWindow(window), 0);
+        ask(WM_ENDSESSION, 1);
+        assert_eq!(IsWindow(window), 0);
+    }
+}

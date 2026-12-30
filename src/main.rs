@@ -207,7 +207,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_MAXIMIZE, SW_SHOW,
     SendMessageW, SetMenu, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, TrackPopupMenuEx,
-    TranslateMessage, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
+    ENDSESSION_CLOSEAPP, TranslateMessage, WM_APP, WM_ENDSESSION, WM_QUERYENDSESSION, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
     WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_GETDLGCODE, WM_KEYDOWN, WM_NCCREATE,
     WM_NCDESTROY, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
     WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME,
@@ -11852,6 +11852,15 @@ unsafe extern "system" fn main_window_proc(
         }
         WM_CLOSE => {
             if confirm_exit(hwnd) {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        // An installer asks the program to make way. The person has already
+        // agreed by starting the update, so do not ask again.
+        WM_QUERYENDSESSION if lparam as u32 & ENDSESSION_CLOSEAPP != 0 => can_make_way(hwnd) as LRESULT,
+        WM_ENDSESSION if lparam as u32 & ENDSESSION_CLOSEAPP != 0 => {
+            if wparam != 0 && can_make_way(hwnd) {
                 DestroyWindow(hwnd);
             }
             0
@@ -25234,6 +25243,12 @@ fn exit_question(unsent: &[String]) -> Vec<String> {
         lines.push("Po zamknięciu programu zmiany zostaną w kopiach roboczych na tym komputerze. Znajdziesz je w menu Plik, „Kopie robocze WebDAV”. Aby wznowić wysyłanie, otwórz te pliki ponownie z serwera.".to_string());
     }
     lines
+}
+
+// Closing without a question must not break off an operation or leave unsent changes unmentioned.
+unsafe fn can_make_way(hwnd: HWND) -> bool {
+    windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd) != 0
+        && app_state_mut(hwnd).is_none_or(|app| app.remote_edits.unsent().is_empty())
 }
 
 fn confirm_exit(hwnd: HWND) -> bool {
