@@ -30,6 +30,7 @@ mod file_details;
 mod detail_order;
 mod file_results;
 mod file_undo;
+mod folder_sync;
 mod legacy_word_preview;
 mod media_window;
 mod markdown_export;
@@ -61,6 +62,7 @@ mod pdf_text_layout;
 mod pdf_ocr;
 mod preview_player;
 mod progress_io;
+mod transfer_wait;
 mod ntfs_streams;
 mod preferences;
 mod recent_files;
@@ -320,6 +322,7 @@ const IDM_EXTEND_TO_FIRST: u16 = 2132;
 const IDM_EXTEND_TO_LAST: u16 = 2133;
 const IDM_PREVIOUS_MARKED: u16 = 2134;
 const IDM_NEXT_MARKED: u16 = 2135;
+const IDM_FOLDER_SYNC: u16 = 2138;
 const IDM_EXPORT_SETTINGS: u16 = 2191;
 const IDM_IMPORT_SETTINGS: u16 = 2192;
 
@@ -2691,6 +2694,7 @@ enum PanelAction {
     DrivePicker(usize),
     HistoryBack,
     HistoryForward,
+    FolderSync,
     RecentFiles,
     DeferFiles,
     DeferredFiles,
@@ -2757,6 +2761,7 @@ impl PanelAction {
             61..=62 => Some(Self::DrivePicker((value - 61) as usize)),
             63 => Some(Self::HistoryBack),
             64 => Some(Self::HistoryForward),
+            157 => Some(Self::FolderSync),
             65 => Some(Self::Properties),
             66 => Some(Self::FilePreview),
             67 => Some(Self::EditFile),
@@ -2860,6 +2865,7 @@ impl PanelAction {
             Self::DrivePicker(panel) => 61 + panel as WPARAM,
             Self::HistoryBack => 63,
             Self::HistoryForward => 64,
+            Self::FolderSync => 157,
             Self::Properties => 65,
             Self::FilePreview => 66,
             Self::EditFile => 67,
@@ -5699,6 +5705,7 @@ impl AppState {
             PanelAction::DrivePicker(target) => self.show_drive_picker(target),
             PanelAction::HistoryBack => self.step_panel_history(panel_index, false),
             PanelAction::HistoryForward => self.step_panel_history(panel_index, true),
+            PanelAction::FolderSync => self.synchronize_folders(panel_index),
             PanelAction::Properties => self.show_properties_for_selected(panel_index),
             PanelAction::FileDetails => self.announce_file_details(panel_index, true),
             PanelAction::FileDates => {
@@ -16171,6 +16178,7 @@ unsafe fn append_file_transfers(
         &panel_commands::COPY_TO_FOLDER,
         &panel_commands::MOVE_TO_FOLDER,
         &panel_commands::PASTE_TO_FOLDER,
+        &panel_commands::FOLDER_SYNC,
     ] {
         append_panel_command(menu, command, shortcuts);
     }

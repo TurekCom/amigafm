@@ -526,6 +526,14 @@ pub(super) const HISTORY_FORWARD: PanelCommand = PanelCommand {
     modifiers: Modifiers::ALT,
     shortcut: "Alt+strzałka w prawo",
 };
+pub(super) const FOLDER_SYNC: PanelCommand = PanelCommand {
+    menu_id: super::IDM_FOLDER_SYNC,
+    action: PanelAction::FolderSync,
+    name: super::folder_sync::NAME,
+    key: b'S' as u16,
+    modifiers: Modifiers::CONTROL_SHIFT,
+    shortcut: "Ctrl+Shift+S",
+};
 pub(super) const PROPERTIES: PanelCommand = PanelCommand {
     menu_id: IDM_PROPERTIES,
     action: PanelAction::Properties,
@@ -779,6 +787,7 @@ const MENU_COMMANDS: &[PanelCommand] = &[
     RIGHT_DRIVES,
     HISTORY_BACK,
     HISTORY_FORWARD,
+    FOLDER_SYNC,
     PROPERTIES,
     FILE_DETAILS,
     FILE_DATES,

@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Synchronizacja folderów obu paneli z porównaniem treści, planem zmian i kopiami odzyskiwania. Można aktualizować w jednym kierunku, utworzyć lustro lub uzgadniać zmiany dwustronnie. Usuwanie jest domyślnie wyłączone.
 
 ## 0.6.4 - 2026-12-23
 

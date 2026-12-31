@@ -331,6 +331,7 @@ impl AppState {
             PanelAction::HistoryForward => "Przejdź dalej w historii aktywnego panelu",
             PanelAction::RecentFiles => "Pokaż ostatnio otwierane w Amiga FM pliki dostępne dla Windows. Enter otwiera plik, Ctrl+Enter przechodzi do folderu, a Delete usuwa wpis z historii",
             PanelAction::ChangedFiles => "Pokaż ostatnie pliki z indeksu Windows i chmur lub zapisane wyniki obserwowanych folderów. F5 odświeża listę w tle. Obie listy obsługują filtry, zaznaczenia i operacje na plikach. F1 podaje dostępne skróty. Ctrl+Enter przechodzi do folderu. W obserwowanych folderach Delete ukrywa wpis historii",
+            PanelAction::FolderSync => folder_sync::HELP,
             PanelAction::Properties => "Pokaż właściwości pliku lub folderu",
             PanelAction::FileDetails if self.panels[panel_index].selected_entry().is_some_and(|entry| {
                 file_details::can_inspect_folder(entry, &self.panels[panel_index].location)
@@ -349,6 +350,9 @@ impl AppState {
     ) -> Option<&'static str> {
         if action == PanelAction::MediaUpdate {
             return media_update::unavailable();
+        }
+        if action == PanelAction::FolderSync {
+            return self.sync_unavailable();
         }
         let panel = &self.panels[panel_index];
         let other = &self.panels[1 - panel_index];
@@ -940,7 +944,7 @@ impl AppState {
             }
         } else {
             entries.extend(self.shortcut_help_entries(panel_index));
-            for (menu, id) in [("Menu Nawigacja", IDM_CONFIGURE_CLOUD_FOLDERS), ("Menu Plik", IDM_REVEAL_IN_EXPLORER)]
+            for (menu, id) in [("Menu Nawigacja", IDM_CONFIGURE_CLOUD_FOLDERS), ("Menu Plik", IDM_REVEAL_IN_EXPLORER), ("Menu Plik", IDM_FOLDER_SYNC)]
                 .into_iter()
                 .chain(panel_commands::CLOUD_FOLDERS.iter().map(|command| ("Menu Nawigacja", command.menu_id)))
                 .chain(panel_commands::cloud_context_commands().map(|command| ("Menu kontekstowe", command.menu_id)))
@@ -1425,6 +1429,99 @@ mod tests {
                     && entry.label == format!("{} – {shortcut}", command.name)), row == enabled_row);
                 assert_eq!(app.shortcut_help_entries(0).any(|entry| entry.target == Target::Panel(command.action)
                     && entry.label == format!("{shortcut} – {description}")), row == enabled_row);
+            }
+        }
+        unsafe {
+            DeleteObject(app.font as _);
+            DeleteObject(app.background_brush as _);
+        }
+    }
+
+    #[test]
+    fn folder_sync_consistent_across_both_panels_and_shortcuts() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetMenuState;
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = AppState::with_settings(AppSettings::default()).unwrap();
+        app.nvda = NvdaController::silent();
+        let cmd = panel_commands::FOLDER_SYNC;
+        let action = cmd.action;
+        assert_eq!(action, PanelAction::FolderSync);
+        assert_eq!(PanelAction::from_wparam(action.as_wparam()), Some(action));
+        assert_eq!(
+            panel_commands::action_for_menu_id(cmd.menu_id),
+            Some(action)
+        );
+        for n in 0..2 {
+            app.active_panel = n;
+            for mode in 0..5 {
+                for (i, p) in app.panels.iter_mut().enumerate() {
+                    p.location = PanelLocation::Filesystem(dir.path().join(format!("panel{i}")));
+                    p.loading = false;
+                }
+                let other = 1 - n;
+                match mode {
+                    1 => app.panels[other].location = PanelLocation::Drives,
+                    2 => app.panels[n].location = PanelLocation::NetworkResources,
+                    3 => app.panels[other].loading = true,
+                    4 => app.panels[other].location = app.panels[n].location.clone(),
+                    _ => {}
+                }
+                let enabled = mode == 0;
+                let target = Target::Menu(cmd.menu_id);
+                assert_eq!(
+                    app.shortcut_action(b'S' as u16, Modifiers::CONTROL_SHIFT),
+                    Some(action)
+                );
+                assert_eq!(app.menu_command_available(n, cmd.menu_id), enabled);
+                assert_eq!(app.action_unavailable(n, action).is_none(), enabled);
+                assert_eq!(app.action_description(action), folder_sync::HELP);
+                assert_eq!(
+                    app.shortcut_help_entries(n)
+                        .any(|e| e.target == Target::Panel(action)
+                            && e.label == format!("Ctrl+Shift+S – {}", folder_sync::HELP)),
+                    enabled
+                );
+                unsafe {
+                    let file = CreatePopupMenu();
+                    append_file_menu_core(
+                        file,
+                        &app.settings.keyboard_shortcuts,
+                        std::iter::empty(),
+                        std::iter::empty(),
+                        std::iter::empty(),
+                        false,
+                        false,
+                    );
+                    for menu in [file, app.create_panel_context_menu(n)] {
+                        app.refresh_command_menu(menu);
+                        let state = GetMenuState(menu, u32::from(cmd.menu_id), MF_BYCOMMAND);
+                        assert_ne!(state, u32::MAX);
+                        assert_eq!(state & MF_GRAYED == 0, enabled);
+                        let mut label = [0u16; 128];
+                        let len = GetMenuStringW(
+                            menu,
+                            u32::from(cmd.menu_id),
+                            label.as_mut_ptr(),
+                            128,
+                            MF_BYCOMMAND,
+                        );
+                        assert_eq!(
+                            String::from_utf16_lossy(&label[..len as usize]),
+                            "Synchronizuj foldery\tCtrl+Shift+S"
+                        );
+                        let mut entries = Vec::new();
+                        app.collect_menu_commands(menu, n, &mut HashSet::new(), &mut entries);
+                        assert_eq!(
+                            entries.iter().any(|e| e.target == target
+                                && e.label == "Synchronizuj foldery – Ctrl+Shift+S"),
+                            enabled
+                        );
+                        if enabled {
+                            assert_eq!(app.palette_description(n, target), Some(folder_sync::HELP));
+                        }
+                        DestroyMenu(menu);
+                    }
+                }
             }
         }
         unsafe {

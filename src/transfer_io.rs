@@ -412,7 +412,7 @@ fn undo_rename_source(source: &Path) -> io::Result<fs::File> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(source)
 }
 
-fn rename_undo_handle(file: &fs::File, folder: &fs::File, name: &OsStr) -> io::Result<()> {
+pub(super) fn rename_undo_handle(file: &fs::File, folder: &fs::File, name: &OsStr) -> io::Result<()> {
     let name = path_wide(&undo_parent_path(folder)?.join(name));
     let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let size = (offset + name.len() * size_of::<u16>()).max(size_of::<FILE_RENAME_INFO>());
