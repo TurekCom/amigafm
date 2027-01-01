@@ -232,7 +232,7 @@ impl AppState {
         let old_name = entry.name.clone();
         let kind = entry.kind;
         let Some(name) = self.ask_until_accepted(&old_name, |app, typed, reason| {
-            let name = show_rename_dialog(app.hwnd, typed, Some(&app.nvda), reason);
+            let name = show_rename_dialog(app.hwnd, typed, app.view_options.rename_source(&old_name, kind == EntryKind::File), Some(&app.nvda), reason);
             accepted_name(name, "Podaj samą nazwę zgodną z zasadami Windows.")
         }) else {
             return self.notify("anulowano");

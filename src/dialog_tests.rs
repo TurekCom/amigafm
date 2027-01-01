@@ -432,7 +432,7 @@ fn a_rejected_name_or_pattern_returns_with_the_text_and_the_reason() {
     let shown = answer_in_turn(vec!["zajęty.txt", "a?b", "nowy.txt", "nowy.txt", "Folder", "re:(", "*.TXT"], move || unsafe {
         let _ = register_class(INPUT_DIALOG_CLASS, Some(input_dialog_proc));
         let mut app = AppState::with_settings(AppSettings::default()).unwrap();
-        assert_eq!(app.rename_path_with_dialog(&base.join("stary.txt"), "stary.txt", None), Some(base.join("nowy.txt")));
+        assert_eq!(app.rename_path_with_dialog(&base.join("stary.txt"), true, None), Some(base.join("nowy.txt")));
         app.panels[0].location = PanelLocation::Filesystem(base.clone());
         app.create_folder(0);
         app.panels[0].entries = vec![PanelEntry {

@@ -143,6 +143,13 @@ impl ResultCommand {
         }
     }
 
+    pub(super) fn description(self) -> &'static str {
+        match self {
+            Self::Rename => "Zmień nazwę pliku pod kursorem. Jeśli pominiesz rozszerzenie, program zachowa dotychczasowe",
+            _ => self.label(),
+        }
+    }
+
     pub(super) fn applies_in(self, mode: Mode) -> bool {
         match self {
             Self::Rename => mode != Mode::DeferredFiles,
@@ -343,7 +350,7 @@ impl AppState {
         }
         command_picker::show_palette_in_mode(
             self.hwnd, Mode::FileResultCommands, &entries, &self.nvda, |target| match target {
-                Target::FileResultCommand(command) => Some(command.label()),
+                Target::FileResultCommand(command) => Some(command.description()),
                 _ => extra_description.filter(|(extra, _)| target == *extra).map(|(_, label)| label),
             },
         )
@@ -407,7 +414,7 @@ impl AppState {
                 return None;
             }
         };
-        let destination = self.rename_path_with_dialog(path, &display_name(path), Some(&state))?;
+        let destination = self.rename_path_with_dialog(path, true, Some(&state))?;
         for panel in 0..self.panels.len() {
             if self.panels[panel].current_dir().is_some_and(|directory| path.starts_with(directory)) {
                 if self.panels[panel].marked.remove(path) {
@@ -462,6 +469,7 @@ mod tests {
         let action = bindings.action_for_key(0x71, Modifiers::NONE);
         assert_eq!(action, Some(command.action()));
         assert_eq!(command.label(), "Zmień nazwę pliku pod kursorem");
+        assert!(command.description().contains("pominiesz rozszerzenie"));
         let mut marks = HashSet::new();
         for (mode, enabled) in [(Mode::RecentFiles, true),
             (Mode::IndexedRecent, true), (Mode::ChangedFiles, true), (Mode::DeferredFiles, false)]
