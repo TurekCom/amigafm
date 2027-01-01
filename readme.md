@@ -1,5 +1,33 @@
 # Amiga FM
 
+### Konwersja dokumentów Word, OpenDocument i RTF
+
+Alt+Shift+K – wybierz pliki i wspólny format wynikowy. Wybór działa w panelach i w wynikach wyszukiwania.
+
+Dokumenty DOC, ODT i RTF do 16 MiB możesz zapisać jako HTML, Markdown lub TXT, a z odpowiednimi składnikami także jako PDF, DOCX lub EPUB. Do odczytu ODT i RTF jest potrzebny Pandoc. Do konwersji starego DOC wystarczy filtr LibreOffice lub konwerter programu Microsoft Word.
+
+Word 97–2003 (DOC) – format wynikowy dla pozostałych dokumentów, w tym HTML, EPUB i PDF. Wymaga programu Pandoc oraz LibreOffice w standardowej lokalizacji lub w folderze programu w tools/LibreOffice. Konwersja korzysta z osobnego profilu, bez okna i bez otwierania oryginału w pakiecie biurowym. Przy braku składników lista pomija ten format. Układ, złożone style i ilustracje mogą się zmienić. Przy konwersji PDF wynik zależy od tekstu i rozpoznawania skanów.
+
+### Tekst, kodowanie i wzory
+
+F3 – otwórz podgląd tekstu lub dokumentu.
+
+F4 – otwórz istniejący plik w przypisanym edytorze. Zasady zapisu określa edytor.
+
+Shift+F4 – utwórz pusty plik tekstowy. Przy włączonym otwieraniu po utworzeniu program przekazuje go edytorowi.
+
+Alt+Shift+K – otwórz konwersję plików. Po wybraniu TXT lub Markdown jako formatu docelowego przejdź klawiszem Tab do ustawień kodowania i końców wierszy.
+
+Program rozpoznaje UTF-8 i oznaczenia BOM dla UTF-8 oraz UTF-16. W starszych tekstach porównuje Windows-1250, ISO-8859-2, DOS Latin 2 (CP852) i Mazovię (CP667). W krótkich lub wielojęzycznych dokumentach rozpoznanie może być niejednoznaczne. Przed konwersją sprawdź kilka słów z polskimi literami. Dla HTML program odczytuje także deklarację kodowania w nagłówku.
+
+Domyślnie wynik tekstowy używa UTF-8 bez BOM i układu konwertera. Do wyboru są również UTF-8 z BOM, UTF-16 LE lub BE z BOM oraz wymienione cztery dawne kodowania. Jeżeli nie da się zachować wszystkich znaków, wybierz UTF-8. Nie powstanie uszkodzona kopia. Końce wierszy można zmienić na CRLF dla Windows, LF dla Linuksa i współczesnego macOS lub CR dla klasycznego Maca.
+
+W podglądzie Markdown prosty nagłówek metadanych zawierający tytuł lub autorów jest oddzielony od tekstu. Wzory między znakami dolara mają zapis MathML. Sposób czytania zależy od obsługi matematyki w czytniku ekranu. W kopii TXT pozostaje zapis TeX.
+
+Wznowienie czytania lokalnego tekstu w zwykłym podglądzie może odnaleźć miejsce po zmianach w pliku. Przy włączonym zapamiętywaniu pozycji ustawienia przechowują krótki fragment tekstu wokół kursora. Dotyczy to tekstu do 8 MiB w UTF-8. Gdy po zmianie nie ma jednoznacznego dopasowania, czytanie zaczyna się od początku. Podgląd przeglądarkowy pamięta przewinięcie niezmienionego dokumentu.
+
+Przy konwersji PDF do TXT możesz zaznaczyć pomijanie powtarzających się nagłówków i stopek oraz scalanie podzielonych słów. Opcja jest domyślnie wyłączona. Przed użyciem wyniku sprawdź podział stron i wyrazy z łącznikami. Na stronach z dużym obrazem i samą numeracją program próbuje użyć dostępnego w Windows rozpoznawania tekstu.
+
 ### Przenoszenie plików w folderach synchronizowanych
 
 - Ctrl+X – wytnij zaznaczone pliki do schowka.
@@ -49,7 +77,7 @@ Operacje grupowe obejmują widoczne zaznaczenie. Kiedy nie ma zaznaczenia, dzia�
 - Shift+Delete – usuń trwale z pominięciem Kosza.
 - Shift+F8 – usuń trwale z pominięciem Kosza.
 - Escape – anuluj pytanie i zachowaj zaznaczenie.
-- F2 – zmień nazwę wskazanej pozycji. Jeśli pominiesz rozszerzenie pliku, Amiga zachowa dotychczasowe.
+- F2 – zmień nazwę wskazanej pozycji. Jeśli pominiesz rozszerzenie pliku, Amiga domyślnie zachowa dotychczasowe.
 - F3 – otwórz podgląd wskazanego pliku.
 
 Zaznaczanie do początku i końca znajdziesz także w menu zaznaczania, pomocy i palecie poleceń. Przy zmianie kierunku zakres skraca się do pozycji, od której zaczęto, a następnie rośnie w drugą stronę. Osobno zaznaczone pliki pozostają zaznaczone. W listach ostatnich, odłożonych i zmienionych plików działają te same skróty zaznaczania, a dostępne operacje zależą od listy.
@@ -250,7 +278,7 @@ Do zmiany istniejących plików, przenoszenia lub usuwania na ext4 oraz do zapis
 
 `F7` – utwórz pusty folder w bieżącym miejscu w zapisywalnym archiwum ZIP, 7z, TAR lub WIM. Wpisz nazwę i zatwierdź Enterem. Przy zajętej nazwie Amiga podaje przyczynę i zachowuje archiwum. Escape zamyka okno nazwy lub przerywa przygotowanie aktualizacji. Po zapisie lista wskazuje nowy folder.
 
-- `F2` – zmień nazwę pliku lub folderu w zapisywalnym ZIP, 7z, TAR albo WIM. Jeśli pominiesz rozszerzenie pliku, pozostanie ono bez zmian. Amiga przenosi wpisy wewnątrz folderu pod nową ścieżkę. Zajęta nazwa zatrzymuje zmianę.
+- `F2` – zmień nazwę pliku lub folderu w zapisywalnym ZIP, 7z, TAR albo WIM. Jeśli pominiesz rozszerzenie pliku, domyślnie pozostanie ono bez zmian. Amiga przenosi wpisy wewnątrz folderu pod nową ścieżkę. Zajęta nazwa zatrzymuje zmianę.
 - `Delete`, `F8`, `Shift+Delete` lub `Shift+F8` – otwórz „Usuń z archiwum” z nazwami wybranych pozycji i nazwą archiwum. Enter zatwierdza, Escape anuluje. Cyfry działają zgodnie z ustawieniem potwierdzania.
 - `Ctrl+Z` – cofnij utworzenie folderu, zmianę nazwy lub usunięcie wpisów w bieżącej sesji. Amiga przywraca poprzednią wersję archiwum po sprawdzeniu, czy od operacji plik się zmienił.
 
@@ -308,7 +336,7 @@ Pobierz najnowszy plik `AmigaFM-Setup-*.exe` z sekcji Releases i uruchom instala
 - Ctrl+X – wytnij widoczne zaznaczenie lub wskazaną pozycję.
 - Ctrl+V – wklej do folderu w aktywnym panelu.
 - `F2` – zmień nazwę pliku lub folderu. Pole „Nowa nazwa” zawiera dotychczasową nazwę wraz z rozszerzeniem. Kursor jest na początku. Wpisz prefiks, aby dopisać go przed nazwą.
-- `Ctrl+A` – w polu zmiany nazwy zaznacz całość razem z rozszerzeniem, aby zastąpić cały tekst. Po wpisaniu samej nazwy program dopisze poprzednie rozszerzenie pliku. Podanie innego rozszerzenia zmienia je bez konwersji zawartości.
+- `Ctrl+A` – w polu zmiany nazwy zaznacz całość razem z rozszerzeniem, aby zastąpić cały tekst. Po wpisaniu samej nazwy program domyślnie dopisze poprzednie rozszerzenie pliku. Podanie innego rozszerzenia zmienia je bez konwersji zawartości.
 - `Enter` – zatwierdź zmianę nazwy.
 - `Escape` – anuluj zmianę nazwy.
 - `F7` – utwórz folder. Fokus trafia do pola „Nazwa folderu”.
@@ -419,7 +447,9 @@ Kopiowanie plików i folderów między lokalizacjami obsługiwanymi przez Window
 - `Ctrl+F5` – sortuj według daty modyfikacji.
 - `Ctrl+F6` – sortuj według rozmiaru.
 
-Rozszerzenie jest częścią pełnej nazwy pliku. Zasada zachowania rozszerzenia podczas zmiany nazwy działa niezależnie od opcji „Pokaż typ elementu” i ustawień Eksploratora Windows. Na przykład po zmianie „Próba.MP3” na „Audycja” powstanie „Audycja.MP3”. Folderom i plikom bez rozszerzenia program nic nie dopisuje. Menu Widok pozwala dodatkowo włączyć „Pokaż typ elementu”, „Pokaż datę utworzenia” i „Pokaż datę modyfikacji”. Te ustawienia decydują o treści wierszy. Sortowanie ustala ich kolejność.
+Na karcie „Ogólne” w ustawieniach (Ctrl+przecinek) znajdziesz domyślnie włączoną opcję „Zachowaj rozszerzenie pliku, jeśli pominięto je podczas zmiany nazwy”. Wyłącz ją, jeśli chcesz usuwać rozszerzenia przez F2. Wtedy wpisanie „Audycja” zamiast „Próba.MP3” da plik „Audycja” bez rozszerzenia.
+
+Rozszerzenie jest częścią pełnej nazwy pliku. Zasada zachowania rozszerzenia podczas zmiany nazwy działa niezależnie od opcji „Pokaż typ elementu” i ustawień Eksploratora Windows. Przy włączonej opcji po zmianie „Próba.MP3” na „Audycja” powstanie „Audycja.MP3”. Folderom i plikom bez rozszerzenia program nic nie dopisuje. Menu Widok pozwala dodatkowo włączyć „Pokaż typ elementu”, „Pokaż datę utworzenia” i „Pokaż datę modyfikacji”. Te ustawienia decydują o treści wierszy. Sortowanie ustala ich kolejność.
 
 Wybór innego kryterium zaczyna od kierunku rosnącego. Wybór bieżącego kryterium odwraca kierunek. Menu Widok pozwala wskazać kierunek wprost i sortować również według typu pliku lub daty utworzenia. Oba panele używają wspólnej kolejności z zachowaniem filtru, zaznaczeń i wskazanego pliku. Skróty można zmienić w Ustawieniach na karcie „Skróty klawiszowe”.
 
@@ -476,8 +506,8 @@ W tekstowym podglądzie PDF i przy konwersji Amiga ustala kolejność dwóch wyr
 - Konwersja uruchomiona w F3 zostawia podgląd otwarty. Po zapisie lub anulowaniu wracasz do tego samego dokumentu albo nagrania. Odtwarzacz zachowuje pauzę lub kontynuuje odtwarzanie. Ustawione granice fragmentu pozostają dostępne do zapisu.
 - Gdy pojedynczy plik w folderze Windows ma nieznane rozszerzenie albo nie ma go wcale, `Alt+Shift+K` sprawdza jego zawartość przy dostępnym FFmpeg i FFprobe. Jeśli plik zawiera rozpoznawany dźwięk, Amiga otwiera okno „Konwersja audio”. Escape pozwala przerwać sprawdzanie.
 - `Tab` lub `Alt+Z` w oknie konwersji – przejdź do pola „Zapisz w”. Dla plików z serwera albo archiwum Amiga proponuje lokalny folder drugiego panelu lub Pobrane. „Wpisz ścieżkę folderu…” pozwala wskazać inny folder Windows. Kopiowanie źródeł zaczyna się po zatwierdzeniu formatu i folderu. Wynik otrzymuje nazwę źródłową i nowe rozszerzenie. Przy zajętej nazwie możesz zaznaczyć „Zachowuj obie wersje”.
-- „Markdown (MD)” – zapisz TXT, HTML, DOCX, EPUB lub PDF jako plik Markdown. Działa również dla grupy dokumentów w różnych z tych formatów. Amiga przenosi dostępne nagłówki, listy, linki i tabele. Gdy PDF jest skanem, wynik zawiera tekst rozpoznany przez Windows OCR.
-- „PDF z nawigacją” – zapisz TXT, HTML, Markdown, DOCX lub EPUB jako oznaczony PDF. Nagłówki źródła tworzą zakładki w PDF. Wynik opiera się na widoku czytania Amiga FM i zachowuje dostępne w nim listy, linki oraz tabele. Konwersja korzysta z WebView2 i zapisuje dokument w tle.
+- „Markdown (MD)” – zapisz TXT, HTML, DOCX, DOC, RTF, ODT, EPUB lub PDF jako plik Markdown. Działa również dla grupy dokumentów w różnych z tych formatów. Amiga przenosi dostępne nagłówki, listy, linki i tabele. Gdy PDF jest skanem, wynik zawiera tekst rozpoznany przez Windows OCR.
+- „PDF z nawigacją” – zapisz TXT, HTML, Markdown, DOCX, DOC, ODT, RTF lub EPUB jako oznaczony PDF. Nagłówki źródła tworzą zakładki w PDF. Wynik opiera się na widoku czytania Amiga FM i zachowuje dostępne w nim listy, linki oraz tabele. Konwersja korzysta z WebView2 i zapisuje dokument w tle.
 - `Ctrl+T` w podglądzie PDF lub `Alt+Shift+K` i „HTML” – odczytaj nagłówki, listy, tabele, linki internetowe i odsyłacze wewnętrzne w kolejności zapisanej w oznaczonym PDF, gdy jego struktura jest obsługiwana. Odsyłacz wewnętrzny przenosi na początek strony w widoku tekstowym. Dla pozostałych PDF Amiga odczytuje tekst w kolejności stron i rozpoznaje zeskanowane strony.
 - W PDF bez znaczników Amiga udostępnia zapisane odsyłacze do stron tego samego dokumentu oraz linki HTTP i HTTPS. Jednoznacznie rozpoznany podpis staje się linkiem w treści. Pozostałe odsyłacze są w sekcji „Odsyłacze na stronie”. K w trybie przeglądania NVDA lub Tab przechodzi do linku, a Enter otwiera jego cel. Eksport HTML i Markdown zachowuje te odsyłacze.
 - Jeżeli PDF ma zapisany spis treści, w podglądzie tekstu i w wyeksportowanym HTML pojawia się lista rozdziałów z odsyłaczami do stron. W trybie przeglądania NVDA klawisz K przechodzi do linku, a Enter otwiera jego cel. Tab również przechodzi do odsyłaczy.
@@ -618,9 +648,9 @@ Na karcie „Ogólne” odznacz „Odczytuj nazwę panelu przy przełączaniu”
 
 Wciśnij `Ctrl+przecinek` lub otwórz „Ustawienia” w menu Opcje. Karta „Ogólne” zawiera opcje widoku plików, otwierania ulubionych i odczytu postępu. Na karcie „Skróty klawiszowe” można zmieniać przypisania poleceń panelu. Strzałka w prawo na pasku kart albo `Ctrl+Tab` przechodzi do następnej karty. `Ctrl+Shift+Tab` przechodzi do poprzedniej. `Alt+S` przechodzi do pola szukania skrótu. Po zakończeniu zmiany `Alt+Z` zapisuje ustawienia, a `Alt+A` lub Escape anuluje zmiany.
 
-Karta „Dostępność” rozdziela krótkie komunikaty mowy i brajla o zmianach zaznaczenia. Domyślnie mowa jest włączona, a dodatkowy komunikat brajlowski wyłączony. W panelach i na listach wyników najpierw usłyszysz nazwę, a potem „zaznaczone”, na przykład „Próba.txt, zaznaczone”. Oznaczenie pozostaje w wierszu również po wyłączeniu dodatkowych komunikatów.
+Karta „Dostępność” rozdziela krótkie komunikaty mowy i brajla o zmianach zaznaczenia. Domyślnie mowa jest włączona, a dodatkowy komunikat brajlowski wyłączony. Na liście „Położenie informacji o zaznaczeniu” wybierz „Przed nazwą elementu” (domyślnie: „zaznaczone Próba.txt”) albo „Po nazwie elementu” („Próba.txt, zaznaczone”). Ustawienie dotyczy obu paneli, list wyników, mowy i brajla. Oznaczenie pozostaje w wierszu również po wyłączeniu dodatkowych komunikatów.
 
-- Spacja – zmień zaznaczenie bieżącej pozycji. Dodatkowy komunikat podaje nazwę i stan, na przykład „Próba.txt, odznaczone”.
+- Spacja – zmień zaznaczenie bieżącej pozycji. Dodatkowy komunikat podaje nazwę i stan, na przykład „odznaczone Próba.txt” lub „Próba.txt, odznaczone”.
 - Shift+strzałka w dół – rozszerz zaznaczenie w dół lub skróć zakres rozpoczęty w górę.
 - Shift+strzałka w górę – rozszerz zaznaczenie w górę lub skróć zakres rozpoczęty w dół.
 
@@ -693,7 +723,7 @@ W wynikach indeksu działają polecenia plikowe z paneli:
 
 - `Spacja` – zaznacz lub odznacz plik pod kursorem. `Ctrl+A` zaznacza widoczne pliki.
 - `Shift+strzałka w górę lub w dół` – zaznacz zakres widocznych plików.
-- `F2` – zmień nazwę pliku pod kursorem. Pominięte rozszerzenie zostaje zachowane. Jeżeli nowa nazwa pasuje do filtru, fokus wraca do tego pliku.
+- `F2` – zmień nazwę pliku pod kursorem. Pominięte rozszerzenie domyślnie zostaje zachowane. Jeżeli nowa nazwa pasuje do filtru, fokus wraca do tego pliku.
 - `Ctrl+C` – skopiuj pliki do schowka. `Ctrl+X` wycina pliki, a `Alt+Shift+C` kopiuje ich ścieżki jako tekst.
 - `Ctrl+Shift+C` – skopiuj do wybranego folderu. `Ctrl+Shift+V` wkleja pliki ze schowka do wskazanego celu. Zwykłe Ctrl+V wkleja tekst w polu szukania.
 - `Ctrl+Shift+K` lub klawisz Menu kontekstowe – otwórz operacje na wynikach. `Ctrl+F1` włącza pomoc skrótów na liście.

@@ -141,11 +141,29 @@ fn read_pages(path: &Path) -> Result<PdfText, String> {
         document.decrypt("").map_err(pdf_error)?;
     }
     let mut pages = pdf_text_layout::read_pages(&document, send_page);
+    // A scan may still contain selectable pagination. Require a substantial
+    // image, and keep the original text if OCR fails or finds no new content.
+    let originals=pages.iter().map(|p|p.text.clone()).collect::<Vec<_>>();
+    let running=crate::reading::repeated(&originals);
+    for (page,id) in pages.iter_mut().zip(document.get_pages().into_values()){
+        if !page.text.trim().is_empty() && page.links.is_empty()
+            && crate::reading::marginal_text(&page.text,&running)
+            && document.get_page_images(id).is_ok_and(|images|images.iter().any(|img|img.width>=600 && img.height>=600 && img.width.saturating_mul(img.height)>=900_000)){
+            page.text.clear();
+        }
+    }
     let mut notice = if pages.iter().any(|page| page.text.trim().is_empty()) {
         pdf_ocr::fill_unreadable_pages(&bytes, &mut pages, send_page).err()
     } else {
         None
     };
+    for (page,original) in pages.iter_mut().zip(originals){
+        if !original.trim().is_empty() && page.text!=original &&
+            (page.text.trim().is_empty() || crate::reading::marginal_text(&page.text,&running)){
+            page.text=original;
+            page.recognized=false;
+        }
+    }
     if pages.len() < document.get_pages().len() && notice.is_none() {
         notice = Some("Nie udało się odczytać wszystkich stron PDF.".into());
     }
@@ -334,7 +352,16 @@ fn follow(
     received.into_partial(reason).ok_or(error)
 }
 
+pub(super) fn clean_text(document: &PdfText) -> String {
+    let rows = document.pages.iter().map(|page| page.text.clone()).collect::<Vec<_>>();
+    render_text(document, &crate::reading::clean(&rows))
+}
+
 pub(super) fn into_text(document: &PdfText) -> String {
+    render_text(document, &[])
+}
+
+fn render_text(document: &PdfText, cleaned: &[String]) -> String {
     let mut output = String::new();
     if let Some(notice) = &document.notice {
         output.push_str("Uwaga: ");
@@ -352,10 +379,11 @@ pub(super) fn into_text(document: &PdfText) -> String {
             output.push_str(RECOGNIZED);
             output.push_str("\r\n\r\n");
         }
-        if page.text.trim().is_empty() {
+        let text = cleaned.get(index).unwrap_or(&page.text);
+        if text.trim().is_empty() {
             output.push_str(if page.unread { UNREAD } else { NO_PAGE_TEXT });
         } else {
-            output.push_str(&page.text.trim().lines().collect::<Vec<_>>().join("\r\n"));
+            output.push_str(&text.trim().lines().collect::<Vec<_>>().join("\r\n"));
         }
     }
     output

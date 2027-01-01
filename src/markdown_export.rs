@@ -16,7 +16,7 @@ use super::{CREATE_NO_WINDOW_FLAG, document_preview::{self, ConversionTarget, Do
 
 pub(super) const ENGINE_REQUIRED: &str = "Konwersja do Worda i EPUB wymaga lokalnego programu Pandoc.";
 pub(super) const PREVIEW_ENGINE_REQUIRED: &str = "Podgląd ODT i RTF wymaga lokalnego programu Pandoc.";
-pub(super) const OUTPUTS: [ConversionTarget; 2] = [ConversionTarget::Word, ConversionTarget::Epub];
+pub(super) const OUTPUTS: [ConversionTarget; 3] = [ConversionTarget::Word, ConversionTarget::LegacyWord, ConversionTarget::Epub];
 const IMAGE_LIMIT: u64 = 8 * 1024 * 1024;
 const MARKDOWN_WITH_IMAGES: usize = 24 * 1024 * 1024;
 const OUTPUT_LIMIT: u64 = 48 * 1024 * 1024;
@@ -91,6 +91,13 @@ impl Engine {
         &self, input_text: &str, title: &str, input_format: &str, staged: &Path,
         target: ConversionTarget, canceled: &AtomicBool,
     ) -> io::Result<()> {
+        if target == ConversionTarget::LegacyWord {
+            let dir = tempfile::tempdir()?;
+            let intermediate = dir.path().join("dokument.docx");
+            self.write_document(input_text, title, input_format, &intermediate, ConversionTarget::Word, canceled)?;
+            let doc = super::office_filter::convert(&fs::read(intermediate)?, true, canceled)?;
+            return fs::write(staged, doc);
+        }
         let format = match target {
             ConversionTarget::Word => "docx",
             ConversionTarget::Epub => "epub3",

@@ -40,7 +40,9 @@ const CANCEL: u16 = 3808;
 const PROGRESS: u16 = 3809;
 const EXTENSIONS: u16 = 3810;
 const RECENT_EXCLUSIONS: u16 = 3811;
-const WM_RESTORE_PROGRESS_SELECTION: u32 = WM_APP + 1;
+const MARK_ORDER: u16 = 3812;
+const MARK_ORDER_LABEL: &str = "Położenie informacji o zaznaczeniu";
+const WM_RESTORE_COMBO_SELECTION: u32 = WM_APP + 1;
 const GENERAL_PAGE: u8 = 0;
 const SHORTCUTS_PAGE: u8 = 1;
 const APPLICATIONS_PAGE: u8 = 2;
@@ -55,8 +57,8 @@ const EXTENSIONS_HINT: &str = "Wpisz jedną grupę w każdym wierszu, np. .md, .
 const EXCLUSIONS_LABEL: &str = "Wykluczone foldery";
 const EXCLUSIONS_HINT: &str = "Wpisz jedną pełną ścieżkę w każdym wierszu. Foldery i ich podfoldery będą pomijane w nowych i zmienionych plikach z indeksu Windows i chmur.";
 
-const GENERAL_OPTION_COUNT: usize = 11;
-const AUDIO_OPTIONS_START: usize = 21;
+const GENERAL_OPTION_COUNT: usize = 12;
+const AUDIO_OPTIONS_START: usize = GENERAL_OPTION_COUNT + 10;
 const FILE_OPTIONS_START: usize = AUDIO_OPTIONS_START + 5;
 const CHECK_OPTIONS: [&str; FILE_OPTIONS_START + 3] = [
     "Podawaj rozmiar pliku",
@@ -70,6 +72,7 @@ const CHECK_OPTIONS: [&str; FILE_OPTIONS_START + 3] = [
     "Sprawdzaj aktualizacje programu przy uruchomieniu",
     "Otwieraj nowy plik tekstowy po utworzeniu",
     "Pomijaj foldery systemu i aplikacji w nowych i zmienionych plikach",
+    "Zachowaj rozszerzenie pliku, jeśli pominięto je podczas zmiany nazwy",
     "Odczytuj krótki komunikat po zmianie zaznaczenia",
     "Pokazuj krótki komunikat brajlowski po zmianie zaznaczenia",
     "Potwierdzaj wybór cyfrą klawiszem Enter",
@@ -128,6 +131,7 @@ impl Draft {
             self.auto_update,
             self.view.open_new_text_file,
             self.view.omit_application_folders_from_recent,
+            self.view.keep_rename_extension,
             self.view.speak_mark_changes,
             self.view.braille_mark_changes,
             self.view.confirm_numbered_choice_with_enter,
@@ -162,6 +166,7 @@ impl Draft {
             auto_update,
             open_new_text_file,
             omit_application_folders_from_recent,
+            keep_rename_extension,
             speak_mark_changes,
             braille_mark_changes,
             confirm_numbered_choice_with_enter,
@@ -193,6 +198,7 @@ impl Draft {
         self.auto_media = auto_media;
         self.view.open_new_text_file = open_new_text_file;
         self.view.omit_application_folders_from_recent = omit_application_folders_from_recent;
+        self.view.keep_rename_extension = keep_rename_extension;
         self.view.speak_mark_changes = speak_mark_changes;
         self.view.braille_mark_changes = braille_mark_changes;
         self.view.confirm_numbered_choice_with_enter = confirm_numbered_choice_with_enter;
@@ -236,7 +242,9 @@ struct Dialog<'a> {
     reading: reading_page::ReadingPage,
     progress_label: HWND,
     progress_combo: HWND,
-    progress_before_drop: Option<usize>,
+    mark_order_label: HWND,
+    mark_order_combo: HWND,
+    combo_before_drop: Option<usize>,
     search_label: HWND,
     search: HWND,
     list_label: HWND,
@@ -332,6 +340,7 @@ impl AppState {
             let changed_view = ViewOptions {
                 announce_panel_switches: draft.view.announce_panel_switches,
                 speak_mark_changes: draft.view.speak_mark_changes,
+                keep_rename_extension: draft.view.keep_rename_extension,
                 braille_mark_changes: draft.view.braille_mark_changes,
                 open_new_text_file: draft.view.open_new_text_file,
                 omit_application_folders_from_recent: draft.view.omit_application_folders_from_recent,
@@ -400,7 +409,9 @@ unsafe fn show(
         reading: reading_page::ReadingPage::default(),
         progress_label: null_mut(),
         progress_combo: null_mut(),
-        progress_before_drop: None,
+        mark_order_label: null_mut(),
+        mark_order_combo: null_mut(),
+        combo_before_drop: None,
         search_label: null_mut(),
         search: null_mut(),
         list_label: null_mut(),
@@ -447,6 +458,7 @@ unsafe fn show(
     let accessibility: Option<IAccPropServices> =
         CoCreateInstance(&CLSID_AccPropServices, None, CLSCTX_INPROC_SERVER).ok();
     let named_controls = [
+        (windows::Win32::Foundation::HWND(dialog.mark_order_combo), MARK_ORDER_LABEL),
         (windows::Win32::Foundation::HWND(dialog.reading.group), reading_page::GROUP_LABEL),
         (
             windows::Win32::Foundation::HWND(dialog.progress_combo),
@@ -514,6 +526,7 @@ unsafe fn show(
         }
     };
     if saved {
+        dialog.draft.view.mark_after_name = SendMessageW(dialog.mark_order_combo, CB_GETCURSEL, 0, 0) == 1;
         let selected = SendMessageW(dialog.progress_combo, CB_GETCURSEL, 0, 0);
         if let Some(&(mode, _)) = PROGRESS_OPTIONS.get(selected as usize) {
             dialog.draft.progress_speech = mode;
@@ -657,13 +670,13 @@ impl Dialog<'_> {
             reading_modifiers.alt = true;
         }
         if self.reading_key(focused,key,reading_modifiers) { return true; }
-        if focused == self.progress_combo
+        if (focused == self.progress_combo || focused == self.mark_order_combo)
             && modifiers == Modifiers::NONE
             && matches!(key, VK_ESCAPE | VK_RETURN)
         {
             if SendMessageW(focused, CB_GETDROPPEDSTATE, 0, 0) != 0 {
                 if key == VK_ESCAPE {
-                    let previous = self.progress_before_drop.take();
+                    let previous = self.combo_before_drop.take();
                     SendMessageW(focused, CB_SHOWDROPDOWN, 0, 0);
                     if let Some(previous) = previous {
                         SendMessageW(focused, CB_SETCURSEL, previous, 0);
@@ -701,7 +714,10 @@ impl Dialog<'_> {
                         self.restore_all,
                     ]),
                     APPLICATIONS_PAGE => order.push(self.extension_groups),
-                    ACCESSIBILITY_PAGE => order.extend_from_slice(&self.checks[GENERAL_OPTION_COUNT..AUDIO_OPTIONS_START]),
+                    ACCESSIBILITY_PAGE => {
+                        order.extend_from_slice(&self.checks[GENERAL_OPTION_COUNT..AUDIO_OPTIONS_START]);
+                        order.push(self.mark_order_combo);
+                    }
                     AUDIO_PAGE => order.extend_from_slice(&self.checks[AUDIO_OPTIONS_START..FILE_OPTIONS_START]),
                     FILE_OPERATIONS_PAGE => order.extend_from_slice(&self.checks[FILE_OPTIONS_START..]),
                     HISTORY_PAGE => order.push(self.exclusions),
@@ -914,7 +930,7 @@ impl Dialog<'_> {
         for &control in self.checks[..GENERAL_OPTION_COUNT].iter().chain([&self.progress_label, &self.progress_combo]) {
             ShowWindow(control, visibility(GENERAL_PAGE));
         }
-        for &control in &self.checks[GENERAL_OPTION_COUNT..AUDIO_OPTIONS_START] {
+        for &control in self.checks[GENERAL_OPTION_COUNT..AUDIO_OPTIONS_START].iter().chain([&self.mark_order_label, &self.mark_order_combo]) {
             ShowWindow(control, visibility(ACCESSIBILITY_PAGE));
         }
         for &control in &self.checks[AUDIO_OPTIONS_START..FILE_OPTIONS_START] {
@@ -988,8 +1004,9 @@ unsafe extern "system" fn window_proc(
                 dialog.restore_reading_group(wparam);
                 return 0;
             }
-            WM_RESTORE_PROGRESS_SELECTION => {
-                SendMessageW(dialog.progress_combo, CB_SETCURSEL, wparam, 0);
+            WM_RESTORE_COMBO_SELECTION => {
+                let combo = if lparam == MARK_ORDER as isize { dialog.mark_order_combo } else { dialog.progress_combo };
+                SendMessageW(combo, CB_SETCURSEL, wparam, 0);
                 return 0;
             }
             WM_NOTIFY => {
@@ -1007,18 +1024,18 @@ unsafe extern "system" fn window_proc(
                 let code = hiword(wparam as u32);
                 if dialog.reading_event(hwnd,id,code){return 0;}
                 match (id, code) {
-                    (PROGRESS, code) if code == CBN_DROPDOWN as u16 => {
-                        let selected = SendMessageW(dialog.progress_combo, CB_GETCURSEL, 0, 0);
-                        dialog.progress_before_drop = usize::try_from(selected).ok();
+                    (PROGRESS | MARK_ORDER, code) if code == CBN_DROPDOWN as u16 => {
+                        let selected = SendMessageW(lparam as HWND, CB_GETCURSEL, 0, 0);
+                        dialog.combo_before_drop = usize::try_from(selected).ok();
                     }
-                    (PROGRESS, code) if code == CBN_SELENDCANCEL as u16 => {
-                        if let Some(previous) = dialog.progress_before_drop.take() {
+                    (PROGRESS | MARK_ORDER, code) if code == CBN_SELENDCANCEL as u16 => {
+                        if let Some(previous) = dialog.combo_before_drop.take() {
                             // Apply the original value after the native popup finishes closing.
-                            PostMessageW(hwnd, WM_RESTORE_PROGRESS_SELECTION, previous, 0);
+                            PostMessageW(hwnd, WM_RESTORE_COMBO_SELECTION, previous, id as isize);
                         }
                     }
-                    (PROGRESS, code) if code == CBN_CLOSEUP as u16 => {
-                        dialog.progress_before_drop = None;
+                    (PROGRESS | MARK_ORDER, code) if code == CBN_CLOSEUP as u16 => {
+                        dialog.combo_before_drop = None;
                     }
                     (SEARCH, code) if code == EN_CHANGE as u16 && !dialog.list.is_null() => {
                         dialog.rebuild_list()
@@ -1124,7 +1141,7 @@ unsafe fn create_controls(hwnd: HWND, dialog: &mut Dialog<'_>) -> bool {
             label,
             0,
             WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-            [26, 50 + row as i32 * 29, 680, 27],
+            [26, 48 + row as i32 * 27, 696, 26],
         );
         let value = dialog.draft.checks()[index];
         SendMessageW(
@@ -1135,13 +1152,22 @@ unsafe fn create_controls(hwnd: HWND, dialog: &mut Dialog<'_>) -> bool {
         );
         dialog.checks[index] = check;
     }
-    dialog.progress_label = control("STATIC", PROGRESS_LABEL, 0, 0, [26, 370, 696, 20]);
+    dialog.mark_order_label = control("STATIC", MARK_ORDER_LABEL, 0, 0, [26, 326, 696, 20]);
+    dialog.mark_order_combo = control("COMBOBOX", "", MARK_ORDER,
+        WS_TABSTOP | CBS_DROPDOWNLIST as u32, [26, 348, 696, 100]);
+    for label in ["Przed nazwą elementu", "Po nazwie elementu"] {
+        if SendMessageW(dialog.mark_order_combo, CB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM) < 0 {
+            return false;
+        }
+    }
+    SendMessageW(dialog.mark_order_combo, CB_SETCURSEL, dialog.draft.view.mark_after_name as usize, 0);
+    dialog.progress_label = control("STATIC", PROGRESS_LABEL, 0, 0, [26, 374, 696, 20]);
     dialog.progress_combo = control(
         "COMBOBOX",
         "",
         PROGRESS,
         WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
-        [26, 392, 696, 138],
+        [26, 396, 696, 138],
     );
     for (index, &(mode, label)) in PROGRESS_OPTIONS.iter().enumerate() {
         if SendMessageW(
@@ -1229,6 +1255,8 @@ unsafe fn create_controls(hwnd: HWND, dialog: &mut Dialog<'_>) -> bool {
             [
                 dialog.progress_label,
                 dialog.progress_combo,
+                dialog.mark_order_label,
+                dialog.mark_order_combo,
                 dialog.search_label,
                 dialog.search,
                 dialog.list_label,
@@ -1432,6 +1460,29 @@ mod tests {
 
 
     #[test]
+    fn rename_and_mark_settings_preserve_old_profiles_and_round_trip() {
+        let mut draft = Draft {
+            view: serde_json::from_str("{}").unwrap(),
+            open_favorites: false, auto_update: false, auto_media: true, progress_speech: ProgressSpeech::ResultOnly,
+            shortcuts: Bindings::default(), extension_groups: ExtensionGroups::default(),
+            excluded_recent_folders: ExcludedFolders::default(),
+        };
+        let at = CHECK_OPTIONS.iter().position(|label| label.starts_with("Zachowaj rozszerzenie")).unwrap();
+        assert!(at < GENERAL_OPTION_COUNT);
+        let mut checks = draft.checks();
+        assert!(checks[at]);
+        assert!(!draft.view.mark_after_name);
+        let rename = |view: ViewOptions| crate::complete_rename(view.rename_source("A.MP3", true), "B");
+        assert_eq!(rename(draft.view), "B.MP3");
+        checks[at] = false;
+        draft.update_checks(checks);
+        draft.view.mark_after_name = true;
+        let saved: ViewOptions = serde_json::from_str(&serde_json::to_string(&draft.view).unwrap()).unwrap();
+        assert_eq!(rename(saved), "B");
+        assert_eq!(saved.item_mark_message("A.MP3", true), "A.MP3, zaznaczone");
+    }
+
+    #[test]
     fn folder_text_is_a_persistent_accessibility_option() {
         let mut draft = Draft {
             view: serde_json::from_str("{}").unwrap(),
@@ -1506,8 +1557,13 @@ mod tests {
                         valid &= checked() == expected;
                         key(32);
                         valid &= checked() != expected;
+                        for _ in at..AUDIO_OPTIONS_START { key(VK_TAB); }
+                        let combo = focus();
+                        valid &= SendMessageW(combo, CB_GETCURSEL, 0, 0) == (!expected) as isize;
+                        key(if expected { 0x28 } else { 0x26 });
+                        valid &= SendMessageW(combo, CB_GETCURSEL, 0, 0) == expected as isize;
                         if save {
-                            for _ in at..AUDIO_OPTIONS_START { key(VK_TAB); }
+                            key(VK_TAB);
                             valid &= read_window_text(focus()) == "&Zapisz";
                             if valid { key(VK_RETURN); }
                         }
@@ -1526,6 +1582,7 @@ mod tests {
                 }
             }
             assert!(!draft.view.count_folder_text);
+            assert!(draft.view.mark_after_name);
             DestroyWindow(owner);
         }
     }

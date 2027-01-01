@@ -34,11 +34,17 @@ pub(super) fn decode(bytes: &[u8], markup: bool, shortened: bool) -> Decoded {
     if valid > broken {
         return with_encoding(bytes, UTF_8, None);
     }
-    let encoding = guess_polish(bytes);
+    use crate::polish_text::Legacy;
+    let legacy = Legacy::detect(bytes);
     let reason = if declared.is_some() { "Plik podaje błędne kodowanie." } else { "Plik nie podaje swojego kodowania." };
-    with_encoding(bytes, encoding, Some(format!(
-        "{reason} Odczytano go jako {}. Część liter może być błędna.", encoding.name(),
-    )))
+    let warning = |label: &str| Some(format!("{reason} Odczytano go jako {label}. Część liter może być błędna."));
+    match legacy {
+        Legacy::Windows | Legacy::Iso => {
+            let encoding = if legacy == Legacy::Iso { ISO_8859_2 } else { WINDOWS_1250 };
+            with_encoding(bytes, encoding, warning(encoding.name()))
+        }
+        Legacy::Dos | Legacy::Mazovia => finish(&legacy.decode(bytes), false, warning(legacy.label())),
+    }
 }
 
 fn finish(text: &str, lost: bool, mut warning: Option<String>) -> Decoded {
@@ -92,25 +98,10 @@ fn declared_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
         })
     };
     let xml = start.trim_start().strip_prefix("<?xml").and_then(|rest| rest.split("?>").next());
-    let encoding = xml.and_then(|declaration| value("encoding", declaration)).or_else(|| value("charset", &start))?;
+    let encoding = xml.and_then(|declaration| value("encoding", declaration))
+        .or_else(|| crate::document_preview::html_encoding::declared(bytes))?;
     // A readable declaration cannot be in UTF-16.
     Some(if [UTF_16LE, UTF_16BE].contains(&encoding) { UTF_8 } else { encoding }).filter(|&encoding| encoding != REPLACEMENT)
-}
-
-// The two Polish code pages differ in the letters ą, ś and ź only.
-fn guess_polish(bytes: &[u8]) -> &'static Encoding {
-    let (mut windows, mut iso) = (0, 0);
-    for (at, byte) in bytes.iter().enumerate() {
-        let beside_letter = [at.wrapping_sub(1), at + 1].iter()
-            .any(|&near| bytes.get(near).is_some_and(u8::is_ascii_alphabetic));
-        match byte {
-            0x80..=0x9f => windows += 1,
-            0xb9 | 0xa5 if beside_letter => windows += 1,
-            0xb1 | 0xb6 | 0xbc | 0xa1 | 0xa6 | 0xac if beside_letter => iso += 1,
-            _ => {}
-        }
-    }
-    if iso > windows { ISO_8859_2 } else { WINDOWS_1250 }
 }
 
 #[cfg(test)]

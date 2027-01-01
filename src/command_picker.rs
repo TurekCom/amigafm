@@ -111,20 +111,20 @@ pub(super) struct Entry {
 }
 
 impl Entry {
-    fn marked_label(&self) -> String {
+    fn marked_label(&self, options: ViewOptions) -> String {
         // Use the full file name. It can contain the same punctuation as the details.
         if let Some(name) = self.search_name.as_deref().filter(|name| !name.is_empty()) {
             if let Some(details) = self.label.strip_prefix(name) {
-                return format!("{}{details}", super::item_mark_message(name, true));
+                return format!("{}{details}", options.item_mark_message(name, true));
             }
             if matches!(self.target, Target::ChangedFile { .. })
                 && let Some((kind, rest)) = self.label.split_once(". ")
                 && let Some(details) = rest.strip_prefix(name)
             {
-                return format!("{}. {kind}{details}", super::item_mark_message(name, true));
+                return format!("{}. {kind}{details}", options.item_mark_message(name, true));
             }
         }
-        super::item_mark_message(&self.label, true)
+        options.item_mark_message(&self.label, true)
     }
 }
 
@@ -1024,7 +1024,7 @@ impl Picker<'_> {
             && let Some(view) = self.result_view() && let Some(path) = self.result_file_path(file_index)
             && view.marked.contains(path)
         {
-            self.entries[index].marked_label()
+            self.entries[index].marked_label(self.files.as_ref().map(|files| files.options).unwrap_or_default())
         } else {
             name.clone()
         }
@@ -1560,7 +1560,8 @@ impl Picker<'_> {
                     && let Some(path) = entry.target.file_index().and_then(|i| self.result_file_path(i))
                     && let Some(view) = self.result_view()
                 {
-                    status = super::item_mark_message(name, view.marked.contains(path));
+                    let options = self.files.as_ref().map(|files| files.options).unwrap_or_default();
+                    status = options.item_mark_message(name, view.marked.contains(path));
                 }
                 let row = SendMessageW(self.list, LB_GETCURSEL, 0, 0) as usize;
                 self.replace_result_row(row);
@@ -1700,7 +1701,11 @@ impl Picker<'_> {
                         let selected = position.files(self.mode, |index| self.result_file_path(index));
                         let clipboard_ready = super::clipboard_files::has_file_paths();
                         if ResultCommand::ToggleMark.unavailable(&selected, &view.marked, clipboard_ready).is_none() {
-                            help.push_str(" W zaznaczonym wierszu po nazwie usłyszysz „zaznaczone”.");
+                            help.push_str(if files.options.mark_after_name {
+                                " W zaznaczonym wierszu po nazwie usłyszysz „zaznaczone”."
+                            } else {
+                                " W zaznaczonym wierszu przed nazwą usłyszysz „zaznaczone”."
+                            });
                         }
                         for command in ResultCommand::ALL {
                             let keys = files.bindings.labels(command.action());
@@ -2458,14 +2463,16 @@ mod tests {
             label: r"Raport, folder 01.txt, folder D:\Dane".into(),
             search_name: Some("Raport, folder 01.txt".into()),
         };
-        assert_eq!(entry.marked_label(), r"Raport, folder 01.txt, zaznaczone, folder D:\Dane");
+        assert!(entry.marked_label(ViewOptions::default()).starts_with("zaznaczone Raport"));
+        let options = ViewOptions { mark_after_name: true, ..Default::default() };
+        assert_eq!(entry.marked_label(options), r"Raport, folder 01.txt, zaznaczone, folder D:\Dane");
         assert_eq!(entry.search_name.as_deref(), Some("Raport, folder 01.txt"));
         entry.target = Target::ChangedFile { index: 0, action: HistoryAction::Open };
         entry.label = "Zmieniono. Raport, folder 01.txt. Wykryto dziś.".into();
-        assert_eq!(entry.marked_label(), "Raport, folder 01.txt, zaznaczone. Zmieniono. Wykryto dziś.");
+        assert_eq!(entry.marked_label(options), "Raport, folder 01.txt, zaznaczone. Zmieniono. Wykryto dziś.");
         entry.target = Target::IndexedFile { index: 0, action: HistoryAction::Open };
         entry.label = "Raport, folder 01.txt. Zmieniono dziś.".into();
-        assert_eq!(entry.marked_label(), "Raport, folder 01.txt, zaznaczone. Zmieniono dziś.");
+        assert_eq!(entry.marked_label(options), "Raport, folder 01.txt, zaznaczone. Zmieniono dziś.");
     }
 
     #[test]

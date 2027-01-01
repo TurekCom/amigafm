@@ -1,5 +1,9 @@
 # Notices
 
+## math-core
+
+Markdown formulas use math-core 0.9.1 and math-core-renderer-internal 0.9.1, distributed under the MIT license. The preview renders MathML locally.
+
 ## NVDA Controller Client
 
 Amiga FM distributes `nvdaControllerClient.dll` so the application can send speech messages to NVDA.

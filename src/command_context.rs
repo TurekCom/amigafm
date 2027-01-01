@@ -144,9 +144,9 @@ impl AppState {
                 .is_some_and(|entry| entry.kind == EntryKind::File) => "Otwórz tymczasową kopię pliku z archiwum w domyślnej aplikacji Windows",
             PanelAction::Open => "Otwórz wskazany element",
             PanelAction::Up => "Przejdź do katalogu nadrzędnego lub listy lokalizacji",
-            PanelAction::ToggleMark => "Zaznacz lub odznacz wskazany element. Najpierw usłyszysz nazwę, potem stan zaznaczenia. Krótkie komunikaty mowy i brajla ustawisz na karcie Dostępność",
-            PanelAction::ExtendSelection(false) => "Zaznacz zakres o jeden wiersz w górę. Po nazwie usłyszysz „zaznaczone”. Zmiana kierunku skraca zakres. Wcześniejsze zaznaczenia pozostają",
-            PanelAction::ExtendSelection(true) => "Zaznacz zakres o jeden wiersz w dół. Po nazwie usłyszysz „zaznaczone”. Zmiana kierunku skraca zakres. Wcześniejsze zaznaczenia pozostają",
+            PanelAction::ToggleMark => "Zaznacz lub odznacz wskazany element. Kolejność odczytu i komunikaty mowy i brajla ustawisz na karcie Dostępność",
+            PanelAction::ExtendSelection(false) => "Zaznacz zakres o jeden wiersz w górę. Zmiana kierunku skraca zakres. Wcześniejsze zaznaczenia pozostają",
+            PanelAction::ExtendSelection(true) => "Zaznacz zakres o jeden wiersz w dół. Zmiana kierunku skraca zakres. Wcześniejsze zaznaczenia pozostają",
             PanelAction::ExtendToEdge(false) => "Zaznacz do początku listy wraz z bieżącą pozycją. Filtr ogranicza zakres. Wcześniejsze pojedyncze zaznaczenia pozostają",
             PanelAction::ExtendToEdge(true) => "Zaznacz do końca listy wraz z bieżącą pozycją. Filtr ogranicza zakres. Wcześniejsze pojedyncze zaznaczenia pozostają",
             PanelAction::ClipboardCopy if matches!(&self.panels[panel_index].location, PanelLocation::Remote(_)) => {
@@ -164,10 +164,10 @@ impl AppState {
             PanelAction::InvertMarks => "Odwróć zaznaczenie",
             PanelAction::SwitchPanel => "Przełącz do drugiego panelu",
             PanelAction::ContextMenu => "Pokaż menu kontekstowe Amiga FM. Na końcu jest klasyczne menu kontekstowe Windows, jeśli jest dostępne",
-            PanelAction::Rename if archive => "Zmień nazwę pliku lub folderu w archiwum. Kursor jest na początku dotychczasowej nazwy. Jeśli pominiesz rozszerzenie pliku, program zachowa dotychczasowe. Ctrl+Z przywraca poprzednią nazwę w tej sesji",
+            PanelAction::Rename if archive => "Zmień nazwę pliku lub folderu w archiwum. Kursor jest na początku dotychczasowej nazwy. Jeśli pominiesz rozszerzenie pliku, jego zachowanie zależy od ustawienia na karcie Ogólne. Ctrl+Z przywraca poprzednią nazwę w tej sesji",
             PanelAction::Rename if remote.as_ref().is_some_and(|location| location.resource.protocol == NetworkProtocol::WebDav) =>
-                "Zmień nazwę na serwerze WebDAV. Kursor jest na początku dotychczasowej nazwy. Jeśli pominiesz rozszerzenie pliku, program zachowa dotychczasowe. Ctrl+Z może przywrócić poprzednią nazwę pliku, gdy serwer potwierdzi jego wersję",
-            PanelAction::Rename => "Zmień nazwę wskazanego pliku lub folderu. Kursor jest na początku dotychczasowej nazwy. Jeśli pominiesz rozszerzenie pliku, program zachowa dotychczasowe. Ctrl+A zaznacza całość",
+                "Zmień nazwę na serwerze WebDAV. Kursor jest na początku dotychczasowej nazwy. Jeśli pominiesz rozszerzenie pliku, jego zachowanie zależy od ustawienia na karcie Ogólne. Ctrl+Z może przywrócić poprzednią nazwę pliku, gdy serwer potwierdzi jego wersję",
+            PanelAction::Rename => "Zmień nazwę wskazanego pliku lub folderu. Kursor jest na początku dotychczasowej nazwy. Jeśli pominiesz rozszerzenie pliku, jego zachowanie zależy od ustawienia na karcie Ogólne. Ctrl+A zaznacza całość",
             PanelAction::Copy if archive => {
                 "Wypakuj wskazane pozycje z archiwum do drugiego panelu. Fokus zostaje w panelu źródłowym"
             }
@@ -236,9 +236,9 @@ impl AppState {
             PanelAction::PreviousSameExtension => "Przejdź do poprzedniego widocznego pliku o tym samym rozszerzeniu",
             PanelAction::NextSameExtension => "Przejdź do następnego widocznego pliku o tym samym rozszerzeniu",
             PanelAction::BackgroundAudio(_) => panel_commands::menu_name_for_action(action).unwrap_or("Steruj odtwarzaniem w tle"),
-            PanelAction::ConvertDocument if archive || remote.is_some() => "Konwertuj dokumenty, nagrania i obrazy. Wybierz format i folder Windows do zapisania wyniku",
-            PanelAction::ConvertDocument if audio_conversion::Engine::discover().is_some() => "Konwertuj dokumenty, nagrania i obrazy lub wyodrębnij dźwięk z filmu. Możesz też sprawdzić, czy pojedynczy plik o nieznanym rozszerzeniu zawiera dźwięk",
-            PanelAction::ConvertDocument => "Konwertuj dokumenty i obrazy. Wybierz format i folder zapisu",
+            PanelAction::ConvertDocument if archive || remote.is_some() => "Konwertuj dokumenty, nagrania i obrazy. Wybierz format i folder Windows do zapisania wyniku. Dla TXT i Markdown wybierzesz kodowanie i końce wierszy. Pliki DOC, ODT i RTF do 16 MiB wymagają odpowiedniego czytnika. Zapis DOC wymaga LibreOffice i programu Pandoc.",
+            PanelAction::ConvertDocument if audio_conversion::Engine::discover().is_some() => "Konwertuj dokumenty, nagrania i obrazy lub wyodrębnij dźwięk z filmu. Możesz też sprawdzić, czy pojedynczy plik o nieznanym rozszerzeniu zawiera dźwięk. Dla TXT i Markdown wybierzesz kodowanie i końce wierszy. Pliki DOC, ODT i RTF do 16 MiB wymagają odpowiedniego czytnika. Zapis DOC wymaga LibreOffice i programu Pandoc.",
+            PanelAction::ConvertDocument => "Konwertuj dokumenty i obrazy. Wybierz format i folder zapisu. Dla TXT i Markdown wybierzesz kodowanie i końce wierszy. Pliki DOC, ODT i RTF do 16 MiB wymagają odpowiedniego czytnika. Zapis DOC wymaga LibreOffice i programu Pandoc.",
             PanelAction::DeferFiles => "Odłóż wskazany plik lub widoczne zaznaczenie do wspólnej listy. Każda ścieżka trafia na listę raz",
             PanelAction::DeferredFiles => "Otwórz odłożone pliki. Skopiuj zaznaczone pliki do schowka lub folderu albo usuń wpis z listy",
             PanelAction::MarkAll => "Zaznacz wszystko",
@@ -2004,7 +2004,7 @@ mod tests {
                 assert!(label.contains("Próba.MP3"));
                 assert_eq!(label.contains("Nagranie"), show);
             }
-            assert_eq!(crate::complete_rename(&file.name, "Nowa", true), "Nowa.MP3");
+            assert_eq!(crate::complete_rename(Some(&file.name), "Nowa"), "Nowa.MP3");
             let action = PanelAction::Rename;
             assert_eq!(app.shortcut_action(0x71, Modifiers::NONE), Some(action));
             assert!(app.menu_command_available(0, IDM_RENAME));
@@ -3555,6 +3555,9 @@ mod tests {
             ("Strona.HTML", true),
             ("Rozdział.md", true),
             ("Dokument.docx", true),
+            ("Stary.doc", crate::legacy_word_preview::Engine::discover().is_some() || crate::office_filter::program().is_some()),
+            ("Tekst.rtf", crate::markdown_export::Engine::discover().is_some()),
+            ("Tekst.odt", crate::markdown_export::Engine::discover().is_some()),
             ("Książka.epub", true),
             ("Dokument.pdf", true),
             ("Ilustracja.png", true),

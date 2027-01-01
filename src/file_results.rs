@@ -145,7 +145,7 @@ impl ResultCommand {
 
     pub(super) fn description(self) -> &'static str {
         match self {
-            Self::Rename => "Zmień nazwę pliku pod kursorem. Jeśli pominiesz rozszerzenie, program zachowa dotychczasowe",
+            Self::Rename => "Zmień nazwę pliku pod kursorem. Jeśli pominiesz rozszerzenie, jego zachowanie zależy od ustawienia na karcie Ogólne",
             _ => self.label(),
         }
     }

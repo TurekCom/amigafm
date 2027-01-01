@@ -22,6 +22,58 @@ const FORMAT_LABEL: &str = "Format docelowy";
 const FOLDER_LABEL: &str = "Zapisz w";
 const KEEP_BOTH_ID: i32 = 3710;
 const FORMAT_ID: i32 = 3711;
+const ENCODING_ID:i32=3713;
+const ENDING_ID:i32=3714;
+use crate::polish_text::{Eol, Legacy};
+#[derive(Clone, Copy, Default)]
+struct TextOutput {
+    encoding: usize,
+    ending: usize,
+}
+impl TextOutput {
+    fn labels() -> Vec<&'static str> {
+        ["UTF-8 bez BOM", "UTF-8 z BOM", "UTF-16 LE z BOM", "UTF-16 BE z BOM"]
+            .into_iter()
+            .chain(Legacy::ALL.into_iter().map(Legacy::label))
+            .collect()
+    }
+    fn endings() -> Vec<&'static str> {
+        std::iter::once("Układ konwertera")
+            .chain(Eol::ALL.into_iter().map(Eol::label))
+            .collect()
+    }
+    fn encode(self, mut text: String) -> io::Result<Vec<u8>> {
+        if self.ending > 0 {
+            let style = *Eol::ALL
+                .get(self.ending - 1)
+                .ok_or_else(|| io::Error::other("Wybierz końce wierszy."))?;
+            text = Eol::convert(&text, &[], style);
+        }
+        let bytes = match self.encoding {
+            0 => text.into_bytes(),
+            1 => [b"\xef\xbb\xbf" as &[u8], text.as_bytes()].concat(),
+            2 | 3 => std::iter::once(0xfeff)
+                .chain(text.encode_utf16())
+                .flat_map(|u| {
+                    if self.encoding == 2 {
+                        u.to_le_bytes()
+                    } else {
+                        u.to_be_bytes()
+                    }
+                })
+                .collect(),
+            i => Legacy::ALL
+                .get(i - 4)
+                .and_then(|p| p.encode(&text))
+                .ok_or_else(|| io::Error::other("Wybrane kodowanie nie zachowa wszystkich znaków. Wybierz UTF-8."))?,
+        };
+        Ok(bytes)
+    }
+}
+fn text_target(t: ConversionTarget) -> bool {
+    matches!(t, ConversionTarget::PlainText | ConversionTarget::Markdown)
+}
+
 const FOLDER_ID: i32 = 3712;
 const SUPPORTED: &str = "Wybierz do konwersji obsługiwane dokumenty, nagrania lub obrazy.";
 const UNSUPPORTED_FORMAT: &str = "Format źródłowy wybranego pliku nie jest obsługiwany przez konwerter.";
@@ -151,7 +203,10 @@ fn common_targets(paths: &[&Path]) -> Result<Vec<ConversionTarget>, &'static str
     }
     let audio_count = paths.iter().filter(|path| audio_conversion::supports_input(path)).count();
     if audio_count == 0 {
-        return common_document_targets(paths.iter().copied(), pdf_export::available(), markdown_export::Engine::discover().is_some());
+        let pandoc = markdown_export::Engine::discover().is_some();
+        let office = office_filter::program().is_some();
+        let word = office || legacy_word_preview::Engine::discover().is_some();
+        return document_targets(paths.iter().copied(), pdf_export::available(), pandoc, word, office);
     }
     if audio_count != paths.len() {
         return Err(MIXED_TYPES);
@@ -177,13 +232,29 @@ fn available_targets<T: Copy + PartialEq>(
     }
 }
 
+#[cfg(test)]
 fn common_document_targets<'a>(
+    paths: impl IntoIterator<Item = &'a Path>, pdf: bool, pandoc: bool,
+) -> Result<Vec<ConversionTarget>, &'static str> {
+    document_targets(paths, pdf, pandoc, false, false)
+}
+
+fn document_targets<'a>(
     paths: impl IntoIterator<Item = &'a Path>,
     include_pdf: bool,
     include_pandoc_exports: bool,
+    word_reader: bool,
+    word_writer: bool,
 ) -> Result<Vec<ConversionTarget>, &'static str> {
-    let mut formats = paths.into_iter().map(|path| Format::convertible(path).ok_or(UNSUPPORTED_FORMAT));
+    let mut formats = paths.into_iter().map(|path| match Format::convertible(path) {
+        Some(Format::LegacyWord) if !word_reader => Err("Odczyt DOC wymaga konwertera programu Word lub LibreOffice."),
+        Some(Format::OpenDocument | Format::RichText) if !include_pandoc_exports =>
+            Err("Konwersja ODT i RTF wymaga programu Pandoc."),
+        Some(format) => Ok(format),
+        None => Err(UNSUPPORTED_FORMAT),
+    });
     let first = formats.next().ok_or("Wskaż plik do konwersji.")??;
+    let mut can_export_doc = include_pandoc_exports && word_writer && first != Format::LegacyWord;
     let mut can_export_pdf = include_pdf && first != Format::Pdf;
     let mut can_export_word = include_pandoc_exports && first != Format::Word;
     let mut can_export_epub = include_pandoc_exports && first != Format::Epub;
@@ -192,6 +263,7 @@ fn common_document_targets<'a>(
         let format = format?;
         can_export_pdf &= format != Format::Pdf;
         can_export_word &= format != Format::Word;
+        can_export_doc &= format != Format::LegacyWord;
         can_export_epub &= format != Format::Epub;
         let allowed = format.conversion_targets();
         targets.retain(|target| allowed.contains(target));
@@ -201,6 +273,9 @@ fn common_document_targets<'a>(
     }
     if can_export_word {
         targets.push(ConversionTarget::Word);
+    }
+    if can_export_doc {
+        targets.push(ConversionTarget::LegacyWord);
     }
     if can_export_epub {
         targets.push(ConversionTarget::Epub);
@@ -359,7 +434,7 @@ impl AppState {
             Some(ConversionTarget::Image(_)) => ("Konwersja obrazów", "Konwertowanie obrazów"),
             _ => ("Konwersja dokumentów", "Konwertowanie dokumentów"),
         };
-        let settings = match show_dialog(owner, &self.nvda, title, &summary, &targets, &folders) {
+        let settings = match show_dialog(owner, &self.nvda, title, &summary, &targets, &folders, files.iter().all(|f|Format::convertible(&f.path)==Some(Format::Pdf))) {
             Ok(Some(settings)) => settings,
             Ok(None) => return,
             Err(error) => {
@@ -591,17 +666,44 @@ fn convert_one(
             let pages = pdf_import::extract(source, &reading, |done, total| progress(done as f64, Some(total as f64)))?;
             warning = pages.notice().map(|notice| format!("Tekst jest niepełny. {notice}"));
             match settings.target {
+                ConversionTarget::PlainText if settings.clean_pdf=>pdf_import::clean_text(&pages),
                 ConversionTarget::PlainText => pdf_import::into_text(&pages),
-                ConversionTarget::Html | ConversionTarget::Word | ConversionTarget::Epub => pdf_import::into_html(title, &pages),
+                ConversionTarget::Html | ConversionTarget::Word | ConversionTarget::LegacyWord | ConversionTarget::Epub => pdf_import::into_html(title, &pages),
                 ConversionTarget::Markdown => pdf_import::into_markdown(title, &pages)?,
                 _ => return Err(io::Error::other("Wybrany format docelowy jest niedostępny dla PDF.")),
             }
         }
-        Format::Word | Format::Epub => {
-            let (html, remarks) = if format == Format::Word {
-                document_preview::whole_docx(file, title, canceled)?
-            } else {
-                document_preview::whole_epub(file, title, canceled)?
+        Format::Word | Format::Epub | Format::LegacyWord | Format::OpenDocument | Format::RichText => {
+            let (html, remarks) = match format {
+                Format::Word => document_preview::whole_docx(file, title, canceled)?,
+                Format::Epub => document_preview::whole_epub(file, title, canceled)?,
+                _ => {
+                    let limit = document_preview::REMOTE_DOCX_LIMIT;
+                    let bytes = read_prefix(file, limit)?;
+                    if bytes.len() > limit {
+                        return Err(io::Error::other("Konwersja DOC, ODT lub RTF obsługuje dokumenty do 16 MiB."));
+                    }
+                    let document = if let Some(reader) = format.pandoc_reader() {
+                        markdown_export::Engine::discover()
+                            .ok_or_else(|| io::Error::other("Odczyt dokumentu wymaga programu Pandoc."))?
+                            .preview(&bytes, title, reader, canceled)
+                    } else if office_filter::program().is_some() {
+                        let docx = office_filter::convert(&bytes, false, canceled)?;
+                        document_preview::from_docx(io::Cursor::new(docx), title, canceled)
+                    } else {
+                        legacy_word_preview::Engine::discover()
+                            .ok_or_else(|| io::Error::other(legacy_word_preview::ENGINE_REQUIRED))?
+                            .preview(&bytes, title, canceled)
+                    }?;
+                    if !document.complete {
+                        return Err(io::Error::other("Dokument przekracza rozmiar obsługiwany przez konwersję."));
+                    }
+                    let html = match document.page {
+                        Some(page) => fs::read_to_string(&page.file.path)?,
+                        None => document.html,
+                    };
+                    (html, None)
+                }
             };
             warning = remarks;
             check_canceled()?;
@@ -651,6 +753,8 @@ fn convert_one(
                 return Err(error);
             }
         }
+    } else if text_target(settings.target) {
+        settings.text.encode(contents)?
     } else {
         contents.into_bytes()
     };
@@ -670,6 +774,8 @@ fn output_path(source: &Path, folder: Option<&Path>, target: ConversionTarget) -
 
 #[derive(Clone, Copy)]
 struct Conversion {
+    text: TextOutput,
+    clean_pdf: bool,
     target: ConversionTarget,
     folder: usize,
     keep_both: bool,
@@ -682,6 +788,9 @@ struct Dialog<'a> {
     controls: Vec<HWND>,
     format: HWND,
     folder: HWND,
+    options: [HWND; 4],
+    pdf_only: bool,
+    clean_pdf: HWND,
     dropdown_selection: Option<(HWND, LRESULT)>,
     keep_both: HWND,
     done: bool,
@@ -699,18 +808,19 @@ unsafe fn show_dialog(
     summary: &str,
     targets: &[ConversionTarget],
     folders: &[OutputFolder],
+    pdf_only:bool,
 ) -> Result<Option<Conversion>, String> {
     let previous_focus = GetFocus();
     let mut dialog = Dialog {
         summary, targets, folders, controls: Vec::new(),
-        format: null_mut(), folder: null_mut(), dropdown_selection: None, keep_both: null_mut(),
+        pdf_only,clean_pdf:null_mut(),options:[null_mut();4], format: null_mut(), folder: null_mut(), dropdown_selection: None, keep_both: null_mut(),
         done: false, result: None,
     };
     EnableWindow(owner, 0);
     let hwnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, wide(CLASS).as_ptr(),
         wide(title).as_ptr(), WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 624, 254, owner, null_mut(), GetModuleHandleW(null()),
+        CW_USEDEFAULT, CW_USEDEFAULT, 624, if targets.iter().copied().any(text_target){if pdf_only{362}else{330}}else{254}, owner, null_mut(), GetModuleHandleW(null()),
         (&mut dialog as *mut Dialog<'_>).cast(),
     );
     if hwnd.is_null() {
@@ -721,7 +831,7 @@ unsafe fn show_dialog(
     let _apartment = ComApartment::new();
     let accessibility: Option<IAccPropServices> =
         CoCreateInstance(&CLSID_AccPropServices, None, CLSCTX_INPROC_SERVER).ok();
-    let names = [(dialog.format, FORMAT_LABEL), (dialog.folder, FOLDER_LABEL)];
+    let names = [(dialog.format, FORMAT_LABEL), (dialog.folder, FOLDER_LABEL), (dialog.options[1],"Kodowanie wyniku"), (dialog.options[3],"Końce wierszy")];
     let properties = [PROPID_ACC_NAME, Name_Property_GUID];
     if let Some(services) = &accessibility {
         for (control, name) in names.into_iter().filter(|(control, _)| !control.is_null()) {
@@ -744,7 +854,7 @@ unsafe fn show_dialog(
         }
         let focused = GetFocus();
         let for_dialog = message.hwnd == hwnd || IsChild(hwnd, message.hwnd) != 0;
-        let drop_open = (focused == dialog.format || focused == dialog.folder)
+        let drop_open = (focused == dialog.format || focused == dialog.folder || dialog.options.contains(&focused))
             && !focused.is_null() && SendMessageW(focused, CB_GETDROPPEDSTATE, 0, 0) != 0;
         if message.message == WM_KEYDOWN && (drop_open || for_dialog) {
             if is_repeated_dialog_action(&message) {
@@ -768,13 +878,17 @@ unsafe fn show_dialog(
                         OBJID_CLIENT, CHILDID_SELF as i32,
                     );
                 }
+                update_text_controls(&dialog);
                 continue;
             }
         }
         if !drop_open && for_dialog {
             if message.message == WM_KEYDOWN {
                 match message.wParam as u16 {
-                    VK_TAB => { focus_in_order(&dialog.controls, focused, shift_pressed()); continue; }
+                    VK_TAB => {
+                        let visible=dialog.controls.iter().copied().filter(|&c|windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(c)!=0).collect::<Vec<_>>();
+                        focus_in_order(&visible, focused, shift_pressed()); continue;
+                    }
                     VK_ESCAPE => break,
                     VK_RETURN => {
                         let last = dialog.controls.last().copied();
@@ -822,7 +936,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             WM_CREATE => return if create_controls(hwnd, dialog) { 0 } else { -1 },
             WM_CLOSE => { dialog.done = true; return 0; }
             WM_COMMAND => match i32::from(loword(wparam as u32)) {
-                FORMAT_ID | FOLDER_ID if hiword(wparam as u32) == CBN_DROPDOWN as u16 => {
+                FORMAT_ID if hiword(wparam as u32)==CBN_SELCHANGE as u16=>{
+                    update_text_controls(dialog);return 0;
+                }
+                FORMAT_ID | FOLDER_ID | ENCODING_ID | ENDING_ID if hiword(wparam as u32) == CBN_DROPDOWN as u16 => {
                     let combo = lparam as HWND;
                     dialog.dropdown_selection = Some((combo, SendMessageW(combo, CB_GETCURSEL, 0, 0)));
                     return 0;
@@ -838,6 +955,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                         && folder < dialog.folders.len()
                     {
                         dialog.result = Some(Conversion {
+                            clean_pdf:dialog.pdf_only && target==ConversionTarget::PlainText && SendMessageW(dialog.clean_pdf,BM_GETCHECK,0,0)!=0,
+                            text:if text_target(target){TextOutput{
+                                encoding:SendMessageW(dialog.options[1],CB_GETCURSEL,0,0) as usize,
+                                ending:SendMessageW(dialog.options[3],CB_GETCURSEL,0,0) as usize,
+                            }}else{TextOutput::default()},
                             target,
                             folder,
                             keep_both: SendMessageW(dialog.keep_both, BM_GETCHECK, 0, 0) != 0,
@@ -853,6 +975,33 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         }
     }
     DefWindowProcW(hwnd, message, wparam, lparam)
+}
+
+unsafe fn update_text_controls(dialog: &Dialog<'_>) {
+    let idx = SendMessageW(dialog.format, CB_GETCURSEL, 0, 0) as usize;
+    let visible = dialog.targets.get(idx).is_some_and(|&t| text_target(t));
+    if !dialog.clean_pdf.is_null() {
+        ShowWindow(
+            dialog.clean_pdf,
+            if dialog.targets.get(idx) == Some(&ConversionTarget::PlainText) {
+                SW_SHOW
+            } else {
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE
+            },
+        );
+    }
+    for h in dialog.options {
+        if !h.is_null() {
+            ShowWindow(
+                h,
+                if visible {
+                    SW_SHOW
+                } else {
+                    windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE
+                },
+            );
+        }
+    }
 }
 
 unsafe fn create_controls(hwnd: HWND, dialog: &mut Dialog<'_>) -> bool {
@@ -889,12 +1038,32 @@ unsafe fn create_controls(hwnd: HWND, dialog: &mut Dialog<'_>) -> bool {
         let label = format!("Zapisz w: {}", dialog.folders[0].label());
         control("STATIC", &label, 0, 0, [12, 92, 576, 24]);
     }
+    let dy=if dialog.targets.iter().copied().any(text_target){
+        for (i,(id,name,items)) in [(ENCODING_ID,"Kodowanie wyniku",TextOutput::labels()),(ENDING_ID,"Końce wierszy",TextOutput::endings())].into_iter().enumerate(){
+            let y=124+38*i as i32;
+            dialog.options[2*i]=control("STATIC",name,0,0,[12,y+4,148,24]);
+            let combo=control("COMBOBOX","",id,style,[164,y,424,228]);
+            for item in items{
+                if SendMessageW(combo,CB_ADDSTRING,0,wide(item).as_ptr() as LPARAM)<0{return false;}
+            }
+            SendMessageW(combo,CB_SETCURSEL,0,0);
+            dialog.options[2*i+1]=combo;
+            dialog.controls.push(combo);
+        }
+        if dialog.pdf_only{
+            dialog.clean_pdf=control("BUTTON","Pomiń stałe nagłówki i stopki, scal podzielone słowa w TXT",3715,
+                WS_TABSTOP | BS_AUTOCHECKBOX as u32,[12,199,576,24]);
+            dialog.controls.push(dialog.clean_pdf);
+        }
+        update_text_controls(dialog);
+        if dialog.pdf_only{108}else{76}
+    }else{0};
     dialog.keep_both = control("BUTTON", "Zachowuj obie wersje przy zajętej nazwie", KEEP_BOTH_ID,
-        WS_TABSTOP | BS_AUTOCHECKBOX as u32, [12, 125, 576, 24]);
+        WS_TABSTOP | BS_AUTOCHECKBOX as u32, [12, 125+dy, 576, 24]);
     let start = control("BUTTON", "Konwertuj", ID_DIALOG_OK,
-        WS_TABSTOP | BS_DEFPUSHBUTTON as u32, [344, 172, 115, 28]);
+        WS_TABSTOP | BS_DEFPUSHBUTTON as u32, [344, 172+dy, 115, 28]);
     let cancel = control("BUTTON", "Anuluj", ID_DIALOG_CANCEL,
-        WS_TABSTOP | BS_PUSHBUTTON as u32, [472, 172, 116, 28]);
+        WS_TABSTOP | BS_PUSHBUTTON as u32, [472, 172+dy, 116, 28]);
     dialog.controls.extend([dialog.keep_both, start, cancel]);
     dialog.controls.iter().all(|control| !control.is_null())
 }
@@ -910,7 +1079,7 @@ mod tests {
             let source = folder.path().join(name);
             fs::write(&source, bytes).unwrap();
             let output = output_path(&source, None, target).unwrap();
-            let settings = Conversion { target, folder: 0, keep_both: true };
+            let settings = Conversion { clean_pdf: false, text: TextOutput::default(), target, folder: 0, keep_both: true };
             let (path, warning) = convert_one(&source, name, &output, settings, &AtomicBool::new(false), &mut None, &mut |_, _| {}).unwrap();
             (fs::read_to_string(path).unwrap(), warning)
         };
@@ -949,6 +1118,21 @@ mod tests {
         let (outcome, lines) = report(1, 0, 0, true);
         assert!(outcome == WorkerOutcome::Canceled);
         assert_eq!(lines, ["Anulowano konwersję. Liczba zapisanych plików: 1."]);
+    }
+
+    #[test]
+    fn office_targets_match_available_readers_and_writers() {
+        use ConversionTarget::{Epub,Html,Markdown,PlainText,LegacyWord,Word,Pdf};
+        let doc = [Path::new("x.DOC")];
+        let mix = [Path::new("a.odt"),Path::new("b.RTF")];
+        assert!(document_targets(doc,true,true,false,false).is_err());
+        assert!(document_targets(mix,true,false,true,true).is_err());
+        assert_eq!(document_targets(doc,true,false,true,false), Ok(vec![Html,Markdown,PlainText,Pdf]));
+        assert_eq!(document_targets(doc,true,true,true,true), Ok(vec![Html,Markdown,PlainText,Pdf,Word,Epub]));
+        assert_eq!(document_targets(mix,true,true,true,true), Ok(vec![Html,Markdown,PlainText,Pdf,Word,LegacyWord,Epub]));
+        assert_eq!(document_targets([Path::new("x.epub"),Path::new("y.docx")],false,true,true,true), Ok(vec![Html,Markdown,PlainText,LegacyWord]));
+        assert_eq!(LegacyWord.extension(), "doc");
+        assert_eq!(LegacyWord.label(),"Word 97–2003 (DOC)");
     }
 
     #[test]
@@ -1066,7 +1250,7 @@ mod tests {
             ("test.docx", "word.txt", PlainText),
             ("test.epub", "epub.txt", PlainText),
         ] {
-            let settings = Conversion { target, folder: 0, keep_both: false };
+            let settings = Conversion { clean_pdf:false,text:TextOutput::default(), target, folder: 0, keep_both: false };
             let (result, _) = convert_one(&root.join(input), input, &root.join(output), settings, &canceled, &mut None, &mut |_, _| {}).unwrap();
             if target == PlainText {
                 assert!(fs::read_to_string(result).unwrap().contains(text));
@@ -1090,7 +1274,7 @@ mod tests {
         let previous = b"existing output";
         fs::write(&source, "# Oryginał").unwrap();
         fs::write(&target, previous).unwrap();
-        let mut settings = Conversion { target: ConversionTarget::Html, folder: 1, keep_both: false };
+        let mut settings = Conversion { clean_pdf:false,text:TextOutput::default(), target: ConversionTarget::Html, folder: 1, keep_both: false };
         let canceled = AtomicBool::new(false);
         assert!(convert_one(&source, "Notatka.md", &target, settings, &canceled, &mut None, &mut |_, _| {}).is_err());
         settings.keep_both = true;
@@ -1134,4 +1318,164 @@ mod tests {
         drop(entry);
         assert!(!temporary.exists());
     }
+}
+
+#[test]
+fn text_output_options_round_trip() {
+    let s = "Zażółć gęślą jaźń\r\nŁódź";
+    for encoding in 0..TextOutput::labels().len() {
+        for ending in 0..TextOutput::endings().len() {
+            let bytes = TextOutput { encoding, ending }.encode(s.into()).unwrap();
+            let style = if ending == 0 {
+                Eol::Windows
+            } else {
+                Eol::ALL[ending - 1]
+            };
+            assert_eq!(decode(&bytes, false, false).text, s.replace("\r\n", style.text()));
+        }
+        if encoding >= 4 {
+            assert!(TextOutput { encoding, ending: 0 }.encode("😀".into()).is_err());
+        }
+    }
+    for t in [ConversionTarget::Markdown, ConversionTarget::PlainText] {
+        assert!(text_target(t));
+    }
+    for t in [
+        ConversionTarget::Html,
+        ConversionTarget::Pdf,
+        ConversionTarget::Word,
+        ConversionTarget::Epub,
+    ] {
+        assert!(!text_target(t));
+    }
+}
+
+// Exercise the real child controls without ever showing or activating the parent.
+#[test]
+fn text_output_hidden_controls_follow_format_and_reopen() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CB_GETCOUNT, CB_GETLBTEXT, CB_GETLBTEXTLEN, GWL_STYLE, GetWindowLongW,
+    };
+    unsafe {
+        register().unwrap();
+        for accept in [false, true] {
+            let targets = [
+                ConversionTarget::Html,
+                ConversionTarget::Markdown,
+                ConversionTarget::PlainText,
+            ];
+            let mut dialog = Dialog {
+                summary: "Dokument próbny",
+                targets: &targets,
+                folders: &[OutputFolder::Sources],
+                controls: Vec::new(),
+                format: null_mut(),
+                folder: null_mut(),
+                options: [null_mut(); 4],
+                pdf_only: true,
+                clean_pdf: null_mut(),
+                dropdown_selection: None,
+                keep_both: null_mut(),
+                done: false,
+                result: None,
+            };
+            let hwnd = CreateWindowExW(
+                0,
+                wide(CLASS).as_ptr(),
+                wide("Test").as_ptr(),
+                WS_CAPTION,
+                0,
+                0,
+                624,
+                362,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                (&mut dialog as *mut Dialog<'_>).cast(),
+            );
+            assert!(!hwnd.is_null());
+            let visible = |h| GetWindowLongW(h, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+            assert!(!visible(hwnd));
+            for i in [0, 1, 2, 0, 2] {
+                SendMessageW(dialog.format, CB_SETCURSEL, i, 0);
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    FORMAT_ID as usize | ((CBN_SELCHANGE as usize) << 16),
+                    dialog.format as LPARAM,
+                );
+                assert!(dialog.options.iter().all(|&h| visible(h) == (i != 0)));
+                assert_eq!(visible(dialog.clean_pdf), i == 2);
+            }
+            for (control, labels) in [
+                (dialog.options[1], TextOutput::labels()),
+                (dialog.options[3], TextOutput::endings()),
+            ] {
+                assert_eq!(SendMessageW(control, CB_GETCURSEL, 0, 0), 0);
+                assert_eq!(SendMessageW(control, CB_GETCOUNT, 0, 0) as usize, labels.len());
+                for (idx, expected) in labels.iter().enumerate() {
+                    let size = SendMessageW(control, CB_GETLBTEXTLEN, idx, 0);
+                    assert!(size > 0 && size < 256);
+                    let mut buf = vec![0u16; size as usize + 1];
+                    SendMessageW(control, CB_GETLBTEXT, idx, buf.as_mut_ptr() as LPARAM);
+                    assert_eq!(&String::from_utf16(&buf[..size as usize]).unwrap(), expected);
+                }
+            }
+            SendMessageW(dialog.options[1], CB_SETCURSEL, 7, 0);
+            SendMessageW(dialog.options[3], CB_SETCURSEL, 2, 0);
+            SendMessageW(
+                hwnd,
+                WM_COMMAND,
+                if accept { ID_DIALOG_OK } else { ID_DIALOG_CANCEL } as WPARAM,
+                0,
+            );
+            assert!(dialog.done);
+            assert_eq!(dialog.result.is_some(), accept);
+            if let Some(result) = dialog.result {
+                assert_eq!(result.target, ConversionTarget::PlainText);
+                assert_eq!(result.text.encoding, 7);
+                assert_eq!(result.text.ending, 2);
+            }
+            DestroyWindow(hwnd);
+        }
+    }
+}
+
+#[test]
+#[ignore = "Wymaga programu Pandoc i filtra LibreOffice"]
+fn office_document_conversions_with_polish_text() {
+    use ConversionTarget::{PlainText,LegacyWord,Html,Word,Epub,Markdown};
+    let temp=tempfile::tempdir().unwrap();
+    let dir=temp.path();
+    let text="Zażółć gęślą jaźń";
+    let original=format!("# Łódź\n\n{text}\n\n- Jeden\n- Dwa\n");
+    fs::write(dir.join("test.md"), &original).unwrap();
+    let cancel=AtomicBool::new(false);
+    let convert=|input:&str, output:&str,target| {
+        let config=Conversion {clean_pdf:false,text:TextOutput::default(),target,folder:0,keep_both:false};
+        convert_one(&dir.join(input),input,&dir.join(output),config,&cancel,&mut None, &mut |_, _| {})
+            .unwrap_or_else(|e|panic!("{input} -> {output}: {e}")).0
+    };
+    for ext in ["rtf","odt"]{
+        let source=format!("test.{ext}");
+        let ok=std::process::Command::new("pandoc.exe").current_dir(dir)
+            .args(["--sandbox","--standalone","test.md","-o",&source]).status().unwrap();
+        assert!(ok.success());
+        let txt=convert(&source,&format!("z-{ext}.txt"),PlainText);
+        assert!(fs::read_to_string(txt).unwrap().contains(text));
+    }
+    convert("test.md","test.html",Html);
+    convert("test.html","test.epub",Epub);
+    convert("test.epub","wynik.doc",LegacyWord);
+    let original_doc=fs::read(dir.join("wynik.doc")).unwrap();
+    assert!(original_doc.starts_with(&[0xd0,0xcf,0x11,0xe0]));
+    for target in [PlainText,Html,Markdown,Word,Epub] {
+        let path=format!("z-doc.{}",target.extension());
+        let p=convert("wynik.doc",&path,target);
+        let txt=if target==PlainText{p}else{convert(&path,&format!("{path}.txt"),PlainText)};
+        let output=fs::read_to_string(txt).unwrap();
+        assert!(output.contains(text),"{path}: {output}");
+    }
+    assert_eq!(fs::read_to_string(dir.join("test.md")).unwrap(),original);
+    assert_eq!(fs::read(dir.join("wynik.doc")).unwrap(),original_doc);
 }

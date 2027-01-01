@@ -232,8 +232,13 @@ impl AppState {
         let old_name = entry.name.clone();
         let kind = entry.kind;
         let Some(name) = self.ask_until_accepted(&old_name, |app, typed, reason| {
-            let name = show_rename_dialog(app.hwnd, typed, app.view_options.rename_source(&old_name, kind == EntryKind::File), Some(&app.nvda), reason);
-            accepted_name(name, "Podaj samą nazwę zgodną z zasadami Windows.")
+            let source = app.view_options.rename_source(&old_name, kind == EntryKind::File);
+            let Some(input) = show_rename_dialog(app.hwnd, typed, source, Some(&app.nvda), reason) else {
+                return Ok(None);
+            };
+            let name = complete_rename(source, &input);
+            file_apps::validate_filename(&name).map_err(|message| Rejected::new(input, message))?;
+            Ok(Some(name))
         }) else {
             return self.notify("anulowano");
         };

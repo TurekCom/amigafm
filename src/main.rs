@@ -1,6 +1,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod formula;
+mod polish_text;
+mod reading;
 mod zero_key;
 mod admin_launch;
 mod application_update;
@@ -39,6 +42,7 @@ mod file_undo;
 mod folder_sync;
 mod legacy_word_preview;
 mod lost_place;
+mod office_filter;
 mod media_window;
 mod markdown_export;
 mod name_jump;
@@ -480,6 +484,7 @@ struct ViewOptions {
     announce_panel_switches: bool,
     speak_mark_changes: bool,
     keep_rename_extension: bool,
+    mark_after_name: bool,
     braille_mark_changes: bool,
     announce_history_views: bool,
     announce_extra_actions: bool,
@@ -513,6 +518,7 @@ impl Default for ViewOptions {
             announce_panel_switches: true,
             speak_mark_changes: true,
             keep_rename_extension: true,
+            mark_after_name: false,
             braille_mark_changes: false,
             announce_history_views: true,
             announce_extra_actions: false,
@@ -2172,7 +2178,7 @@ impl PanelEntry {
             EntryKind::NetworkPlaceholder => "zasoby sieciowe".to_string(),
         };
         if marked && self.is_markable() {
-            base.push_str(MARKED_SUFFIX);
+            base = view_options.item_mark_message(&base, true);
         }
         append_search_folder(&mut base, ", ", result_folder);
         let details = self.spoken_details(view_options);
@@ -2210,7 +2216,7 @@ impl PanelEntry {
             EntryKind::NetworkPlaceholder => "[NET] Zasoby sieciowe".to_string(),
         };
         if marked && self.is_markable() {
-            label.push_str(MARKED_SUFFIX);
+            label = view_options.item_mark_message(&label, true);
         }
         append_search_folder(&mut label, " | ", result_folder);
         let details = self.visual_details(view_options);
@@ -2222,13 +2228,15 @@ impl PanelEntry {
     }
 }
 
-// Native list rows, explicit speech and the optional braille message all
-// put the identifying name before the state, even during key repeat.
-const MARKED_SUFFIX: &str = ", zaznaczone";
-
-fn item_mark_message(name: &str, marked: bool) -> String {
-    let suffix = if marked { MARKED_SUFFIX } else { ", odznaczone" };
-    format!("{name}{suffix}")
+impl ViewOptions {
+    fn item_mark_message(&self, name: &str, marked: bool) -> String {
+        let state = if marked { "zaznaczone" } else { "odznaczone" };
+        if self.mark_after_name {
+            format!("{name}, {state}")
+        } else {
+            format!("{state} {name}")
+        }
+    }
 }
 
 fn append_search_folder(label: &mut String, separator: &str, result_folder: Option<&Path>) {
@@ -6688,7 +6696,7 @@ impl AppState {
         );
         SendMessageW(panel.list_hwnd, LB_SETCURSEL, row, 0);
         SendMessageW(panel.list_hwnd, LB_SETTOPINDEX, top as usize, 0);
-        let message = item_mark_message(&entry.name, marked);
+        let message = self.view_options.item_mark_message(&entry.name, marked);
         self.focus_panel(panel_index, false);
         self.announce_mark_change(message);
     }
@@ -10256,7 +10264,8 @@ impl AppState {
             self.notify("anulowano");
             return Ok(None);
         };
-        let trimmed = new_name.trim();
+        let completed = complete_rename(source, &new_name);
+        let trimmed = completed.as_str();
         if trimmed.is_empty() {
             return Err(Rejected::new(new_name, "Wpisz nazwę."));
         }
@@ -10359,7 +10368,8 @@ impl AppState {
             self.notify("anulowano");
             return Ok(None);
         };
-        let trimmed = new_name.trim();
+        let completed = complete_rename(source, &new_name);
+        let trimmed = completed.as_str();
         if trimmed.is_empty() {
             return Err(Rejected::new(new_name, "Wpisz nazwę."));
         }
@@ -15005,9 +15015,10 @@ unsafe fn show_password_dialog(
 
 // Use the original leaf, never the row label, type description or Explorer settings.
 // Let each destination validate the completed name and check collisions as before.
-fn complete_rename(original: &str, input: &str, is_file: bool) -> String {
+fn complete_rename(original: Option<&str>, input: &str) -> String {
     let name = input.trim();
-    if !is_file || name.is_empty() || name == original || name.ends_with('.')
+    let Some(original) = original else { return name.to_owned(); };
+    if name.is_empty() || name == original || name.ends_with('.')
         || name.contains(['/', '\\', '\0']) || Path::new(name).extension().is_some()
     {
         return name.to_owned();
@@ -15039,8 +15050,7 @@ unsafe fn show_rename_dialog(
     if source.is_none() {
         labels.instructions = Some("Kursor jest na początku nazwy. Ctrl+A zaznacza całość.");
     }
-    let input = run_input_dialog(owner, labels, name, nvda, true, false, reason)?;
-    Some(complete_rename(source.unwrap_or_default(), &input, source.is_some()))
+    run_input_dialog(owner, labels, name, nvda, true, false, reason)
 }
 
 thread_local! {
@@ -25845,17 +25855,21 @@ mod tests {
         let mut file = PanelEntry::loading();
         file.name = "Próba.txt".into();
         file.kind = EntryKind::File;
+        assert_eq!(file.visual_label(true, view, None), "zaznaczone Próba.txt");
+        assert_eq!(file.accessible_label(true, view, None), "zaznaczone Próba.txt");
+        assert_eq!(view.item_mark_message(&file.name, false), "odznaczone Próba.txt");
+        let view = ViewOptions { mark_after_name: true, ..view };
         assert_eq!(file.visual_label(true, view, None), "Próba.txt, zaznaczone");
         assert_eq!(file.accessible_label(true, view, None), "Próba.txt, zaznaczone");
-        assert_eq!(item_mark_message(&file.name, true), "Próba.txt, zaznaczone");
-        assert_eq!(item_mark_message(&file.name, false), "Próba.txt, odznaczone");
+        assert_eq!(view.item_mark_message(&file.name, true), "Próba.txt, zaznaczone");
+        assert_eq!(view.item_mark_message(&file.name, false), "Próba.txt, odznaczone");
         assert_eq!(file.accessible_label(false, view, None), "Próba.txt");
         assert_eq!(file.visual_label(false, view, None), "Próba.txt");
     }
 
     #[test]
     fn file_marks_follow_the_name_even_with_optional_feedback_disabled() {
-        let view = ViewOptions { speak_mark_changes: false, braille_mark_changes: false, ..Default::default() };
+        let view = ViewOptions { mark_after_name: true, speak_mark_changes: false, braille_mark_changes: false, ..Default::default() };
         let mut item = PanelEntry::loading();
         item.kind = EntryKind::File;
         item.name = "Żółć, folder 1.txt".into();
@@ -26921,7 +26935,9 @@ fn rename_edit_keeps_name_on_type_tab_escape_and_reopen() {
                     if !h.is_null() && h != root as HWND { PostMessageW(h, WM_CLOSE, 0, 0); }
                     panic!("Pole zmiany nazwy nie uzyskało fokusu");
                 });
-                let answer = show_rename_dialog(owner, name, is_file.then_some(name), None, None);
+                let source = ViewOptions::default().rename_source(name, is_file);
+                let answer = show_rename_dialog(owner, name, source, None, None)
+                    .map(|input| complete_rename(source, &input));
                 let (original, selection, prefixed, returned, edited) = keys.join().unwrap();
                 assert_eq!(original, name);
                 assert_eq!(selection, 0);
@@ -26954,11 +26970,11 @@ fn rename_keeps_the_file_suffix_only_when_omitted() {
         (".plik.txt", "Nowy", "Nowy.txt"),
         ("nagranie.wav", "nagranie", "nagranie.wav"),
     ] {
-        assert_eq!(complete_rename(old, input, true), expected);
+        assert_eq!(complete_rename(Some(old), input), expected);
     }
-    assert_eq!(complete_rename("Folder.2026", "Próby", false), "Próby");
+    assert_eq!(complete_rename(ViewOptions::default().rename_source("Folder.2026", false), "Próby"), "Próby");
     for invalid in ["", " ", ".", "..", "Nazwa.", "NUL", "a/b", "a:b"] {
-        assert!(file_apps::validate_filename(&complete_rename("A.wav", invalid, true)).is_err());
+        assert!(file_apps::validate_filename(&complete_rename(Some("A.wav"), invalid)).is_err());
     }
 }
 
@@ -26970,7 +26986,7 @@ fn rename_checks_the_completed_name_before_changing_a_file() {
     let other = dir.path().join("Zajęty.MP3");
     fs::write(&source, b"source").unwrap();
     fs::write(&other, b"other").unwrap();
-    let target = |input| dir.path().join(complete_rename(&display_name(&source), input, true));
+    let target = |input| dir.path().join(complete_rename(Some(&display_name(&source)), input));
     assert!(transfer_io::rename_new(&source, &target("Zajęty")).is_err());
     assert_eq!(fs::read(&other).unwrap(), b"other");
     assert_eq!(fs::read(&source).unwrap(), b"source");
