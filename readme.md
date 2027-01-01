@@ -154,6 +154,71 @@ Po otwarciu menu poleceń chmury lub łączy NVDA odczytuje pierwszą dostępną
 - Odczyt wielu formatów, między innymi `rar`, `zipx`, `jar`, `apk`, `cab`, `iso`, `vhd`, `vhdx`, `vdi`, `vmdk`, `qcow2`, `dmg`, `squashfs`, `wim`, `swm`, `deb`, `rpm`.
 - Tworzenie i sprawdzanie sum kontrolnych SHA-256.
 
+## Synchronizacja folderów
+
+Otwórz dwa różne foldery na dyskach lokalnych w lewym i prawym panelu. Jeden nie może być wewnątrz drugiego. Wyjdź z wyszukiwania, wyczyść filtry i poczekaj na wczytanie obu list. Polecenie jest dostępne także przy pustym folderze. Obejmuje całą zawartość obu katalogów, również elementy ukryte i puste podfoldery. Zaznaczenie nie ogranicza zakresu.
+
+Ctrl+S – udostępnij wskazany plik w Windows.
+
+Ctrl+Shift+S – otwórz „Synchronizuj foldery” z dowolnego panelu.
+
+Ctrl+Shift+K – wyszukaj „Synchronizuj foldery” w palecie poleceń panelu.
+
+Ctrl+F1 – włącz lub wyłącz objaśnianie skrótów panelu.
+
+To samo polecenie znajdziesz w menu Plik i menu kontekstowym panelu. Skrót można zmienić w ustawieniach klawiatury.
+
+### Jak porównać i uzgodnić foldery
+
+1. W dwóch pustych folderach próbnych umieść po jednym pliku o różnych nazwach. Na początek użyj wyłącznie kopii testowych.
+2. Otwórz „Synchronizuj foldery”. Fokus jest na liście „Kierunek”. Domyślnie wybrano „Dwustronnie”. W polu „Foldery obu paneli” sprawdź, który folder jest lewy, a który prawy.
+3. Pozostaw usuwanie wyłączone. Wybierz „Porównaj”. Odczyt może potrwać, bo Amiga sprawdza treść plików. Samo porównanie nie zapisuje zmian w folderach ani w historii.
+4. Przeczytaj podsumowanie, wiersze planu i szczegóły. Oba pliki powinny mieć przeciwne kierunki kopiowania. Przy dużej liczbie różnic dostępne są przyciski zmiany strony. Wykonanie obejmuje wszystkie strony planu. Aby wyłączyć z niego operację, wybierz „Pomiń pozycję” lub „Pomiń cały folder” na wierszu tworzenia albo usuwania folderu. Pominięcie pliku zabezpiecza przed usunięciem także jego folder. Wybierz „Uwzględnij ponownie”, aby przywrócić propozycję.
+5. Wybierz „Wykonaj plan…”. W pytaniu o potwierdzenie domyślnie zaznaczone jest „Nie”. Po wybraniu „Tak” Amiga ponownie sprawdza stan folderów i dostępne miejsce.
+6. Po zapisie Amiga sprawdzi zawartość obu folderów względem planu. Przy nieoczekiwanej zmianie wstrzyma zapis historii. Odczytaj wynik. Wybierz „Porównaj ponownie”. Po uzgodnieniu plików lista różnic powinna być pusta, a podsumowanie poda liczbę zgodnych pozycji.
+
+Strzałka w górę – przejdź do poprzedniego kierunku lub wiersza.
+
+Strzałka w dół – przejdź do następnego kierunku lub wiersza.
+
+Tab – przejdź do kolejnej dostępnej kontrolki.
+
+Shift+Tab – wróć do poprzedniej kontrolki.
+
+Spacja – przełącz pole wyboru albo uruchom przycisk.
+
+Enter – na liście planu przejdź do szczegółów pozycji.
+
+F1 – otwórz pomoc w oknie synchronizacji.
+
+Escape – zatrzymaj porównanie lub dalsze wykonywanie planu. W oknie potwierdzenia anuluj wykonanie. W bezczynnym oknie wróć do aktywnego panelu.
+
+### Wybór kierunku i usuwanie
+
+Dwustronnie – nowe pliki trafiają na drugą stronę. Gdy po poprzednim uzgodnieniu zmienisz tylko jedną kopię, to ona stanie się źródłem. Bez usuwania Amiga odtworzy brakującą niezmienioną kopię. Zaznaczenie „Przenoś usunięcia od ostatniej synchronizacji” pozwala usunąć pozostałą niezmienioną wersję, jeżeli była już wspólna.
+
+Z lewego do prawego – lewy panel jest źródłem. Aktualizacja uzupełnia prawy folder i zachowuje pozycje występujące wyłącznie w nim.
+
+Z prawego do lewego – źródłem jest prawy panel. Aktualizowany jest lewy folder.
+
+Lustro – w trybie jednokierunkowym zaznacz opcję usuwania nadmiarowych pozycji w celu, jeśli potrzebujesz kopii jeden do jednego. Nawet przy pierwszym porównaniu w planie mogą się wtedy znaleźć usunięcia. Puste źródło może oznaczać usunięcie całej zawartości celu. Zawsze sprawdź liczbę usunięć i oba foldery. Zmiana kierunku wyłącza usuwanie.
+
+### Konflikty, odzyskiwanie i ponowienie
+
+Różne wersje bez historii lub niezależne zmiany wymagają decyzji. Wybierz wiersz „Konflikt, pomiń”, odczytaj rozmiary i daty, a następnie wybierz przycisk z kierunkiem. W trybie jednostronnym dostępna jest tylko decyzja zgodna z wybranym źródłem. „Pomiń konflikt” wycofuje wybór dla tej pozycji. Nierozstrzygnięte pozycje pozostają na miejscu. Przy pierwszym porównaniu identycznych plików można wybrać „Zapisz zgodny stan…”, aby ustalić punkt odniesienia do kolejnego przebiegu.
+
+Zastąpienia i usunięcia – poprzednie wersje pozostają w oddzielnym katalogu dla danego przebiegu. Odczytaj jego ścieżkę w wyniku albo wybierz „Otwórz kopie w panelu”. Okno synchronizacji zostanie zamknięte. W aktywnym panelu zobaczysz kopie z ostatniego przebiegu, w którym je utworzono. Po ponownym otwarciu okna ten sam przycisk prowadzi do wszystkich przebiegów, jeśli zapisano kopie. Kopie zachowują układ podfolderów w części „Lewy” albo „Prawy”. Aby odzyskać dane, skopiuj wybraną wersję do osobnego folderu, sprawdź ją i dopiero potem przenieś w odpowiednie miejsce. Kopie zajmują miejsce do czasu ręcznego usunięcia. Historia porównań przechowywana jest oddzielnie od kopii, w lokalnym profilu.
+
+Katalog odzyskiwania – %LOCALAPPDATA%\AmigaFmNative\Synchronizacja\Odzyskiwanie
+
+Przerwanie lub błąd – już wykonane czynności pozostają. Sprawdź wynik, usuń przyczynę, na przykład zwolnij miejsce lub zamknij zajęty plik, i wybierz „Porównaj ponownie”. Powstanie nowy plan. Wcześniejsze decyzje w sprawie konfliktów i pominięć trzeba będzie podjąć na nowo. Przy niepełnym odczycie usuwanie zostaje wstrzymane. Niezależne operacje kopiowania mogą pozostać dostępne.
+
+### Zakres
+
+Amiga porównuje zawartość i dodatkowe strumienie plików, także gdy rozmiar i czas są takie same. Chroni pliki tylko do odczytu przed zastąpieniem i usunięciem. Pomija łącza, pliki zaszyfrowane w systemie Windows, niedostępne gałęzie i elementy oznaczone przez Windows jako wymagające pobrania. Pliki dostępne tylko online najpierw udostępnij lokalnie i zaczekaj na pobranie. Klient chmury może przekazać zmiany, w tym usunięcia, na pozostałe urządzenia. Wynik dotyczy lokalnej zawartości.
+
+Ten wariant obsługuje zwykłe foldery na lokalnych dyskach Windows. Nie obsługuje bezpośrednio paneli FTP, SFTP, WebDAV, udziałów sieciowych, archiwów ani wirtualnych partycji. Nie odtwarza uprawnień, właściciela, wszystkich atrybutów ani struktury dowiązań. Zmiana nazwy może oznaczać nowy plik oraz osobną brakującą pozycję. Sprawdź raport pominięć przed uznaniem obu drzew za zgodne.
+
 ## Wymagania
 
 - Windows 10 lub nowszy, 64-bit.

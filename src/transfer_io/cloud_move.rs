@@ -72,7 +72,7 @@ fn attribute_tag(file: &fs::File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
     Ok(tag)
 }
 
-pub(super) fn cloud_handle(file: &fs::File) -> io::Result<bool> {
+pub(crate) fn cloud_handle(file: &fs::File) -> io::Result<bool> {
     Ok(cloud_tag(attribute_tag(file)?.ReparseTag))
 }
 
