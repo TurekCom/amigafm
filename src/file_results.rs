@@ -383,7 +383,7 @@ impl AppState {
                 if let Some(destination) = self.choose_transfer_destination(panel, false)
                     && let Some(paths) = self.check_result_files(paths)
                 {
-                    return ResultMutation::Copied(self.transfer_targets(None, destination, None, paths, false, true));
+                    return ResultMutation::Copied(self.transfer_targets(None, destination, None, paths, false, false));
                 }
             }
             Ok(ResultAction::PasteToFolder) => return ResultMutation::Moved(self.paste_file_clipboard(panel, true)),

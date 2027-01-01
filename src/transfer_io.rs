@@ -1064,6 +1064,10 @@ pub(super) fn copy_staged_file(source: &Path, target: &Path, cancel: &AtomicBool
 }
 
 fn copy_native_file(source: &Path, target: &Path, cancel: &AtomicBool, flags: u32) -> io::Result<()> {
+    crate::transfer_wait::interruptible(cancel, || copy_native_data(source, target, cancel, flags))
+}
+
+fn copy_native_data(source: &Path, target: &Path, cancel: &AtomicBool, flags: u32) -> io::Result<()> {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::HANDLE;
 
@@ -1982,13 +1986,13 @@ mod tests {
         progress.finish("Błąd zapisu", "Błąd zapisu".into(), WorkerOutcome::Error(error.to_string()));
 
         let events: Vec<_> = receiver.try_iter().collect();
-        assert!(events.iter().any(|event| matches!(event, ProgressEvent::Measured(lines, Some(99)) if lines.iter().any(|line| line == "Pliki: 1 z 2"))));
+        assert!(events.iter().any(|event| matches!(event, ProgressEvent::Measured(lines, Some(99)) if lines.iter().any(|line| line == "Zapisane pliki: 1 z 2"))));
         assert!(!events.iter().any(|event| matches!(event, ProgressEvent::Measured(_, Some(100)))));
         let Some(ProgressEvent::Finished { lines, speech, .. }) = events.last() else {
             panic!("missing transfer summary")
         };
         assert!(lines.iter().any(|line| line == "Procent: 50%"));
-        assert!(lines.iter().any(|line| line == "Pliki: 1 z 2"));
+        assert!(lines.iter().any(|line| line == "Zapisane pliki: 1 z 2"));
         assert_eq!(speech, "Błąd zapisu");
         fs::remove_dir_all(directory).unwrap();
     }
@@ -2008,7 +2012,7 @@ mod tests {
             panic!("missing transfer summary")
         };
         assert!(lines.iter().any(|line| line == "Procent: 100%"));
-        assert!(lines.iter().any(|line| line == "Pliki: 1 z 1"));
+        assert!(lines.iter().any(|line| line == "Zapisane pliki: 1 z 1"));
         assert!(speech.is_empty());
         assert!(outcome == WorkerOutcome::Success);
     }

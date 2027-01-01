@@ -71,6 +71,7 @@ mod pdf_text_layout;
 mod pdf_ocr;
 mod preview_player;
 mod progress_io;
+mod transfer_wait;
 mod ntfs_streams;
 mod preferences;
 mod recent_files;
@@ -7760,6 +7761,11 @@ impl AppState {
                                 );
                                 return;
                             }
+                            Err(error) if is_canceled_io_error(&error) && progress.is_canceled()
+                                && progress_partial_destination.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() => {
+                                progress.finish("Operacja anulowana.", String::new(), WorkerOutcome::Canceled);
+                                return;
+                            }
                             Err(error) if progress_partial_destination.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some() => {
                                 let message = error.to_string();
                                 progress.finish(&message, message.clone(), WorkerOutcome::Error(message.clone()));
@@ -14405,7 +14411,7 @@ unsafe extern "system" fn progress_dialog_proc(
             SendMessageW(info_hwnd, 0x0030, font as WPARAM, 1);
             SendMessageW(action_hwnd, 0x0030, font as WPARAM, 1);
             if state.options.details_on_request {
-                SetWindowTextW(info_hwnd, wide("Strzałki góra i dół odczytują szczegóły.").as_ptr());
+                SetWindowTextW(info_hwnd, wide("Escape anuluje. Strzałki góra i dół odczytują szczegóły.").as_ptr());
             } else {
                 set_progress_text(info_hwnd, &state.lines, state.current_line);
             }
@@ -14481,9 +14487,13 @@ unsafe extern "system" fn progress_dialog_proc(
             if id == ID_DIALOG_CANCEL || id == ID_DIALOG_OK {
                 if let Some(state) = progress_dialog_state_mut(hwnd) {
                     if state.running {
-                        state.cancel_flag.store(true, Ordering::Relaxed);
-                        SetWindowTextW(state.action_hwnd, wide("Anulowanie...").as_ptr());
-                        EnableWindow(state.action_hwnd, 0);
+                        if !state.cancel_flag.swap(true, Ordering::AcqRel) {
+                            SetWindowTextW(state.action_hwnd, wide("Anulowanie...").as_ptr());
+                            EnableWindow(state.action_hwnd, 0);
+                            if let Some(app) = app_state_mut(state.owner) {
+                                app.nvda.speak_non_interrupting("Anuluję operację.");
+                            }
+                        }
                     } else {
                         DestroyWindow(hwnd);
                     }
@@ -14495,9 +14505,7 @@ unsafe extern "system" fn progress_dialog_proc(
         WM_CLOSE => {
             if let Some(state) = progress_dialog_state_mut(hwnd) {
                 if state.running {
-                    state.cancel_flag.store(true, Ordering::Relaxed);
-                    SetWindowTextW(state.action_hwnd, wide("Anulowanie...").as_ptr());
-                    EnableWindow(state.action_hwnd, 0);
+                    SendMessageW(hwnd, WM_COMMAND, ID_DIALOG_CANCEL as WPARAM, 0);
                     return 0;
                 }
             }
@@ -14532,6 +14540,10 @@ unsafe extern "system" fn progress_dialog_proc(
                         }
                     }
                     ProgressEvent::DownloadMark { destination, answer } => {
+                        if state.cancel_flag.load(Ordering::Acquire) {
+                            let _ = answer.send(false);
+                            continue;
+                        }
                         let hidden = state.options.defer_open && IsWindowVisible(hwnd) == 0;
                         if hidden {
                             KillTimer(hwnd, PROGRESS_SHOW_TIMER);
@@ -14556,6 +14568,10 @@ unsafe extern "system" fn progress_dialog_proc(
                         }
                     }
                     ProgressEvent::FileProblem { message, answer } => {
+                        if state.cancel_flag.load(Ordering::Acquire) {
+                            let _ = answer.send(false);
+                            continue;
+                        }
                         let hidden = state.options.defer_open && IsWindowVisible(hwnd) == 0;
                         if hidden { KillTimer(hwnd, PROGRESS_SHOW_TIMER); }
                         let nvda = app_state_mut(state.owner).map(|app| &app.nvda);
@@ -14573,6 +14589,10 @@ unsafe extern "system" fn progress_dialog_proc(
                         }
                     }
                     ProgressEvent::Conflict { destination, can_keep_both, backup, details, answers } => {
+                        if state.cancel_flag.load(Ordering::Acquire) {
+                            let _ = state.conflict_response_sender.send(ConflictChoice::Cancel);
+                            continue;
+                        }
                         let for_all = answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).for_all(can_keep_both, backup);
                         if let Some(choice) = for_all {
                             let _ = state.conflict_response_sender.send(choice);
@@ -16508,7 +16528,11 @@ impl ProgressReporter {
         let lines = if before_transfer {
             let mut lines = vec![self.status.clone()];
             if let Some(path) = self.current.as_deref() {
-                lines.push(format!("Bieżący element: {}", display_name(path)));
+                if self.total.files > 0 && self.total.directories == 0 {
+                    lines.push(format!("Plik 1 z {}: {}", self.total.files, display_name(path)));
+                } else {
+                    lines.push(format!("Bieżący element: {}", display_name(path)));
+                }
             }
             lines.push(format!("Łącznie: {}", counts_description(self.total)));
             lines
@@ -16667,17 +16691,18 @@ where
         .unwrap_or(false)
         && GetMessageW(&mut message, null_mut(), 0, 0) > 0
     {
-        if message.message == WM_KEYDOWN
-            && (message.hwnd == hwnd || IsChild(hwnd, message.hwnd) != 0)
+        let in_dialog = message.hwnd == hwnd || IsChild(hwnd, message.hwnd) != 0;
+        if message.message == WM_KEYDOWN && message.wParam == WPARAM::from(VK_ESCAPE)
+            && (in_dialog || (options.defer_open && (message.hwnd == owner || IsChild(owner, message.hwnd) != 0)))
         {
+            SendMessageW(hwnd, WM_COMMAND, ID_DIALOG_CANCEL as WPARAM, 0);
+            continue;
+        }
+        if message.message == WM_KEYDOWN && in_dialog {
             if is_repeated_dialog_action(&message) {
                 continue;
             }
             let focused = GetFocus();
-            if message.wParam == WPARAM::from(VK_ESCAPE) {
-                SendMessageW(hwnd, WM_COMMAND, ID_DIALOG_CANCEL as WPARAM, focused as LPARAM);
-                continue;
-            }
             if message.wParam as u32 == 0x09 {
                 if let Some(state) = progress_dialog_state_mut(hwnd) {
                     let order = [state.action_hwnd];
@@ -18035,13 +18060,18 @@ fn build_measured_progress_lines(
         ),
     ];
     if total.files != 0 || measured.saved.files != 0 {
-        lines.push(format!("Pliki: {} z {}", measured.saved.files, total.files));
+        lines.push(format!("Zapisane pliki: {} z {}", measured.saved.files, total.files));
     }
     if total.directories != 0 || measured.saved.directories != 0 {
         lines.push(format!("Katalogi: {} z {}", measured.saved.directories, total.directories));
     }
     if let Some(path) = current {
-        lines.insert(2, format!("Bieżący element: {}", path.display()));
+        let label = if total.files > measured.saved.files && total.directories == 0 {
+            format!("Plik {} z {}", measured.saved.files + 1, total.files)
+        } else {
+            "Bieżący element".to_owned()
+        };
+        lines.insert(2, format!("{label}: {}", path.display()));
     }
     if let Some(path) = destination {
         lines.insert(3, format!("Cel: {}", path.display()));
@@ -23931,6 +23961,21 @@ unsafe fn copy_file_with_progress(
     destination: &Path,
     progress: &mut ProgressReporter,
 ) -> io::Result<OperationResult> {
+    let cancel = progress.cancel_flag.clone();
+    match transfer_wait::interruptible(&cancel, || unsafe {
+        stage_file_with_progress(source, temporary, destination, progress)
+    }) {
+        Err(error) if is_canceled_io_error(&error) && progress.is_canceled() => Ok(OperationResult::Canceled),
+        result => result,
+    }
+}
+
+unsafe fn stage_file_with_progress(
+    source: &Path,
+    temporary: &Path,
+    destination: &Path,
+    progress: &mut ProgressReporter,
+) -> io::Result<OperationResult> {
     progress.update("Otwieram plik źródłowy.", Some(source), Some(destination));
     let mut input = transfer_io::cloud_move::retry_busy(&progress.cancel_flag, || fs::File::open(source))?;
     let source_before = input.metadata()?;
@@ -23942,6 +23987,7 @@ unsafe fn copy_file_with_progress(
     let mut output = fs::OpenOptions::new().write(true).create_new(true).open(temporary)?;
     // Small files do not need the whole 4 MiB block.
     let mut buffer = vec![0u8; source_before.len().saturating_add(1).clamp(64 * 1024, 4 * 1024 * 1024) as usize];
+    progress.update("Czekam na dane pliku źródłowego.", Some(source), Some(destination));
     let mut copied = 0u64;
 
     loop {
@@ -23951,6 +23997,9 @@ unsafe fn copy_file_with_progress(
         let read = input.read(&mut buffer)?;
         if read == 0 {
             break;
+        }
+        if progress.is_canceled() {
+            return Ok(OperationResult::Canceled);
         }
         output.write_all(&buffer[..read])?;
         copied += read as u64;
