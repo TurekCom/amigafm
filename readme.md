@@ -553,7 +553,11 @@ Na karcie „Ogólne” odznacz „Odczytuj nazwę panelu przy przełączaniu”
 
 Wciśnij `Ctrl+przecinek` lub otwórz „Ustawienia” w menu Opcje. Karta „Ogólne” zawiera opcje widoku plików, otwierania ulubionych i odczytu postępu. Na karcie „Skróty klawiszowe” można zmieniać przypisania poleceń panelu. Strzałka w prawo na pasku kart albo `Ctrl+Tab` przechodzi do następnej karty. `Ctrl+Shift+Tab` przechodzi do poprzedniej. `Alt+S` przechodzi do pola szukania skrótu. Po zakończeniu zmiany `Alt+Z` zapisuje ustawienia, a `Alt+A` lub Escape anuluje zmiany.
 
-Karta „Dostępność” rozdziela krótkie komunikaty mowy i brajla o zmianach zaznaczenia. Domyślnie mowa jest włączona, a dodatkowy komunikat brajlowski wyłączony. Zaznaczony wiersz zaczyna się od „zaznaczone”. To część treści na liście także wtedy, gdy dodatkowe komunikaty są wyłączone.
+Karta „Dostępność” rozdziela krótkie komunikaty mowy i brajla o zmianach zaznaczenia. Domyślnie mowa jest włączona, a dodatkowy komunikat brajlowski wyłączony. W panelach i na listach wyników najpierw usłyszysz nazwę, a potem „zaznaczone”, na przykład „Próba.txt, zaznaczone”. Oznaczenie pozostaje w wierszu również po wyłączeniu dodatkowych komunikatów.
+
+- Spacja – zmień zaznaczenie bieżącej pozycji. Dodatkowy komunikat podaje nazwę i stan, na przykład „Próba.txt, odznaczone”.
+- Shift+strzałka w dół – rozszerz zaznaczenie w dół lub skróć zakres rozpoczęty w górę.
+- Shift+strzałka w górę – rozszerz zaznaczenie w górę lub skróć zakres rozpoczęty w dół.
 
 Na karcie „Aplikacje według rozszerzenia” wpisz jedną grupę w każdym wierszu, np. `.md, .markdown, .txt`. `Alt+R` przechodzi do pola. `Enter` dodaje wiersz. Pierwsze rozszerzenie w wierszu wskazuje listę aplikacji i przypisania dla całej grupy. Jeśli umieścisz na początku `.md`, plik TXT przejmie listę Markdown pod `Shift+Enter` oraz przypisania `F4` i `Ctrl+Enter`. Po usunięciu `.txt` z grupy znów obowiązują jego osobne przypisania. Puste pole pozostawia osobną listę dla każdego rozszerzenia.
 

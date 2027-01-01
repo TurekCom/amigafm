@@ -2169,6 +2169,9 @@ impl PanelEntry {
             EntryKind::Drive => format!("dysk {}", self.name),
             EntryKind::NetworkPlaceholder => "zasoby sieciowe".to_string(),
         };
+        if marked && self.is_markable() {
+            base.push_str(MARKED_SUFFIX);
+        }
         append_search_folder(&mut base, ", ", result_folder);
         let details = self.spoken_details(view_options);
         if !details.is_empty() {
@@ -2176,15 +2179,10 @@ impl PanelEntry {
             base.push_str(&details.join(", "));
         }
 
-        if marked && self.is_markable() {
-            format!("zaznaczone {base}")
-        } else {
-            base
-        }
+        base
     }
 
     fn visual_label(&self, marked: bool, view_options: ViewOptions, result_folder: Option<&Path>) -> String {
-        let prefix = if marked { "zaznaczone " } else { "" };
         let mut label = match self.kind {
             EntryKind::Loading => "[...] Ładowanie katalogu...".to_string(),
             EntryKind::SearchLoading => "[SZUK] Trwa wyszukiwanie".to_string(),
@@ -2199,16 +2197,19 @@ impl PanelEntry {
                     .unwrap_or_else(|| self.name.clone())
             ),
             EntryKind::Parent => "[..] Katalog nadrzędny".to_string(),
-            EntryKind::Directory => format!("{prefix}{}\\", self.name),
+            EntryKind::Directory => format!("{}\\", self.name),
             EntryKind::File
                 if self.link_target.is_some() || is_windows_shortcut_name(&self.name) =>
             {
-                format!("{prefix}{} ->", self.name)
+                format!("{} ->", self.name)
             }
-            EntryKind::File => format!("{prefix}{}", self.name),
+            EntryKind::File => self.name.clone(),
             EntryKind::Drive => format!("[DYSK] {}", self.name),
             EntryKind::NetworkPlaceholder => "[NET] Zasoby sieciowe".to_string(),
         };
+        if marked && self.is_markable() {
+            label.push_str(MARKED_SUFFIX);
+        }
         append_search_folder(&mut label, " | ", result_folder);
         let details = self.visual_details(view_options);
         if !details.is_empty() {
@@ -2217,6 +2218,15 @@ impl PanelEntry {
         }
         label
     }
+}
+
+// Native list rows, explicit speech and the optional braille message all
+// put the identifying name before the state, even during key repeat.
+const MARKED_SUFFIX: &str = ", zaznaczone";
+
+fn item_mark_message(name: &str, marked: bool) -> String {
+    let suffix = if marked { MARKED_SUFFIX } else { ", odznaczone" };
+    format!("{name}{suffix}")
 }
 
 fn append_search_folder(label: &mut String, separator: &str, result_folder: Option<&Path>) {
@@ -6672,8 +6682,9 @@ impl AppState {
         );
         SendMessageW(panel.list_hwnd, LB_SETCURSEL, row, 0);
         SendMessageW(panel.list_hwnd, LB_SETTOPINDEX, top as usize, 0);
+        let message = item_mark_message(&entry.name, marked);
         self.focus_panel(panel_index, false);
-        self.announce_mark_change(if marked { "Zaznaczono" } else { "Odznaczono" });
+        self.announce_mark_change(message);
     }
 
     unsafe fn extend_panel_selection(&mut self, panel_index: usize, forward: bool) {
@@ -25827,8 +25838,34 @@ mod tests {
         let mut file = PanelEntry::loading();
         file.name = "Próba.txt".into();
         file.kind = EntryKind::File;
-        assert_eq!(file.visual_label(true, view, None), "zaznaczone Próba.txt");
+        assert_eq!(file.visual_label(true, view, None), "Próba.txt, zaznaczone");
+        assert_eq!(file.accessible_label(true, view, None), "Próba.txt, zaznaczone");
+        assert_eq!(item_mark_message(&file.name, true), "Próba.txt, zaznaczone");
+        assert_eq!(item_mark_message(&file.name, false), "Próba.txt, odznaczone");
+        assert_eq!(file.accessible_label(false, view, None), "Próba.txt");
         assert_eq!(file.visual_label(false, view, None), "Próba.txt");
+    }
+
+    #[test]
+    fn file_marks_follow_the_name_even_with_optional_feedback_disabled() {
+        let view = ViewOptions { speak_mark_changes: false, braille_mark_changes: false, ..Default::default() };
+        let mut item = PanelEntry::loading();
+        item.kind = EntryKind::File;
+        item.name = "Żółć, folder 1.txt".into();
+        let folder = Some(Path::new("Inne"));
+        assert_eq!(item.visual_label(true, view, folder), "Żółć, folder 1.txt, zaznaczone | folder Inne");
+        assert_eq!(item.accessible_label(true, view, folder), "Żółć, folder 1.txt, zaznaczone, folder Inne");
+        item.name = "Muzyka".into();
+        item.kind = EntryKind::Directory;
+        assert_eq!(item.visual_label(true, view, None), r"Muzyka\, zaznaczone");
+        assert_eq!(item.accessible_label(true, view, None), "Muzyka katalog, zaznaczone");
+        item.kind = EntryKind::File;
+        item.name = "Album.lnk".into();
+        assert_eq!(item.visual_label(true, view, None), "Album.lnk ->, zaznaczone");
+        assert_eq!(item.accessible_label(true, view, None), "Album.lnk skrót, zaznaczone");
+        let parent = PanelEntry::parent(PathBuf::from("C:\\"));
+        assert_eq!(parent.visual_label(true, view, None), parent.visual_label(false, view, None));
+        assert_eq!(parent.accessible_label(true, view, None), "katalog nadrzędny");
     }
 
     #[test]

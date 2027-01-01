@@ -110,6 +110,24 @@ pub(super) struct Entry {
     pub search_name: Option<String>,
 }
 
+impl Entry {
+    fn marked_label(&self) -> String {
+        // Use the full file name. It can contain the same punctuation as the details.
+        if let Some(name) = self.search_name.as_deref().filter(|name| !name.is_empty()) {
+            if let Some(details) = self.label.strip_prefix(name) {
+                return format!("{}{details}", super::item_mark_message(name, true));
+            }
+            if matches!(self.target, Target::ChangedFile { .. })
+                && let Some((kind, rest)) = self.label.split_once(". ")
+                && let Some(details) = rest.strip_prefix(name)
+            {
+                return format!("{}. {kind}{details}", super::item_mark_message(name, true));
+            }
+        }
+        super::item_mark_message(&self.label, true)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Palette,
@@ -1006,7 +1024,7 @@ impl Picker<'_> {
             && let Some(view) = self.result_view() && let Some(path) = self.result_file_path(file_index)
             && view.marked.contains(path)
         {
-            format!("zaznaczone {name}")
+            self.entries[index].marked_label()
         } else {
             name.clone()
         }
@@ -1528,7 +1546,7 @@ impl Picker<'_> {
             self.nvda.speak_non_interrupting(reason);
         } else if command.is_mark_command() {
             self.range_selection = None;
-            let status = if let Some(index) = &mut self.index {
+            let mut status = if let Some(index) = &mut self.index {
                 index.snapshot.change_marks(command, &position)
             } else if let (Some(watched), Some(files)) = (&mut self.watched, &self.files) {
                 position.files(self.mode, |index| files.file(index)).change_marks(command, &mut watched.view.marked)
@@ -1536,7 +1554,14 @@ impl Picker<'_> {
                 return false;
             };
             let top = SendMessageW(self.list, LB_GETTOPINDEX, 0, 0);
-            if command == ResultCommand::ToggleMark && self.selected_index().is_some() {
+            if command == ResultCommand::ToggleMark && let Some(selected) = self.selected_index() {
+                let entry = &self.entries[selected];
+                if let Some(name) = entry.search_name.as_deref()
+                    && let Some(path) = entry.target.file_index().and_then(|i| self.result_file_path(i))
+                    && let Some(view) = self.result_view()
+                {
+                    status = super::item_mark_message(name, view.marked.contains(path));
+                }
                 let row = SendMessageW(self.list, LB_GETCURSEL, 0, 0) as usize;
                 self.replace_result_row(row);
                 SendMessageW(self.list, LB_SETCURSEL, row, 0);
@@ -1674,6 +1699,9 @@ impl Picker<'_> {
                         let position = self.result_position();
                         let selected = position.files(self.mode, |index| self.result_file_path(index));
                         let clipboard_ready = super::clipboard_files::has_file_paths();
+                        if ResultCommand::ToggleMark.unavailable(&selected, &view.marked, clipboard_ready).is_none() {
+                            help.push_str(" W zaznaczonym wierszu po nazwie usłyszysz „zaznaczone”.");
+                        }
                         for command in ResultCommand::ALL {
                             let keys = files.bindings.labels(command.action());
                             if !keys.is_empty() && command.unavailable(&selected, &view.marked, clipboard_ready).is_none() {
@@ -2421,6 +2449,23 @@ mod tests {
         assert_eq!(jump_entry_names(&favorite, &["Mój plik roboczy".into()]), ("Mój plik roboczy", "Mój plik roboczy"));
         assert_eq!(jump_entry_names(&destination, &[]), ("Rozliczenia", "Rozliczenia"));
         assert_eq!(jump_entry_names(&folder, &[]), ("Rejestr.2026", "Rejestr.2026"));
+    }
+
+    #[test]
+    fn file_marks_precede_details_and_leave_the_original_search_name_intact() {
+        let mut entry = Entry {
+            target: Target::RecentFile { index: 0, action: HistoryAction::Open },
+            label: r"Raport, folder 01.txt, folder D:\Dane".into(),
+            search_name: Some("Raport, folder 01.txt".into()),
+        };
+        assert_eq!(entry.marked_label(), r"Raport, folder 01.txt, zaznaczone, folder D:\Dane");
+        assert_eq!(entry.search_name.as_deref(), Some("Raport, folder 01.txt"));
+        entry.target = Target::ChangedFile { index: 0, action: HistoryAction::Open };
+        entry.label = "Zmieniono. Raport, folder 01.txt. Wykryto dziś.".into();
+        assert_eq!(entry.marked_label(), "Raport, folder 01.txt, zaznaczone. Zmieniono. Wykryto dziś.");
+        entry.target = Target::IndexedFile { index: 0, action: HistoryAction::Open };
+        entry.label = "Raport, folder 01.txt. Zmieniono dziś.".into();
+        assert_eq!(entry.marked_label(), "Raport, folder 01.txt, zaznaczone. Zmieniono dziś.");
     }
 
     #[test]
