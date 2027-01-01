@@ -51,7 +51,8 @@ const AUDIO_PAGE: u8 = 4;
 const FILE_OPERATIONS_PAGE: u8 = 5;
 const HISTORY_PAGE: u8 = 6;
 const READING_PAGE: u8 = 7;
-const PAGES: [&str; 8] = ["Ogólne", "Skróty klawiszowe", "Aplikacje według rozszerzenia", "Dostępność", "Audio", "Operacje plikowe", "Historia plików", "Odczyt"];
+const DRIVES_PAGE: u8 = 8;
+const PAGES: [&str; 9] = ["Ogólne", "Skróty klawiszowe", "Aplikacje według rozszerzenia", "Dostępność", "Audio", "Operacje plikowe", "Historia plików", "Odczyt", "Dyski"];
 const EXTENSIONS_LABEL: &str = "Rozszerzenia we wspólnych listach";
 const EXTENSIONS_HINT: &str = "Wpisz jedną grupę w każdym wierszu, np. .md, .markdown, .txt. Pierwsze rozszerzenie wskazuje listę aplikacji i przypisania dla całej grupy. Puste pole pozostawia osobną listę dla każdego rozszerzenia.";
 const EXCLUSIONS_LABEL: &str = "Wykluczone foldery";
@@ -60,7 +61,8 @@ const EXCLUSIONS_HINT: &str = "Wpisz jedną pełną ścieżkę w każdym wierszu
 const GENERAL_OPTION_COUNT: usize = 12;
 const AUDIO_OPTIONS_START: usize = GENERAL_OPTION_COUNT + 10;
 const FILE_OPTIONS_START: usize = AUDIO_OPTIONS_START + 5;
-const CHECK_OPTIONS: [&str; FILE_OPTIONS_START + 3] = [
+const DRIVE_OPTIONS_START: usize = FILE_OPTIONS_START + 3;
+const CHECK_OPTIONS: [&str; DRIVE_OPTIONS_START + 5] = [
     "Podawaj rozmiar pliku",
     "Podawaj typ pliku",
     "Podawaj datę utworzenia",
@@ -91,6 +93,11 @@ const CHECK_OPTIONS: [&str; FILE_OPTIONS_START + 3] = [
     "Potwierdzaj przenoszenie plików do Kosza Windows",
     "Potwierdzaj trwałe usuwanie plików",
     "Automatycznie odświeżaj lokalne foldery po zmianach w innych programach",
+    "Podawaj całkowity rozmiar dysku",
+    "Podawaj zajęte miejsce",
+    "Podawaj wolne miejsce",
+    "Podawaj system plików",
+    "Podawaj procent zajętości dysku",
 ];
 const PROGRESS_LABEL: &str = "Odczyt procentów pozostałych operacji";
 const PROGRESS_OPTIONS: [(ProgressSpeech, &str); 5] = [
@@ -150,6 +157,11 @@ impl Draft {
             self.view.confirm_recycle,
             self.view.confirm_permanent_delete,
             self.view.auto_refresh_local,
+            self.view.drives.total,
+            self.view.drives.used,
+            self.view.drives.free,
+            self.view.drives.filesystem,
+            self.view.drives.percent,
         ]
     }
 
@@ -185,6 +197,7 @@ impl Draft {
             confirm_recycle,
             confirm_permanent_delete,
             auto_refresh_local,
+            total, used, free, filesystem, percent,
         ] = values;
         self.view.show_size = size;
         self.view.show_type = kind;
@@ -216,6 +229,7 @@ impl Draft {
         self.view.confirm_recycle = confirm_recycle;
         self.view.confirm_permanent_delete = confirm_permanent_delete;
         self.view.auto_refresh_local = auto_refresh_local;
+        self.view.drives = crate::drive_info::Options { total, used, free, filesystem, percent };
     }
 }
 
@@ -338,6 +352,7 @@ impl AppState {
             let reload_local = old_view.show_hidden != draft.view.show_hidden
                 || old_view.auto_refresh_local != draft.view.auto_refresh_local;
             let changed_view = ViewOptions {
+                drives: draft.view.drives,
                 announce_panel_switches: draft.view.announce_panel_switches,
                 speak_mark_changes: draft.view.speak_mark_changes,
                 keep_rename_extension: draft.view.keep_rename_extension,
@@ -370,6 +385,15 @@ impl AppState {
             match self.save_settings() {
                 Ok(()) => {
                     self.update_detail_title(true);
+                    if old_view.drives != draft.view.drives {
+                        for index in 0..self.panels.len() {
+                            if matches!(self.panels[index].location, PanelLocation::Drives)
+                                && !self.panels[index].is_search_active()
+                            {
+                                self.start_panel_load(index, None);
+                            }
+                        }
+                    }
                     if changed_view {
                         if let Err(error) = self.refresh_view_options(reload_local) {
                             self.report_error(error);
@@ -719,7 +743,8 @@ impl Dialog<'_> {
                         order.push(self.mark_order_combo);
                     }
                     AUDIO_PAGE => order.extend_from_slice(&self.checks[AUDIO_OPTIONS_START..FILE_OPTIONS_START]),
-                    FILE_OPERATIONS_PAGE => order.extend_from_slice(&self.checks[FILE_OPTIONS_START..]),
+                    FILE_OPERATIONS_PAGE => order.extend_from_slice(&self.checks[FILE_OPTIONS_START..DRIVE_OPTIONS_START]),
+                    DRIVES_PAGE => order.extend_from_slice(&self.checks[DRIVE_OPTIONS_START..]),
                     HISTORY_PAGE => order.push(self.exclusions),
                     READING_PAGE => self.reading.tab_order(&mut order),
                     _ => {}
@@ -936,8 +961,11 @@ impl Dialog<'_> {
         for &control in &self.checks[AUDIO_OPTIONS_START..FILE_OPTIONS_START] {
             ShowWindow(control, visibility(AUDIO_PAGE));
         }
-        for &control in &self.checks[FILE_OPTIONS_START..] {
+        for &control in &self.checks[FILE_OPTIONS_START..DRIVE_OPTIONS_START] {
             ShowWindow(control, visibility(FILE_OPERATIONS_PAGE));
+        }
+        for &control in &self.checks[DRIVE_OPTIONS_START..] {
+            ShowWindow(control, visibility(DRIVES_PAGE));
         }
         for control in [
             self.search_label,
@@ -1131,6 +1159,7 @@ unsafe fn create_controls(hwnd: HWND, dialog: &mut Dialog<'_>) -> bool {
     if !dialog.reading.create(&control){return false;}
     for (index, label) in CHECK_OPTIONS.iter().enumerate() {
         let row = match index {
+            DRIVE_OPTIONS_START.. => index - DRIVE_OPTIONS_START,
             FILE_OPTIONS_START.. => index - FILE_OPTIONS_START,
             AUDIO_OPTIONS_START.. => index - AUDIO_OPTIONS_START,
             GENERAL_OPTION_COUNT.. => index - GENERAL_OPTION_COUNT,
@@ -1458,6 +1487,28 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn drive_checkboxes_round_trip_independently() {
+        let mut draft = Draft {
+            view: serde_json::from_str("{}").unwrap(),
+            open_favorites: false, auto_update: false, auto_media: true, progress_speech: ProgressSpeech::ResultOnly,
+            shortcuts: Bindings::default(), extension_groups: ExtensionGroups::default(),
+            excluded_recent_folders: ExcludedFolders::default(),
+        };
+        let initial = draft.checks();
+        assert_eq!(&initial[DRIVE_OPTIONS_START..], &[true; 5]);
+        for at in DRIVE_OPTIONS_START..CHECK_OPTIONS.len() {
+            let mut values = initial;
+            values[at] = false;
+            draft.update_checks(values);
+            draft.view = serde_json::from_str(&serde_json::to_string(&draft.view).unwrap()).unwrap();
+            assert_eq!(draft.checks(), values);
+            let options = draft.view.drives;
+            assert_eq!([options.total, options.used, options.free, options.filesystem, options.percent],
+                values[DRIVE_OPTIONS_START..]);
+        }
+    }
 
     #[test]
     fn rename_and_mark_settings_preserve_old_profiles_and_round_trip() {

@@ -1,8 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 - 2027-01-01
+
+- Ctrl+Shift+S otwiera synchronizację lokalnych folderów Windows.
 - Synchronizacja folderów obu paneli z porównaniem treści, planem zmian i kopiami odzyskiwania. Można aktualizować w jednym kierunku, utworzyć lustro lub uzgadniać zmiany dwustronnie. Usuwanie jest domyślnie wyłączone.
 
+- W widoku dysków są dostępne rozmiar, zajęte i wolne miejsce, system plików i procent zajętości. W Ustawieniach na karcie Dyski można niezależnie wyłączyć każdą informację. Właściwości dysku są dostępne z listy lokalizacji.
+- F2 domyślnie zachowuje pominięte rozszerzenie pliku. Opcję można wyłączyć na karcie Ogólne. Na karcie Dostępność można wybrać odczyt stanu zaznaczenia przed nazwą (domyślnie) lub po nazwie.
+- Menu kontekstowe pokazuje dostępne polecenia. Poprawiono nawigację klawiaturą i anulowanie transferów klawiszem Escape, również podczas oczekiwania na plik.
+- Bezpieczniejsze kopiowanie, obsługa archiwów z hasłem, usprawnienia serwerów i wyszukiwania oraz mniejsze zużycie zasobów w bezczynności.
+- Usuwanie niezmienionych kopii tymczasowych z archiwów i serwerów oraz pozostałości przerwanych operacji i instalatorów (#23).
+- Konwersja ODT i RTF wymaga Pandoca. Odczyt DOC wymaga konwertera Word lub LibreOffice, a zapis DOC wymaga Pandoca i LibreOffice.
 - Podgląd i konwersja starszych polskich tekstów, metadanych Markdown i deklaracji kodowania HTML. Wybór kodowania i końców wierszy przy zapisie TXT lub Markdown.
 - Wzory MathML w podglądzie Markdown, odtwarzanie miejsca w zmienionym tekście lokalnym i opcjonalne porządkowanie tekstu PDF. Rozpoznawanie skanów z numeracją stron.
 

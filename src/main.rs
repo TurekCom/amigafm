@@ -36,6 +36,7 @@ mod file_apps;
 mod file_creation;
 mod file_details;
 mod detail_order;
+mod drive_info;
 mod file_results;
 mod failed_items;
 mod file_undo;
@@ -474,6 +475,7 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct ViewOptions {
+    drives: drive_info::Options,
     show_size: bool,
     show_type: bool,
     show_created: bool,
@@ -508,6 +510,7 @@ struct ViewOptions {
 impl Default for ViewOptions {
     fn default() -> Self {
         Self {
+            drives: drive_info::Options::default(),
             show_size: false,
             show_type: false,
             show_created: false,
@@ -588,6 +591,7 @@ struct PanelEntry {
     network_resource: Option<Box<NetworkResource>>,
     partition_row: Option<Arc<partition_browser::Row>>,
     partition_target: Option<Arc<partition_browser::Target>>,
+    drive_info: Option<Box<drive_info::Info>>,
     kind: EntryKind,
     size_bytes: Option<u64>,
     type_label: Option<String>,
@@ -1959,6 +1963,7 @@ impl PanelEntry {
             network_resource: None,
             partition_row: None,
             partition_target: None,
+            drive_info: None,
             kind,
             size_bytes: None,
             type_label: None,
@@ -2034,6 +2039,7 @@ impl PanelEntry {
             network_resource: None,
             partition_row: None,
             partition_target: None,
+            drive_info: None,
             kind,
             size_bytes: (kind == EntryKind::File).then_some(metadata.size),
             type_label: if metadata.is_symlink() {
@@ -2091,6 +2097,7 @@ impl PanelEntry {
             network_resource: None,
             partition_row: None,
             partition_target: None,
+            drive_info: None,
             kind,
             size_bytes: (kind == EntryKind::File).then_some(metadata.len()),
             type_label: if shortcut {
@@ -2147,10 +2154,16 @@ impl PanelEntry {
     }
 
     fn spoken_details(&self, view_options: ViewOptions) -> Vec<String> {
+        if self.kind == EntryKind::Drive {
+            return self.drive_details(view_options.drives);
+        }
         view_options.detail_parts(detail_order::Scope::Row, |field| self.metadata_detail(field, false))
     }
 
     fn visual_details(&self, view_options: ViewOptions) -> Vec<String> {
+        if self.kind == EntryKind::Drive {
+            return self.drive_details(view_options.drives);
+        }
         view_options.detail_parts(detail_order::Scope::Row, |field| self.metadata_detail(field, true))
     }
 
@@ -5303,7 +5316,7 @@ impl AppState {
         };
         let resources = matches!(location, PanelLocation::NetworkResources)
             .then(|| self.settings.network_resources.clone());
-        let ViewOptions { sort, show_hidden, auto_refresh_local, .. } = self.view_options;
+        let ViewOptions { sort, show_hidden, auto_refresh_local, drives, .. } = self.view_options;
         let sender = self.panel_load_sender.clone();
         let hwnd = self.hwnd as usize;
         thread::spawn(move || {
@@ -5387,6 +5400,11 @@ impl AppState {
                     && unsafe { PostMessageW(hwnd as HWND, WM_PANEL_LOAD_EVENT, 0, 0) != 0 }
             };
             match result {
+                Ok(entries) if matches!(location, PanelLocation::Drives) && search.is_none() => {
+                    drive_info::load(entries, drives, cancel, |rows, update| {
+                        send(rows, true, true, None, update, sort)
+                    });
+                }
                 Ok(mut entries) if !cancel.load(Ordering::Relaxed) => {
                     if let Some((definition, _)) = &search {
                         definition.sort(&mut entries, sort);
@@ -5427,6 +5445,10 @@ impl AppState {
                 return;
             }
             if message.automatic {
+                if matches!(self.panels[message.panel_index].location, PanelLocation::Drives) {
+                    self.update_drive_details(message.panel_index, message.entries);
+                    return;
+                }
                 self.apply_folder_update(message.panel_index, message.entries, message.sort);
                 return;
             }
@@ -19141,11 +19163,10 @@ fn remote_media_preview_stream_target(resource: &NetworkResource, path: &Path) -
 
 fn read_drive_entries() -> Vec<PanelEntry> {
     let mut entries = Vec::new();
+    let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
     for letter in b'A'..=b'Z' {
-        let drive = format!("{}:\\", letter as char);
-        let path = PathBuf::from(&drive);
-        if path.exists() {
-            entries.push(PanelEntry::drive(path));
+        if mask & (1 << (letter - b'A')) != 0 {
+            entries.push(PanelEntry::drive(PathBuf::from(format!("{}:\\", letter as char))));
         }
     }
     entries.push(PanelEntry { name: partitions::TITLE.into(), kind: EntryKind::Partitions, ..PanelEntry::go_to_drives() });
@@ -19801,6 +19822,7 @@ fn read_sftp_entries_via_sudo(remote: &RemoteLocation) -> io::Result<Vec<PanelEn
             network_resource: None,
             partition_row: None,
             partition_target: None,
+            drive_info: None,
             kind: if kind.is_navigable_directory() {
                 EntryKind::Directory
             } else {
@@ -22163,6 +22185,7 @@ fn read_archive_entries(
             network_resource: None,
             partition_row: None,
             partition_target: None,
+            drive_info: None,
             kind: if item.is_dir {
                 EntryKind::Directory
             } else {

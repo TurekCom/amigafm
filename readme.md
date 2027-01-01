@@ -648,6 +648,8 @@ Na karcie „Ogólne” odznacz „Odczytuj nazwę panelu przy przełączaniu”
 
 Wciśnij `Ctrl+przecinek` lub otwórz „Ustawienia” w menu Opcje. Karta „Ogólne” zawiera opcje widoku plików, otwierania ulubionych i odczytu postępu. Na karcie „Skróty klawiszowe” można zmieniać przypisania poleceń panelu. Strzałka w prawo na pasku kart albo `Ctrl+Tab` przechodzi do następnej karty. `Ctrl+Shift+Tab` przechodzi do poprzedniej. `Alt+S` przechodzi do pola szukania skrótu. Po zakończeniu zmiany `Alt+Z` zapisuje ustawienia, a `Alt+A` lub Escape anuluje zmiany.
 
+W „Opcje → Ustawienia” (`Ctrl+przecinek`) na karcie „Dyski” możesz osobno włączyć lub wyłączyć rozmiar, zajęte i wolne miejsce, system plików oraz procent zajętości. Domyślnie wszystkie te informacje są widoczne na liście dysków w obu panelach i odczytywane przez NVDA. Dane niedostępne w Windows są pomijane. Informacje z wolniej odpowiadających dysków mogą pojawić się z opóźnieniem.
+
 Karta „Dostępność” rozdziela krótkie komunikaty mowy i brajla o zmianach zaznaczenia. Domyślnie mowa jest włączona, a dodatkowy komunikat brajlowski wyłączony. Na liście „Położenie informacji o zaznaczeniu” wybierz „Przed nazwą elementu” (domyślnie: „zaznaczone Próba.txt”) albo „Po nazwie elementu” („Próba.txt, zaznaczone”). Ustawienie dotyczy obu paneli, list wyników, mowy i brajla. Oznaczenie pozostaje w wierszu również po wyłączeniu dodatkowych komunikatów.
 
 - Spacja – zmień zaznaczenie bieżącej pozycji. Dodatkowy komunikat podaje nazwę i stan, na przykład „odznaczone Próba.txt” lub „Próba.txt, odznaczone”.
